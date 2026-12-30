@@ -1,3 +1,8 @@
+# llama_decode and llama_batch_init are marked as deprecated (ggml-org #32306): a warning, not an error with LLAMA_FATAL_WARNINGS=ON
+if (NOT MSVC)
+    add_compile_options(-Wno-error=deprecated-declarations)
+endif()
+
 set(TARGET llama-diffusion)
 add_library(${TARGET} STATIC diffusion.cpp diffusion.h)
 target_link_libraries(${TARGET} PUBLIC llama llama-common ${CMAKE_THREAD_LIBS_INIT})

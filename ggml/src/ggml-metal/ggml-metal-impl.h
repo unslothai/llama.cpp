@@ -106,8 +106,17 @@
 #define N_R0_IQ4_XS 2
 #define N_SG_IQ4_XS 2
 
+#define N_R0_ID_Q4_K   4
+#define N_R0_ID_Q5_K   4
+#define N_R0_ID_Q6_K   4
+#define N_R0_ID_IQ4_XS 4
+#define N_R0_ID_SHORT_MAX 1024
+
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2
+
+#define N_R0_TQ1_0 4
+#define N_SG_TQ1_0 2
 
 // function constants offsets
 #define FC_FLASH_ATTN_EXT_PAD          100
@@ -131,11 +140,14 @@
 #define FC_MOE_REDUCE                  1900
 #define FC_DSV4_HC                     2000
 #define FC_PAD                         2100
+#define FC_SNAKE                       2900
 #define FC_FLASH_ATTN_EXT_TENSOR       2200
 #define FC_LIGHTNING_INDEXER           2200
 #define FC_MUL_MV_MMA                  2300
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
+#define FC_QSA_TOPK                    2700
+#define FC_IM2COL                      2800
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -145,6 +157,15 @@
 #define OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE 16
 #define OP_FLASH_ATTN_EXT_TENSOR_NCPSG       64
 #define OP_FLASH_ATTN_EXT_TENSOR_NSG         8
+
+// GGML_METAL_MM_NAX: register-resident NAX mat-mat for f16 operands: BM src1 rows x BN src0 rows per threadgroup, WM x WN simdgroups
+#define OP_MUL_MM_NAX_BM 64
+#define OP_MUL_MM_NAX_BN 128
+#define OP_MUL_MM_NAX_WM 2
+#define OP_MUL_MM_NAX_WN 4
+#define OP_MUL_MM_NAX_BK 256      // K step between threadgroup barriers
+#define OP_MUL_MM_NAX_KSPLIT 4096 // K partition of the split-K dispatches
+#define OP_MUL_MM_ID_NAX_SG 4      // simdgroups per threadgroup, 32 rows of the weights each
 
 #define OP_FLASH_ATTN_EXT_VEC_NQPSG 1
 #define OP_FLASH_ATTN_EXT_VEC_NCPSG 32
@@ -409,6 +430,19 @@ typedef struct {
     int32_t  nblocks;
 } ggml_metal_kargs_flash_attn_ext_kv_f16;
 
+// K/V blocks of a second type (ggml-fa-hot.h): rows of the pool
+#define GGML_METAL_FA_HOT_BLOCK 256
+
+typedef struct {
+    uint64_t nbk1;
+    uint64_t nbk2;
+    uint64_t nbv1;
+    uint64_t nbv2;
+    int32_t  n_map;    // blocks of cells per stream
+    int32_t  cache_q8; // q8_0, else q4_0
+    int32_t  pool_q8;
+} ggml_metal_kargs_flash_attn_ext_hot;
+
 // gather the K/V cache rows referenced by the kv_rows lists into contiguous F16 buffers
 typedef struct {
     int32_t  ne11;      // number of rows per list (n_kv_rows)
@@ -421,6 +455,17 @@ typedef struct {
     uint64_t nb21;      // V source strides (ne23 = 1)
     uint64_t nb22;
 } ggml_metal_kargs_flash_attn_ext_rows;
+
+// the same for whole chunks, only where a chunk is not one run of cache rows
+// dst: [first cache row of each chunk, -1 if gathered], then K at k_off and V at v_off, with the row strides of the cache
+typedef struct {
+    int32_t  ne11;      // number of rows per list (n_kv_rows)
+    int32_t  ne11_kv;   // number of rows of the cache
+    uint64_t k_off;
+    uint64_t v_off;
+    uint64_t nb11;      // bytes of one row, all heads
+    uint64_t nb21;
+} ggml_metal_kargs_flash_attn_ext_rows_chunk;
 
 typedef struct {
     int32_t  ne11;
@@ -438,6 +483,8 @@ typedef struct {
     uint64_t nb31;
     uint64_t nb32;
     uint64_t nb33;
+    uint64_t nbk_row; // bytes of one K row; nb11 can be larger for an interleaved cache
+    uint64_t nbv_row;
 } ggml_metal_kargs_flash_attn_ext_pad;
 
 typedef struct {
@@ -484,6 +531,15 @@ typedef struct {
     float    m1;
     int32_t  n_head_log2;
     float    logit_softcap;
+    int32_t  ne_r0;
+    int32_t  q_off;
+    uint64_t nb_r1;
+    uint64_t nb_r2;
+    uint64_t nb_r3;
+    uint64_t nb_s1;
+    uint64_t nb_s2;
+    uint64_t nb_i1;   // indexed bias: bins row of one query (0 without it)
+    uint64_t nb_i3;
 } ggml_metal_kargs_flash_attn_ext;
 
 typedef struct {
@@ -520,6 +576,16 @@ typedef struct {
     int32_t  n_head_log2;
     float    logit_softcap;
     int32_t  n_kv_max_padded;
+    int32_t  ne_r0;   // banded: rel extent, 0 for plain attention
+    int32_t  q_off;   // banded: ne11 - ne01
+    uint64_t nb_r1;
+    uint64_t nb_r2;
+    uint64_t nb_r3;
+    uint64_t nb_s1;   // per-query sinks, 0 for one sink per head
+    uint64_t nb_s2;
+    uint64_t nb_i1;   // indexed bias: bins row of one query (0 without it)
+    uint64_t nb_i3;
+    int32_t  mask_bits; // the mask holds one bit per cell (ggml_top_k_mask_bits): every listed cell is seen
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {
@@ -556,6 +622,36 @@ typedef struct {
 } ggml_metal_kargs_mul_mm;
 
 typedef struct {
+    int32_t  ne10;
+    int32_t  ne11;
+    int32_t  ne12;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb13;
+} ggml_metal_kargs_mul_mm_cvt;
+
+typedef struct {
+    int32_t  ne00;
+    uint64_t nb01;
+} ggml_metal_kargs_mul_mm_dq;
+
+typedef struct {
+    int32_t  K;
+    int32_t  M;      // src1 rows (tokens)
+    int32_t  N;      // src0 rows
+    int32_t  lda;    // src1 row stride, in halfs
+    int32_t  ldb;    // src0 row stride, in halfs
+    int32_t  ldd;    // dst row stride, in floats
+    int32_t  tiles_m;
+    int32_t  tiles_n;
+    int32_t  swz;
+    int32_t  bk;     // K step between threadgroup barriers
+    int32_t  k_beg;  // K range of this dispatch (split-K)
+    int32_t  k_end;
+    int32_t  accum;  // add to dst instead of overwriting it
+} ggml_metal_kargs_mul_mm_nax;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;
@@ -576,6 +672,180 @@ typedef struct {
     int16_t  r2;
     int16_t  r3;
 } ggml_metal_kargs_mul_mv;
+
+typedef struct {
+    float    scale;
+    float    bias;
+    int32_t  n_silu; // rows [0, n_silu) also get silu in the second output
+} ggml_metal_kargs_mul_mv_scale_silu;
+
+typedef struct {
+    int32_t  n_embd;
+    int32_t  n4;
+    float    eps;
+    int32_t  ne_w1;  // norm weight rows: streams or 1
+    uint64_t nb_x1;
+    uint64_t nb_r1;
+    uint64_t nb_r2;
+    uint64_t nb_p0;
+    uint64_t nb_p1;
+    uint64_t nb_d1;
+    uint64_t nb_d2;
+    uint64_t nb_w1;
+    uint64_t nb_y1;
+    uint64_t nb_y2;
+    // FC_dsv4_hcpn_postsig: post[c] = pscale*sigmoid(inject[c]) + pbias
+    float    pscale;
+    float    pbias;
+} ggml_metal_kargs_dsv4_hc_post_norm;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne00_t;
+    int32_t  ne01;
+    float    eps;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nbz1;
+    uint64_t nbz2;
+    uint64_t nbz3;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    int32_t  silu;
+} ggml_metal_kargs_norm_sigmul;
+
+typedef struct {
+    int32_t  n_kv;
+    int32_t  m1;
+    int32_t  m2;
+    int32_t  m3;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  n_top;
+    int32_t  n_pick;
+    int32_t  n_blk;
+    int32_t  n_extra;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    uint64_t nbm1;
+    uint64_t nbm2;
+    uint64_t nbm3;
+    uint64_t nbs1;
+    uint64_t nbs2;
+    uint64_t nbs3;
+    uint64_t nbb0;
+    uint64_t nbb1;
+    uint64_t nbe0;
+    uint64_t nbe1;
+    uint64_t nbe2;
+    uint64_t nbe3;
+} ggml_metal_kargs_qsa_topk;
+
+typedef struct {
+    int32_t  n_q;      // q heads (k heads follow, then v heads), 128 channels each
+    int32_t  n_c;      // total conv channels C
+    int32_t  n_t;      // tokens in ubatch (1..8)
+    int32_t  keep;     // 1: store [s0, s1, s2, x_0..x_{n_t-1}] (3 + n_t cols), 0: store final 3 cols
+    int32_t  ne00;
+    int32_t  ne00_t;
+    int32_t  nth;
+    uint64_t nb_h1;    // conv_hist column stride (bytes)
+    uint64_t nb_hd1;   // hist_dst column stride (bytes)
+    uint64_t nb_x1;    // x token stride (bytes)
+    uint64_t nb_w1;    // conv weight channel stride (bytes)
+    uint64_t nb_q1;
+    uint64_t nb_q2;
+    uint64_t nb_k1;
+    uint64_t nb_k2;
+    float    eps_q;
+    float    eps_k;
+    float    scale_q;
+    float    scale_k;
+} ggml_metal_kargs_gdn_conv_replay;
+
+typedef struct {
+    int32_t  h_k;      // q/k heads (v head h reads q/k head h % h_k)
+    int32_t  ne22;     // tokens in ubatch (1..8)
+    int32_t  n_pend;   // pending slot capacity (n_rs_seq + 1)
+    int32_t  n_st;     // pending tokens stored by store_inputs: min(ne22, n_pend)
+    int32_t  keep;     // 1: state_dst receives post-replay state, 0: final state
+    int32_t  ne00;
+    int32_t  ne00_t;
+    int32_t  nsg;      // simdgroups per threadgroup (128 / nr)
+    int32_t  silu;     // 0: sigmoid(z) (qwen4exp), 1: silu(z) (qwen35)
+    float    eps;
+    uint64_t nb_q1;
+    uint64_t nb_q2;
+    uint64_t nb_k1;
+    uint64_t nb_k2;
+    uint64_t nb_v1;
+    uint64_t nb_v2;
+    uint64_t nb_al0;
+    uint64_t nb_al1;
+    uint64_t nb_be0;
+    uint64_t nb_be1;
+    uint64_t nb_pk1;
+    uint64_t nb_pk2;
+    uint64_t nb_pv1;
+    uint64_t nb_pv2;
+    uint64_t nb_pgb1;
+    uint64_t nb_pgb2;
+    uint64_t nb_dpv1;
+    uint64_t nb_dpv2;
+    uint64_t nb_dpg1;
+    uint64_t nb_dpg2;
+    uint64_t nb_dpb1;
+    uint64_t nb_dpb2;
+    uint64_t nb_z1;
+    uint64_t nb_z2;
+    uint64_t nb_o1;
+    uint64_t nb_o2;
+} ggml_metal_kargs_gdn_delta_replay;
+
+typedef struct {
+    int32_t  h_k;
+    int32_t  n_st;
+    uint64_t nb_k1;
+    uint64_t nb_k2;
+    uint64_t nb_dpk1;
+    uint64_t nb_dpk2;
+} ggml_metal_kargs_gdn_spk_store;
+
+typedef struct {
+    int32_t  n_q;     // q heads (the k heads follow, then the v heads), 128 channels each
+    int32_t  ne00;
+    int32_t  ne00_t;
+    int32_t  nth;     // the nth of ggml_metal_op_norm (32), kept for the reduction order
+    uint64_t nb_s1;   // conv state row stride (one row of 3 columns per channel)
+    uint64_t nb_x1;
+    uint64_t nb_w1;
+    uint64_t nb_q1;
+    uint64_t nb_k1;
+    float    eps_q;
+    float    eps_k;
+    float    scale_q;
+    float    scale_k;
+} ggml_metal_kargs_gdn_conv_step;
+
+typedef struct {
+    int32_t  h_k;     // q/k heads (the v head h reads q/k head h % h_k)
+    int32_t  ne22;
+    int32_t  ne00;
+    int32_t  ne00_t;
+    int32_t  nth;     // the nth of ggml_metal_op_norm (32), kept for the reduction order
+    uint64_t nb_q1;
+    uint64_t nb_k1;
+    uint64_t nb_v1;
+    uint64_t nb_al0;
+    uint64_t nb_be0;
+    uint64_t nb_z1;
+    uint64_t nb_o1;
+    float    eps;
+    int32_t  silu;
+} ggml_metal_kargs_gdn_delta_step;
 
 typedef struct {
     int32_t  ne00;
@@ -606,6 +876,8 @@ typedef struct {
     int32_t  ne21; // n_tokens
     int32_t  ne20;  // n_expert_used
     uint64_t nb21;
+    int32_t  nr1;  // entries per tile
+    int32_t  nc;   // chunks of tokens
 } ggml_metal_kargs_mul_mm_id_map0;
 
 typedef struct {
@@ -714,6 +986,8 @@ typedef struct {
     int32_t  IL;
     int32_t  K;
     int32_t  s0;
+    int32_t  OL;
+    int32_t  OC;
     uint64_t nb0;
     uint64_t nb1;
 } ggml_metal_kargs_conv_transpose_1d;
@@ -827,6 +1101,8 @@ typedef struct {
     int32_t  KH;
     int32_t  KW;
     int32_t  KHW; // KH * KW, pre-computed on CPU to save GPU resources
+    int32_t  OW;
+    int32_t  OH;
 } ggml_metal_kargs_im2col;
 
 typedef struct {
@@ -1068,6 +1344,24 @@ typedef struct {
     uint64_t nb83;
 } ggml_metal_kargs_gated_delta_net;
 
+// GGML_METAL_GDN_BLOCKS: tokens per block, state rows per simdgroup
+#define OP_GDN_BLOCK_NT 16
+#define OP_GDN_BLOCK_NR 16
+
+// the coefficients of a block of tokens for one value head (kernel_gdn_blocks_prep)
+#define OP_GDN_BLOCK_COEF_SIZE (2*2*OP_GDN_BLOCK_NT*OP_GDN_BLOCK_NT*2 + 2*OP_GDN_BLOCK_NT*4 + OP_GDN_BLOCK_NT*4 + 16)
+
+// GGML_METAL_CONV_ROWS: the short convolution of a prompt over token rows
+typedef struct {
+    int32_t  n_ch;
+    int32_t  n_tokens;
+    uint64_t nb_hc; // history: stride of a channel
+    uint64_t nb_ht; // history: stride of a token
+    uint64_t nb_x;  // rows
+    uint64_t nb_w;
+    uint64_t nb_d;
+} ggml_metal_kargs_conv_rows;
+
 typedef struct {
     int32_t  ne00;
     int32_t  ne01;
@@ -1109,6 +1403,16 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb3;
 } ggml_metal_kargs_get_rows;
+
+// rows of a K/V cache and its pool (ggml_get_rows_set_hot)
+typedef struct {
+    uint64_t nbh0;     // head of a pool row
+    uint64_t nbh1;     // cell of the pool
+    int32_t  n_head;
+    int32_t  n_map;
+    int32_t  cache_q8; // q8_0, else q4_0
+    int32_t  pool_q8;
+} ggml_metal_kargs_get_rows_hot;
 
 typedef struct {
     int32_t  nk0;
@@ -1353,6 +1657,8 @@ typedef struct {
     uint64_t nbw3;
     uint64_t nbm1;
     uint64_t nbm3;
+    float    w_val;  // FC_lightning_indexer_w_const: every head weight
+    int32_t  m_range; // the mask holds the range [first, last) of the keys that a row sees (I32)
 } ggml_metal_kargs_lightning_indexer;
 
 typedef struct {

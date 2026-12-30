@@ -74,6 +74,7 @@ struct llama_kv_rows_slice {
 // meta information about KV cells that can be part of multiple sequences at the same time
 // TODO: add unit tests
 class llama_kv_cells {
+    friend struct llama_kv_row_pack;
 public:
     using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
 
@@ -141,6 +142,27 @@ public:
     // return 0 if no cells are used
     uint32_t used_max_p1() const {
         return used.empty() ? 0 : *used.rbegin() + 1;
+    }
+
+    // the longest run of empty cells [lo, hi), returns lo
+    uint32_t longest_empty(uint32_t & lo, uint32_t & hi) const {
+        uint32_t best = 0;
+        uint32_t len  = 0;
+        uint32_t next = 0; // the cell after the last used one
+        for (const uint32_t i : used) {
+            if (i - next > len) {
+                best = next;
+                len  = i - next;
+            }
+            next = i + 1;
+        }
+        if (pos.size() - next > len) {
+            best = next;
+            len  = pos.size() - next;
+        }
+        lo = best;
+        hi = best + len;
+        return lo;
     }
 
     bool get_has_shift() const {
@@ -434,6 +456,25 @@ public:
         return -1;
     }
 
+    // call fn(cell) for the cells of seq_id in [i0, i1), i0 and i1 are multiples of 64 (or i1 is past the end), until it returns false
+    template <typename F>
+    void seq_for_cells(llama_seq_id seq_id, uint32_t i0, uint32_t i1, F && fn) const {
+        const auto & bits = seq_bits[seq_id];
+        for (uint32_t w = i0/64; w < (i1 + 63)/64 && w < bits.size(); ++w) {
+            for (uint64_t b = bits[w]; b != 0; b &= b - 1) {
+                if (!fn(64*w + (uint32_t) ctz64(b))) {
+                    return;
+                }
+            }
+        }
+    }
+
+    bool seq_any(llama_seq_id seq_id, uint32_t i0, uint32_t i1) const {
+        bool any = false;
+        seq_for_cells(seq_id, i0, i1, [&](uint32_t) { any = true; return false; });
+        return any;
+    }
+
     // number of cells that contain seq_id
     uint32_t seq_n_cells(llama_seq_id seq_id) const {
         assert(seq_id >= 0);
@@ -452,7 +493,44 @@ public:
         return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
     }
 
-    // get the lists of the cells that contain any of the sequences of each slice, in cell order
+    // first cell and last cell + 1 that carry seq_id at a position >= p_min (p_min < 0: at any position), false if there is none
+    bool seq_cell_range(llama_seq_id seq_id, llama_pos p_min, uint32_t & lo, uint32_t & hi) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        const auto & bits = seq_bits[seq_id];
+
+        auto word = [&](size_t w) {
+            uint64_t b = bits[w];
+            if (p_min >= 0) {
+                for (uint64_t r = b; r != 0; r &= r - 1) {
+                    const uint32_t i = w*64 + first_bit(r);
+                    if (pos[i] < p_min) {
+                        b &= ~(1ull << (i%64));
+                    }
+                }
+            }
+            return b;
+        };
+
+        for (size_t w = 0; w < bits.size(); ++w) {
+            if (const uint64_t b = bits[w] ? word(w) : 0) {
+                lo = w*64 + first_bit(b);
+                for (size_t v = bits.size(); v-- > w; ) {
+                    if (uint64_t e = bits[v] ? word(v) : 0) {
+                        hi = v*64;
+                        for (; e != 0; e >>= 1) {
+                            ++hi;
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // list cells in position order for a single sequence, in cell order for a union of sequences
     // one list of max `n_per_seq` for each slice, padded with -1
     // the cells of slice s at a position below slices[s].p_min are skipped
     LLAMA_ATTRIBUTE_NOINLINE
@@ -468,6 +546,41 @@ public:
 
             int32_t * dst = data + s*n_per_seq;
             int32_t * end = dst + n_per_seq;
+
+            // reusing a freed cell must not change the order of the attention sum
+            if (slices[s].seq_ids.size() == 1) {
+                const llama_seq_id seq_id = slices[s].seq_ids.front();
+                const auto & sp = seq_pos[seq_id];
+
+                std::fill(dst, end, -1);
+                if (sp.empty()) {
+                    continue;
+                }
+
+                const llama_pos base = sp.begin()->first;
+                bool dense = base >= pm && int64_t(sp.rbegin()->first) - base + 1 == int64_t(sp.size());
+                if (dense) {
+                    GGML_ASSERT(sp.size() <= (size_t) n_per_seq);
+                    const auto & bits = seq_bits[seq_id];
+                    for (uint32_t w = 0; w < n_words; ++w) {
+                        for (uint64_t b = bits[w]; b != 0; b &= b - 1) {
+                            const int32_t i = 64*w + ctz64(b);
+                            const int32_t j = pos[i] - base;
+                            dense &= dst[j] < 0;
+                            dst[j] = i;
+                        }
+                    }
+                }
+
+                // gaps and repeated positions can cancel out in the range check above
+                if (!dense) {
+                    for (auto it = sp.lower_bound({ pm, 0 }); it != sp.end(); ++it) {
+                        GGML_ASSERT(dst < end);
+                        *dst++ = it->second;
+                    }
+                }
+                continue;
+            }
 
             for (uint32_t w = 0; w < n_words; ++w) {
                 uint64_t word = 0;
@@ -557,7 +670,7 @@ public:
 
         pos[i] = p;
 
-        used.insert(i);
+        used.insert(used.end(), i);
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
@@ -614,6 +727,18 @@ public:
     }
 
 private:
+    // index of the lowest set bit of a non-zero word
+    static uint32_t first_bit(uint64_t b) {
+        uint32_t n = 0;
+        for (uint32_t s = 32; s > 0; s /= 2) {
+            if ((b & ((1ull << s) - 1)) == 0) {
+                b >>= s;
+                n  += s;
+            }
+        }
+        return n;
+    }
+
     bool has_shift = false;
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
@@ -669,7 +794,8 @@ private:
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
-        seq_pos[s].insert({ pos[i], i });
+        // the tokens of a prompt come in order: the end is tried first, any other place is found as without the hint
+        seq_pos[s].insert(seq_pos[s].end(), { pos[i], i });
 
         if (seq_bits[s].empty()) {
             seq_bits[s].assign((pos.size() + 63)/64, 0);
@@ -680,18 +806,20 @@ private:
 
     // remove cell i
     void seq_pos_rm(uint32_t i) {
-        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        for (size_t s = 0, n = seq[i].count(); n > 0; ++s) {
             if (seq[i].test(s)) {
-                seq_pos_dec(s, i);
+                seq_pos_dec((llama_seq_id) s, i);
+                --n;
             }
         }
     }
 
     // add cell i
     void seq_pos_add(uint32_t i) {
-        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        for (size_t s = 0, n = seq[i].count(); n > 0; ++s) {
             if (seq[i].test(s)) {
-                seq_pos_inc(s, i);
+                seq_pos_inc((llama_seq_id) s, i);
+                --n;
             }
         }
     }

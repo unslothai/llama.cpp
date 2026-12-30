@@ -25,14 +25,22 @@ add_library(${TARGET} STATIC
     server-tools.h
     server-mcp.cpp
     server-mcp.h
+    server-storage.cpp
+    server-storage.h
     server-schema.cpp
     server-schema.h
     server-slot-sched.cpp
     server-slot-sched.h
+    server-host-ram.cpp
+    server-host-ram.h
 )
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Haiku")
+    target_link_libraries(${TARGET} PUBLIC network)
 endif()
 
 target_include_directories(${TARGET} PRIVATE ../mtmd)
@@ -54,6 +62,8 @@ add_library(${TARGET}
     server-models.h
     server-models-sched.cpp
     server-models-sched.h
+    server-service.cpp
+    server-service.h
 )
 set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 

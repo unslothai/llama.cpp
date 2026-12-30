@@ -160,7 +160,7 @@ llama_model_glm4_moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     ASSERT_EMBD_OR_TOKEN(ubatch);
     if (ubatch.token) {
         ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
-        tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
+        tok_embd = build_get_rows_scaled(tok_embd_w, inp->tokens);
     } else {
         tok_embd = inp->embd;
     }
@@ -288,7 +288,7 @@ llama_model_glm4_moe::graph::graph(const llm_graph_params & params) : llm_graph_
     inpL = build_inp_embd(model.tok_embd);
 
     bool use_mrope = hparams.use_mrope();
-    if (ubatch.embd && !use_mrope) {
+    if (ubatch.has_embd() && !use_mrope) {
         // unfortunately, we need to forcefully stop here, to avoid users complaining about wrong results
         GGML_ABORT("This GGUF does not support multimodal. Please reconvert it.");
     }

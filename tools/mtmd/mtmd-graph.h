@@ -16,6 +16,10 @@ struct build_vit_opts {
     // TODO @ngxson : merge attn_mask and attn_mask_layers into one call
     std::vector<ggml_tensor *> attn_mask_layers; // one per layer
 
+    // window attention without a mask: { patches per window, number of windows } in token order, for the layers set in attn_windows_layers
+    std::vector<std::pair<int64_t, int64_t>> attn_windows;
+    std::vector<bool>                        attn_windows_layers;
+
     // hook at layer output embeddings
     std::function<void(ggml_tensor * cur, int il)> callback_layer_out = nullptr;
 

@@ -31,14 +31,25 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 // available ops:
 //
 
+// extra buffer of a MUL_MAT for the tensor paths (0 when GGML_METAL_MM_F16_ACT and GGML_METAL_MM_NAX are off):
+// the f16 activations, then the f16 weights of the NAX mat-mat
+size_t ggml_metal_op_mul_mat_extra_f16_act(const struct ggml_tensor * op, bool has_tensor, bool has_nax);
+
 // tokens per expert
+// GGML_METAL_GDN_BLOCKS: room for the coefficients of the blocks behind the result, 0 when the op runs token by token
+size_t ggml_metal_op_gated_delta_net_extra_coef(const struct ggml_tensor * op, bool has_tensor);
+
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const struct ggml_tensor * op);
 
 // id map [n_tokens, n_expert]
 size_t ggml_metal_op_mul_mat_id_extra_ids(const struct ggml_tensor * op);
 
+// offsets of the id map built in chunks [n_expert, n_chunks + 1]
+size_t ggml_metal_op_mul_mat_id_extra_cnt(const struct ggml_tensor * op);
+
 // return true if we should use the FA vector kernel for this op
 bool ggml_metal_op_flash_attn_ext_use_vec(const struct ggml_tensor * op);
+void ggml_metal_fa_gqa_matrix_set_default(bool has_tensor);
 
 size_t ggml_metal_op_flash_attn_ext_extra_pad(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_blk(const struct ggml_tensor * op);
@@ -46,6 +57,10 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_idx(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_rows(const struct ggml_tensor * op);
+
+// how many query heads share a matrix tile of nqptg rows (1 = off), over how many workgroups the K/V chunks are split,
+// and whether the K/V row lists are read as runs of cache rows
+int32_t ggml_metal_op_flash_attn_ext_gqa(const struct ggml_tensor * op, int32_t nqptg, int32_t * nwg, bool * has_rows);
 
 size_t ggml_metal_op_argmax_extra(const struct ggml_tensor * op);
 

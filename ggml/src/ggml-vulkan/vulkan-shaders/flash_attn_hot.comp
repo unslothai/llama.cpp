@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#version 450
+
+// Flash attention over a K/V cache with blocks of 256 cells in two types (ggml-fa-hot.h): q4_0 or q8_0 in each of the two.
+// Both are read in place. One workgroup handles NH Q heads that share a K/V head, for one query and one part of the cells.
+//  - every subgroup works on its own cells and keeps its own maximum, the results are combined at the end
+//  - Q has 16 bits as two bytes, all sums are integer or fp32
+//  - K/V blocks are read as aligned words: a block has 2 bytes of scale. Rows may start at any even byte
+//    (head sizes such as 96), HALVES says that some do not start at a word
+// The parts of the cells are combined by flash_attn_split_k_reduce.comp.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (constant_id = 0) const uint WG   = 128;
+layout (constant_id = 1) const uint NH   = 1;   // Q heads per workgroup
+layout (constant_id = 2) const uint DK   = 64;  // multiple of 32
+layout (constant_id = 3) const uint DV   = 64;  // multiple of 32
+layout (constant_id = 4) const uint SG   = 32;  // subgroup size
+layout (constant_id = 5) const uint S    = 2;   // lanes per row of K, power of 2, divides DK/32
+layout (constant_id = 6) const uint NV   = 8;   // lanes per row of V, power of 2
+layout (constant_id = 7) const uint Flags = 0;
+layout (constant_id = 8) const uint Bins = 0;   // indexed bias
+layout (constant_id = 9) const uint Types = 2;  // bit 0: the cache is q8_0, bit 1: the pool is q8_0, else q4_0
+
+const bool HAS_MASK = (Flags & 1) != 0;
+const bool CLAMP    = (Flags & 2) != 0; // the number of cells is not a multiple of WG
+const bool SOFTCAP  = (Flags & 4) != 0;
+const bool ALIBI    = (Flags & 8) != 0;
+const bool HAS_ROWS = (Flags & 16) != 0; // the cells come from a list of whole blocks, one list per stream
+const bool HALVES   = (Flags & 32) != 0;
+const bool HAS_BIAS = Bins != 0;
+
+const uint NB  = DK/32;        // blocks per row of K
+const uint NC  = NB/S;         // of which a lane reads
+const uint NW  = DV/(8*NV);    // groups of 8 values of V per lane
+const uint NE  = 8*NW;
+const bool V_ONE = NW == 1 || NW == 2 || NW == 4; // the values of a lane lie in one block
+const uint NSG = WG/SG;
+const uint QW  = NH*DK/4;
+
+layout (push_constant) uniform parameter {
+    uint n_kv;
+    uint ne1;   // Q heads
+    uint ne2;   // queries
+    uint k_num; // parts of the cells
+    uint ratio; // Q heads per K/V head
+    uint n_map;
+    uint nem1;
+    uint nem2;
+    uint nem3;
+    // in floats
+    uint nbq1;
+    uint nbq2;
+    uint nbq3;
+    // in units of 2 bytes
+    uint nbk1;
+    uint nbk2;
+    uint nbk3;
+    uint nbv1;
+    uint nbv2;
+    uint nbv3;
+    uint hk1;
+    uint hk2;
+    uint hv0;
+    uint hv1;
+    uint hv2;
+    uint n_head_log2;
+    float scale;
+    float softcap;
+    float m0;
+    float m1;
+    uint o_lm;  // start of the sums and maxima in the output
+} p;
+
+layout (binding = 0) readonly buffer Q  {float data_q[];};
+layout (binding = 1) readonly buffer K  {uint data_k[];};
+layout (binding = 2) readonly buffer V  {uint data_v[];};
+layout (binding = 3) readonly buffer M  {float16_t data_m[];};
+layout (binding = 4) readonly buffer H  {uint data_h[];};
+layout (binding = 5) readonly buffer MP {int data_map[];};
+layout (binding = 6) writeonly buffer O {float data_o[];};
+layout (binding = 7) readonly buffer BT {float data_bias[];};
+layout (binding = 8) readonly buffer BI {int data_bins[];};
+layout (binding = 9) readonly buffer RW {int data_rows[];};
+
+const float NEG = uintBitsToFloat(0xFEFFFFFF); // -FLT_MAX/2
+const float KQ_MAX_OFFSET = 3.0f*0.6931f;
+
+shared uint  q_hi[QW];
+shared uint  q_lo[QW];
+shared float q_d[NH*NB];
+shared int   q_sum[NH*NB];
+shared float ps[WG*NH];
+shared float vs[WG*NE];
+
+float VKQ[NH][NE];
+float KQ_max[NH];
+float KQ_sum[NH];
+
+uint tid, lS, lV, sg0;
+uint query, iq2, iq3, q_base, m_base, k_base, v_base, hk_base, hv_base;
+
+uint word(const bool hot, const bool is_v, const uint i) {
+    return hot ? data_h[i] : is_v ? data_v[i] : data_k[i];
+}
+
+float slope(const uint h) {
+    const float base = h < p.n_head_log2 ? p.m0 : p.m1;
+    const int   e    = int(h < p.n_head_log2 ? h + 1 : 2*(h - p.n_head_log2) + 1);
+    return pow(base, float(e));
+}
+
+// 16 bit integers 256*hi + lo with one scale per 32 values
+void quantize_q() {
+    [[unroll]] for (uint b = tid; b < NH*NB; b += WG) {
+        const uint base = q_base + (b/NB)*p.nbq2 + (b%NB)*32;
+        float x[32];
+        float amax = 0.0;
+        [[unroll]] for (uint i = 0; i < 32; ++i) {
+            x[i] = p.scale*data_q[base + i];
+            amax = max(amax, abs(x[i]));
+        }
+        const float id = amax > 0.0 ? 32512.0/amax : 0.0; // 127*256
+        int sum = 0;
+        [[unroll]] for (uint i = 0; i < 32; i += 4) {
+            uint hi = 0;
+            uint lo = 0;
+            [[unroll]] for (uint e = 0; e < 4; ++e) {
+                const int v = int(roundEven(x[i + e]*id));
+                const int h = (v + 128) >> 8;
+                hi  |= uint(h & 0xFF) << (8*e);
+                lo  |= uint((v - 256*h) & 0xFF) << (8*e);
+                sum += v;
+            }
+            q_hi[b*8 + i/4] = hi;
+            q_lo[b*8 + i/4] = lo;
+        }
+        q_d[b]   = amax/32512.0;
+        q_sum[b] = -8*sum;
+    }
+}
+
+// WG cells from column k0 of the mask, all in one block of cells. r_base: the row of the first one in the cache or in the pool
+void tile(const bool hot, const uint k0, const uint r_base) {
+    const uint kb = hot ? hk_base : k_base;
+    const uint vb = hot ? hv_base : v_base;
+    const uint k1 = hot ? p.hk1 : p.nbk1;
+    const uint v1 = hot ? p.hv1 : p.nbv1;
+    const uint i_max  = CLAMP ? p.n_kv - 1 - k0 : 0;
+    const bool is8 = (Types & (hot ? 2 : 1)) != 0;
+    const uint half_words = is8 ? 17 : 9; // per block
+    const uint nw = is8 ? 8 : 4;
+
+    // the cell of this lane
+    const uint cell = k0 + tid;
+    float m    = 0.0;
+    bool  live = !CLAMP || tid <= i_max;
+    if (HAS_MASK && live) {
+        m    = float(data_m[m_base + cell]);
+        live = m > -3.0e38;
+    }
+    if (!subgroupAny(live)) {
+        return;
+    }
+
+    // K*Q: S rows, NC blocks of each
+    float s[S][NH];
+    [[unroll]] for (uint c = 0; c < NC; ++c) {
+        const uint b = lS + c*S;
+        uint  w[S][8];
+        float d[S];
+        [[unroll]] for (uint r = 0; r < S; ++r) {
+            uint i = tid - lS + r;
+            if (CLAMP) {
+                i = min(i, i_max);
+            }
+            const uint a2 = kb + (r_base + i)*k1 + b*half_words;
+            const uint a  = a2 >> 1;
+            const bool odd = ((HALVES ? a2 : b) & 1) != 0;
+            uint prev = word(hot, false, a);
+            d[r] = unpackHalf2x16(odd ? prev >> 16 : prev).x;
+            [[unroll]] for (uint e = 0; e < nw; ++e) {
+                const uint next = word(hot, false, a + 1 + e);
+                w[r][e] = odd ? next : (prev >> 16) | (next << 16);
+                prev = next;
+            }
+        }
+        [[unroll]] for (uint j = 0; j < NH; ++j) {
+            const uint qb = j*NB + b;
+            uint qh[8];
+            uint ql[8];
+            [[unroll]] for (uint e = 0; e < 8; ++e) {
+                qh[e] = q_hi[qb*8 + e];
+                ql[e] = q_lo[qb*8 + e];
+            }
+            const float qd = q_d[qb];
+            const int   qs = q_sum[qb];
+            [[unroll]] for (uint r = 0; r < S; ++r) {
+                int acc = 0;
+                int low = 0;
+                [[unroll]] for (uint e = 0; e < nw; ++e) {
+                    if (is8) {
+                        acc += dotPacked4x8EXT(int32_t(w[r][e]), int32_t(qh[e]));
+                        low += dotPacked4x8EXT(int32_t(w[r][e]), int32_t(ql[e]));
+                    } else {
+                        const int32_t w0 = int32_t( w[r][e]       & 0x0F0F0F0F);
+                        const int32_t w1 = int32_t((w[r][e] >> 4) & 0x0F0F0F0F);
+                        acc += dotPacked4x8EXT(w0, int32_t(qh[e])) + dotPacked4x8EXT(w1, int32_t(qh[e + 4]));
+                        low += dotPacked4x8EXT(w0, int32_t(ql[e])) + dotPacked4x8EXT(w1, int32_t(ql[e + 4]));
+                    }
+                }
+                acc = acc*256 + low + (is8 ? 0 : qs);
+                const float t = float(acc)*(d[r]*qd);
+                s[r][j] = c == 0 ? t : s[r][j] + t;
+            }
+        }
+    }
+
+    float KQ[NH];
+    bool above = false;
+    [[unroll]] for (uint j = 0; j < NH; ++j) {
+        // halving exchange: bit h of the lane selects the rows it keeps
+        [[unroll]] for (uint h = S/2; h > 0; h >>= 1) {
+            const bool up = (lS & h) != 0;
+            [[unroll]] for (uint r = 0; r < h; ++r) {
+                const float keep = up ? s[r + h][j] : s[r][j];
+                const float send = up ? s[r][j]     : s[r + h][j];
+                s[r][j] = keep + subgroupShuffleXor(send, h);
+            }
+        }
+        float x = s[0][j];
+        if (SOFTCAP) {
+            x = p.softcap*tanh(x);
+        }
+        x += ALIBI ? slope(iq2 + j)*m : m;
+        if (HAS_BIAS && live) {
+            const uint bin = uint(data_bins[query*p.n_kv + cell]);
+            if (bin < Bins) {
+                x += data_bias[(query*p.ne1 + iq2 + j)*Bins + bin];
+            }
+        }
+        KQ[j] = live ? x : NEG;
+        above = above || KQ[j] + KQ_MAX_OFFSET > KQ_max[j];
+    }
+    if (subgroupAny(above)) {
+        [[unroll]] for (uint j = 0; j < NH; ++j) {
+            const float m_new = subgroupMax(max(KQ_max[j], KQ[j] + KQ_MAX_OFFSET));
+            const float f = exp(KQ_max[j] - m_new);
+            KQ_max[j]  = m_new;
+            KQ_sum[j] *= f;
+            [[unroll]] for (uint e = 0; e < NE; ++e) {
+                VKQ[j][e] *= f;
+            }
+        }
+    }
+    [[unroll]] for (uint j = 0; j < NH; ++j) {
+        const float x = live ? exp(KQ[j] - KQ_max[j]) : 0.0;
+        KQ_sum[j] += x;
+        ps[tid*NH + j] = x;
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+
+    [[unroll]] for (uint r = 0; r < NV; ++r) {
+        const uint i  = sg0 + r*(SG/NV) + (tid - sg0)/NV;
+        const uint ic = CLAMP ? min(i, i_max) : i;
+        const uint a  = vb + (r_base + ic)*v1;
+        uint  o;
+        bool  odd;
+        float d;
+        float x[NE];
+        [[unroll]] for (uint g = 0; g < NW; ++g) {
+            if (g == 0 || !V_ONE) {
+                const uint b  = (lV*NW + g) >> 2;
+                const uint o2 = a + b*half_words;
+                o   = o2 >> 1;
+                odd = ((HALVES ? o2 : b) & 1) != 0;
+                const uint d0 = word(hot, true, o);
+                d = unpackHalf2x16(odd ? d0 >> 16 : d0).x;
+            }
+            const uint iw = V_ONE ? (lV*NW & 3) + g : (lV*NW + g) & 3;
+            const uint l0 = word(hot, true, o + iw);
+            const uint l1 = word(hot, true, o + iw + 1);
+            const uint lo = odd ? l1 : (l0 >> 16) | (l1 << 16);
+            if (is8) {
+                const uint h0 = word(hot, true, o + iw + 4);
+                const uint h1 = word(hot, true, o + iw + 5);
+                const uint hi = odd ? h1 : (h0 >> 16) | (h1 << 16);
+                [[unroll]] for (int e = 0; e < 4; ++e) {
+                    x[8*g + e]     = d*float(bitfieldExtract(int(lo), 8*e, 8));
+                    x[8*g + e + 4] = d*float(bitfieldExtract(int(hi), 8*e, 8));
+                }
+            } else {
+                [[unroll]] for (int e = 0; e < 4; ++e) {
+                    x[8*g + e]     = d*(float(bitfieldExtract(lo, 8*e,     4)) - 8.0);
+                    x[8*g + e + 4] = d*(float(bitfieldExtract(lo, 8*e + 4, 4)) - 8.0);
+                }
+            }
+        }
+        [[unroll]] for (uint j = 0; j < NH; ++j) {
+            const float pr = ps[i*NH + j];
+            [[unroll]] for (uint e = 0; e < NE; ++e) {
+                VKQ[j][e] += pr*x[e];
+            }
+        }
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+}
+
+void main() {
+    // neighbours in the subgroup read neighbouring memory
+    tid = gl_SubgroupID*SG + gl_SubgroupInvocationID;
+    sg0 = gl_SubgroupID*SG;
+    lS  = tid % S;
+    lV  = tid % NV;
+
+    const uint iq1   = gl_WorkGroupID.x / p.k_num;
+    const uint split = gl_WorkGroupID.x % p.k_num;
+    iq2 = gl_WorkGroupID.y*NH;
+    iq3 = gl_WorkGroupID.z;
+    query = iq3*p.nem1 + iq1;
+    const uint ik2 = iq2/p.ratio;
+
+    q_base  = iq3*p.nbq3 + iq2*p.nbq2 + iq1*p.nbq1;
+    m_base  = HAS_MASK ? (((iq3 % p.nem3)*p.nem2 + iq2 % p.nem2)*p.nem1 + iq1)*p.n_kv : 0;
+    k_base  = iq3*p.nbk3 + ik2*p.nbk2;
+    v_base  = iq3*p.nbv3 + ik2*p.nbv2;
+    hk_base = ik2*p.hk2;
+    hv_base = p.hv0 + ik2*p.hv2;
+
+    quantize_q();
+    barrier();
+
+    [[unroll]] for (uint j = 0; j < NH; ++j) {
+        KQ_max[j] = NEG;
+        KQ_sum[j] = 0.0;
+        [[unroll]] for (uint e = 0; e < NE; ++e) {
+            VKQ[j][e] = 0.0;
+        }
+    }
+
+    [[dont_unroll]] for (uint k0 = split*WG; k0 < p.n_kv; k0 += p.k_num*WG) {
+        const int cell = HAS_ROWS ? data_rows[iq3*p.n_kv + k0] : int(k0);
+        if (cell < 0) {
+            continue; // the end of a list, all of it is masked
+        }
+        const int slot = data_map[iq3*p.n_map + uint(cell)/256];
+        if (slot < 0) {
+            tile(false, k0, uint(cell));
+        } else {
+            tile(true, k0, uint(slot)*256 + uint(cell)%256);
+        }
+    }
+
+    // combine the subgroups
+    barrier();
+    if (gl_SubgroupInvocationID == 0) {
+        [[unroll]] for (uint j = 0; j < NH; ++j) {
+            ps[gl_SubgroupID*NH + j] = KQ_max[j];
+        }
+    }
+    barrier();
+    [[unroll]] for (uint j = 0; j < NH; ++j) {
+        float m_new = ps[j];
+        [[unroll]] for (uint g = 1; g < NSG; ++g) {
+            m_new = max(m_new, ps[g*NH + j]);
+        }
+        const float f = exp(KQ_max[j] - m_new);
+        KQ_max[j] = m_new;
+        KQ_sum[j] = subgroupAdd(KQ_sum[j]*f);
+        [[unroll]] for (uint e = 0; e < NE; ++e) {
+            VKQ[j][e] *= f;
+        }
+    }
+    barrier();
+    if (gl_SubgroupInvocationID == 0) {
+        [[unroll]] for (uint j = 0; j < NH; ++j) {
+            ps[gl_SubgroupID*NH + j] = KQ_sum[j];
+        }
+    }
+    barrier();
+    [[unroll]] for (uint j = 0; j < NH; ++j) {
+        // one row per head: the layout that flash_attn_split_k_reduce.comp reads
+        const uint part = p.k_num*(iq1 + p.ne2*iq3) + split;
+        const uint o    = p.ne1*part + iq2 + j;
+        if (tid == 0) {
+            float sum = 0.0;
+            [[unroll]] for (uint g = 0; g < NSG; ++g) {
+                sum += ps[g*NH + j];
+            }
+            const uint lm = p.o_lm + 2*p.ne1*part + iq2 + j;
+            data_o[lm]         = sum;
+            data_o[lm + p.ne1] = KQ_max[j];
+        }
+        barrier();
+        [[unroll]] for (uint e = 0; e < NE; ++e) {
+            vs[tid*NE + e] = VKQ[j][e];
+        }
+        barrier();
+        [[unroll]] for (uint i = tid; i < DV; i += WG) {
+            // value i = byte e of group g of 8 values
+            const uint g    = (i/32)*4 + (i%16)/4;
+            const uint lane = g/NW;
+            const uint pos  = (g%NW)*8 + ((i%32)/16)*4 + i%4;
+            float x = 0.0;
+            [[unroll]] for (uint t = lane; t < WG; t += NV) {
+                x += vs[t*NE + pos];
+            }
+            data_o[o*DV + i] = x;
+        }
+    }
+}

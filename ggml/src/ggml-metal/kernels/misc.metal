@@ -252,7 +252,7 @@ constant bool FC_pad_circular [[function_constant(FC_PAD + 0)]];
 
 // circular means on a torus, so the coordinates wrap around
 static inline int32_t wrap_around(int32_t coord, int32_t size) {
-    return (coord + size) % size;
+    return ((coord % size) + size) % size;
 }
 
 kernel void kernel_pad_f32(
@@ -541,6 +541,37 @@ template [[host_name("kernel_snake_f16")]]  kernel void kernel_snake<half>(const
 template [[host_name("kernel_snake_bf16")]] kernel void kernel_snake<bfloat>(constant ggml_metal_kargs_snake &, device const bfloat *, device const float *, device const float *, device bfloat *, uint, uint, uint);
 #endif
 
+constant bool FC_snake_channels_first [[function_constant(FC_SNAKE + 0)]]; // x is [C, T], a / b collapse to [C, 1]
+constant bool FC_snake_div            [[function_constant(FC_SNAKE + 1)]]; // sin(a*x)^2 / b instead of sin(a*x)^2 * inv_b
+
+template <typename T>
+kernel void kernel_snake_ext(
+        constant ggml_metal_kargs_snake & args,
+        device const T     * x,
+        device const float * a,
+        device const float * b,
+        device       T     * dst,
+        uint         tgpig [[threadgroup_position_in_grid]],
+        uint         tpitg [[thread_position_in_threadgroup]],
+        uint         ntg   [[threads_per_threadgroup]]) {
+
+    const int idx = tgpig * ntg + tpitg;
+    if (idx >= args.T * args.C) {
+        return;
+    }
+
+    const int   c  = FC_snake_channels_first ? idx % args.C : idx / args.T;
+    const float xi = float(x[idx]);
+    const float si = sin(a[c] * xi);
+    dst[idx] = T(FC_snake_div ? xi + si * si / b[c] : xi + si * si * b[c]);
+}
+
+template [[host_name("kernel_snake_ext_f32")]]  kernel void kernel_snake_ext<float>(constant ggml_metal_kargs_snake &, device const float *, device const float *, device const float *, device float *, uint, uint, uint);
+template [[host_name("kernel_snake_ext_f16")]]  kernel void kernel_snake_ext<half>(constant ggml_metal_kargs_snake &, device const half *, device const float *, device const float *, device half *, uint, uint, uint);
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_snake_ext_bf16")]] kernel void kernel_snake_ext<bfloat>(constant ggml_metal_kargs_snake &, device const bfloat *, device const float *, device const float *, device bfloat *, uint, uint, uint);
+#endif
+
 template<int N, typename src_t>
 kernel void kernel_fwht(
         constant ggml_metal_kargs_fwht & args,
@@ -812,6 +843,72 @@ kernel void kernel_dsv4_hc_pre_gated_f32(
     *(device float *) (dst + i0*args.nb_d0 + it*args.nb_d1) = args.scale*result;
 }
 
+// same expressions, threads and reduction order as kernel_dsv4_hc_post_nocomb_f32 + kernel_rms_norm_mul_f32_4
+// FC_dsv4_hcpn_postsig: post[c] = pscale*sigmoid(inject[c]) + pbias, with the expressions of kernel_unary_impl
+constant bool FC_dsv4_hcpn_postsig [[function_constant(FC_DSV4_HC + 1)]];
+
+kernel void kernel_dsv4_hc_post_rms_norm_mul_f32(
+        constant ggml_metal_kargs_dsv4_hc_post_norm & args,
+        device const char * x,
+        device const char * residual,
+        device const char * post,
+        device const char * w,
+        device       char * dst_post,
+        device       char * dst_norm,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const int ic = tgpig.x;
+    const int it = tgpig.y;
+
+    device const float4 * xr = (device const float4 *) (x        + it*args.nb_x1);
+    device const float4 * rr = (device const float4 *) (residual + ic*args.nb_r1 + it*args.nb_r2);
+    device       float4 * hp = (device       float4 *) (dst_post + ic*args.nb_d1 + it*args.nb_d2);
+
+    float p = *(device const float *) (post + ic*args.nb_p0 + it*args.nb_p1);
+    if (FC_dsv4_hcpn_postsig) {
+        const float s = 1 / (1 + exp(-p));
+        p = args.pscale * s + args.pbias;
+    }
+
+    float sumf = 0.0f;
+
+    for (int i00 = tpitg.x; i00 < args.n4; i00 += ntg.x) {
+        const float4 h = xr[i00]*p + rr[i00];
+        hp[i00] = h;
+        sumf += dot(h, h);
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf/args.n_embd;
+    const float scale = 1.0f/sqrt(mean + args.eps);
+
+    device const float4 * f0 = (device const float4 *) (w        + (ic % args.ne_w1)*args.nb_w1);
+    device       float4 * yy = (device       float4 *) (dst_norm + ic*args.nb_y1 + it*args.nb_y2);
+
+    for (int i00 = tpitg.x; i00 < args.n4; i00 += ntg.x) {
+        yy[i00] = (hp[i00]*scale)*f0[i00];
+    }
+}
+
 kernel void kernel_dsv4_hc_post_nocomb_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         device const char * x,
@@ -1008,3 +1105,263 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
+
+// ggml_top_k_mask_bits: one bit per cell, one threadgroup per row. args.n_kv is the number of cells
+kernel void kernel_top_k_mask_bits(
+        constant ggml_metal_kargs_top_k_mask & args,
+        device const char * top_k,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i1 = tgpig.x;
+    const int i2 = tgpig.y;
+    const int i3 = tgpig.z;
+
+    top_k += i1*args.nbk1 + i2*args.nbk2 + i3*args.nbk3;
+    score += i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3;
+    extra += i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3;
+
+    device atomic_uint * drow = (device atomic_uint *) (dst + i1*args.nb1 + i2*args.nb2 + i3*args.nb3);
+
+    for (int i = tiitg; i < args.n_kv/32; i += ntg.x) {
+        atomic_store_explicit(&drow[i], 0u, memory_order_relaxed);
+    }
+
+    threadgroup_barrier(mem_flags::mem_device);
+
+    for (int i = tiitg; i < args.n_top; i += ntg.x) {
+        const int32_t p = *(device const int32_t *) (top_k + i*args.nbk0);
+        if (p < 0 || p >= args.n_pick || !(*(device const float *) (score + p*args.nbs0) > -INFINITY)) {
+            continue;
+        }
+        for (int k = 0; k < args.n_blk; ++k) {
+            const int32_t c = *(device const int32_t *) (blocks + k*args.nbb0 + p*args.nbb1);
+            if (c >= 0 && c < args.n_kv) {
+                atomic_fetch_or_explicit(&drow[c/32], 1u << (c%32), memory_order_relaxed);
+            }
+        }
+    }
+
+    for (int i = tiitg; i < args.n_extra; i += ntg.x) {
+        const int32_t c = *(device const int32_t *) (extra + i*args.nbe0);
+        if (c >= 0 && c < args.n_kv) {
+            atomic_fetch_or_explicit(&drow[c/32], 1u << (c%32), memory_order_relaxed);
+        }
+    }
+}
+
+constant bool FC_qsa_topk_has_blocks [[function_constant(FC_QSA_TOPK + 0)]];
+constant bool FC_qsa_topk_has_extra  [[function_constant(FC_QSA_TOPK + 1)]];
+
+// the key of ggml_top_k_f2ui (kernel_top_k_f32_i32), so the threshold and the ties are those of the radix TOP_K
+static inline uint qsa_topk_key(float f) {
+    uint y = as_type<uint>(f);
+    if ((y & 0x80000000u) != 0u) {
+        y ^= 0xFFFFFFFFu;
+    } else {
+        y |= 0x80000000u;
+    }
+    return y;
+}
+
+// TOP_K + TOP_K_MASK, one threadgroup per row: the picks are selected as the radix kernel_top_k_f32_i32 selects them
+// (same keys and 8-bit passes, ties by the lowest pick index), then masked as kernel_top_k_mask_fill + kernel_top_k_mask
+// BITS: dst holds one bit per cell (ggml_top_k_mask_bits), there is no mask
+template <typename T, bool BITS>
+kernel void kernel_qsa_topk_mask(
+        constant ggml_metal_kargs_qsa_topk & args,
+        device const char * mask,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst,
+        threadgroup uint  * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i1 = tgpig.x;
+    const int i2 = tgpig.y;
+    const int i3 = tgpig.z;
+
+    const int nth = ntg.x;
+    const int n   = args.n_pick;
+
+    device const float * srow = (device const float *) (score + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3);
+    device const T     * mrow = (device const T     *) (mask  + (i1 % args.m1)*args.nbm1 + (i2 % args.m2)*args.nbm2 + (i3 % args.m3)*args.nbm3);
+    device       T     * drow = (device       T     *) (dst   + i1*args.nb1 + i2*args.nb2 + i3*args.nb3);
+
+    threadgroup atomic_uint * hist  = (threadgroup atomic_uint *) shmem; // [256]
+    threadgroup uint        * sinfo = shmem + 256;                       // [2]: prefix, remaining
+    threadgroup uint        * ssum  = shmem + 256 + 32;                  // [32]: per simdgroup counts
+
+    device atomic_uint * dbit = (device atomic_uint *) drow;
+
+    if (BITS) {
+        for (int c = tiitg; c < args.n_kv/32; c += nth) {
+            atomic_store_explicit(&dbit[c], 0u, memory_order_relaxed);
+        }
+    } else {
+        for (int c = tiitg; c < args.n_kv; c += nth) {
+            drow[c] = T(-INFINITY);
+        }
+    }
+
+    const bool all = args.n_top >= n;
+
+    uint thr  = 0; // key of the n_top-th largest score
+    uint n_eq = 0; // picks at that key to keep
+
+    if (!all && args.n_top > 0) {
+        uint prefix = 0;
+        uint pmask  = 0;
+        uint want   = args.n_top;
+
+        for (short pass = 0; pass < 4; ++pass) {
+            const short shift = 24 - 8*pass;
+
+            for (int b = tiitg; b < 256; b += nth) {
+                atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int p = tiitg; p < n; p += nth) {
+                const uint k = qsa_topk_key(srow[p]);
+                if ((k & pmask) == prefix) {
+                    atomic_fetch_add_explicit(&hist[(k >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // the bin holding the want-th largest key: lane l scans bins 255 - 8*l down to 248 - 8*l
+            if (sgitg == 0) {
+                uint h[8];
+                uint tot = 0;
+                FOR_UNROLL (short j = 0; j < 8; ++j) {
+                    h[j] = atomic_load_explicit(&hist[255 - 8*tiisg - j], memory_order_relaxed);
+                    tot += h[j];
+                }
+
+                const uint before = simd_prefix_exclusive_sum(tot);
+
+                if (before < want && before + tot >= want) {
+                    uint cum = before;
+                    short b = 255 - 8*tiisg - 7;
+                    FOR_UNROLL (short j = 0; j < 8; ++j) {
+                        if (cum + h[j] >= want) {
+                            b = 255 - 8*tiisg - j;
+                            break;
+                        }
+                        cum += h[j];
+                    }
+
+                    sinfo[0] = prefix | ((uint) b << shift);
+                    sinfo[1] = want - cum;
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            prefix = sinfo[0];
+            want   = sinfo[1];
+            pmask |= 0xFFu << shift;
+        }
+
+        thr  = prefix;
+        n_eq = want;
+    }
+
+    // contiguous chunks per thread, so that ties are taken in pick order
+    const int chunk = (n + nth - 1)/nth;
+    const int p0    = min(n, (int) tiitg*chunk);
+    const int p1    = min(n, p0 + chunk);
+
+    uint eq_base = 0;
+
+    if (!all && args.n_top > 0) {
+        uint cnt = 0;
+        for (int p = p0; p < p1; ++p) {
+            cnt += qsa_topk_key(srow[p]) == thr ? 1u : 0u;
+        }
+
+        const uint excl = simd_prefix_exclusive_sum(cnt);
+        if (tiisg == N_SIMDWIDTH - 1) {
+            ssum[sgitg] = excl + cnt;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        eq_base = excl;
+        for (short s = 0; s < sgitg; ++s) {
+            eq_base += ssum[s];
+        }
+    }
+
+    // the scatter runs after the fill of the whole row
+    threadgroup_barrier(mem_flags::mem_device);
+
+    if (args.n_top > 0) {
+        uint eq_seen = eq_base;
+
+        for (int p = p0; p < p1; ++p) {
+            const float s = srow[p];
+
+            bool keep = all;
+            if (!all) {
+                const uint k = qsa_topk_key(s);
+                if (k > thr) {
+                    keep = true;
+                } else if (k == thr) {
+                    keep = eq_seen < n_eq;
+                    eq_seen++;
+                }
+            }
+
+            if (!keep || !(s > -INFINITY)) {
+                continue;
+            }
+
+            if (FC_qsa_topk_has_blocks) {
+                for (int k = 0; k < args.n_blk; ++k) {
+                    const int32_t c = *(device const int32_t *) (blocks + k*args.nbb0 + p*args.nbb1);
+                    if (c >= 0 && c < args.n_kv) {
+                        if (BITS) {
+                            atomic_fetch_or_explicit(&dbit[c/32], 1u << (c%32), memory_order_relaxed);
+                        } else {
+                            drow[c] = mrow[c];
+                        }
+                    }
+                }
+            } else if (!BITS && p < args.n_kv) {
+                drow[p] = mrow[p];
+            }
+        }
+    }
+
+    if (FC_qsa_topk_has_extra) {
+        for (int i = tiitg; i < args.n_extra; i += nth) {
+            const int32_t c = *(device const int32_t *) (extra + i*args.nbe0 + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3);
+            if (c >= 0 && c < args.n_kv) {
+                if (BITS) {
+                    atomic_fetch_or_explicit(&dbit[c/32], 1u << (c%32), memory_order_relaxed);
+                } else {
+                    drow[c] = mrow[c];
+                }
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_qsa_topk_mask<half,  false>) kernel_qsa_topk_mask_h_t;
+typedef decltype(kernel_qsa_topk_mask<float, false>) kernel_qsa_topk_mask_f_t;
+
+template [[host_name("kernel_qsa_topk_mask_f16")]] kernel kernel_qsa_topk_mask_h_t kernel_qsa_topk_mask<half,  false>;
+template [[host_name("kernel_qsa_topk_mask_f32")]] kernel kernel_qsa_topk_mask_f_t kernel_qsa_topk_mask<float, false>;
+template [[host_name("kernel_qsa_topk_mask_i32")]] kernel kernel_qsa_topk_mask_h_t kernel_qsa_topk_mask<half,  true>;

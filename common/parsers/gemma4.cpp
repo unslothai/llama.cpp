@@ -280,10 +280,17 @@ class gemma4_schema_parser {
     }
 };
 
-}  // namespace
+struct gemma4_dialect final : common_chat_dialect {
+    const char * name() const override { return "Gemma4"; }
 
-common_chat_params common_chat_params_init_gemma4(const common_chat_template &    tmpl,
-                                                         const autoparser::generation_params & inputs) {
+    common_chat_params init(
+            const common_chat_template & tmpl,
+            const autoparser::generation_params & inputs) const override;
+};
+
+common_chat_params gemma4_dialect::init(
+        const common_chat_template & tmpl,
+        const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
     data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
@@ -349,7 +356,10 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
         }
 
         auto consume_empty_channels = p.gbnf(p.zero_or_more(channel_start + p.negate(p.literal("thought"))), "");
-        auto thought = (p.peek(channel_start) + consume_empty_channels + p.ref("thought")) | p.negate(channel_start);
+        // Channel tokens that do not frame a thought: a channel closed without a name (<|channel><channel|>), one opened
+        // in front of plain text (<|channel> ability: 100%), a stray <channel|>. They are dropped, the text behind them is content.
+        auto stray_channels = p.gbnf(p.one_or_more(channel_end | (channel_start + p.negate(p.literal("thought")))), "");
+        auto thought = (p.peek(channel_start) + consume_empty_channels + p.ref("thought")) | stray_channels | p.negate(channel_start);
 
         if (has_response_format) {
             auto response_format = p.literal("```json") <<
@@ -402,8 +412,7 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
         }
 
         // Gemma 4 may emit an extra <|channel>thought\n<channel|> at the end of the content. It may
-        // also emit a single trailing <channel|> token. Consume all complete reasoning blocks and
-        // then stop at the first unmatched <channel|> token.
+        // also emit a single trailing <channel|> token. Consume all complete reasoning blocks and stray tokens.
         auto content = p.rule("content", p.content(p.until(channel_start | channel_end)));
         auto message = p.rule("message", thought + content);
         return start + p.one_or_more(message);
@@ -417,4 +426,13 @@ common_chat_params common_chat_params_init_gemma4(const common_chat_template &  
     }
 
     return data;
+}
+
+} // namespace
+
+std::unique_ptr<common_chat_dialect> common_chat_dialect_gemma4(const common_chat_template & tmpl) {
+    if (tmpl.source().find("'<|tool_call>call:'") != std::string::npos) {
+        return std::make_unique<gemma4_dialect>();
+    }
+    return nullptr;
 }

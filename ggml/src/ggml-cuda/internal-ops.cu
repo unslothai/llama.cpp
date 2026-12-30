@@ -1,7 +1,19 @@
+#include "common-context.cuh"
+#include "common-launch.cuh"
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <unordered_set>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#elif defined(_M_ARM64)
+#include <intrin.h>
+#endif
 
 #define CUDA_SAXPY_BLOCK_SIZE 256
 
@@ -48,17 +60,29 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 //   last_use I64 [n_expert, n_layer]: clock of the layer at the last use of each expert, -1 if not used
 //   clock    I64 [n_layer + 2]: tokens seen by each layer, then the hits and the misses of all layers
 //   decay    F32 [n_decay + n_class]: decay of the CRF after d tokens, then the least CRF of each class
+//   carry    I32 [n_layer]: fraction of a miss that each layer carries to its next assign with a share, in 1/65536
 // the kernels read host memory at its host address and use warps of 32 lanes
 // tests/test-moe-cache-ops.cpp has a reference of the ops on the host
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// HIP: only with GGML_HIP_CPU_EXPERTS=1, all on one stream, see internal-ops-hip.cuh
+#if !defined(GGML_USE_MUSA)
 #define GGML_CUDA_INTERNAL_CACHE_OPS
+#if !defined(GGML_USE_HIP)
+#define GGML_CUDA_INTERNAL_CACHE_ASYNC // ops on side streams
+#define CUDA_CACHE_ASSIGN_WARP // GGML_CUDA_CACHE_ASSIGN_QUICK, needs __match_any_sync
+// a build only for older cards runs on newer ones too, but its kernels have no warp scan: they take the serial one
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+#define CUDA_CACHE_ASSIGN_WARP_HERE
+#endif
+#endif
 
 #define CUDA_CACHE_BLOCK_SIZE 256
 #define CUDA_CACHE_FILL_BLOCKS 2
-#define CUDA_CACHE_FILL_STREAMS 3 // side streams of the copies, the one after them is for the book ops
+#define HIP_CACHE_FILL_BLOCKS 16 // as the compact fetch of moe-cache.cu
+#define CUDA_CACHE_FILL_STREAMS 3 // side streams of the copies, the one after them is for the book ops, the last one for the host calls
 #define CUDA_CACHE_MAX_SMEM (32*1024)
+#define CUDA_CACHE_SHARE_MAX_TOKENS 8 // tokens of an assign with a share
 
-static_assert(CUDA_CACHE_FILL_STREAMS + 1 == sizeof(ggml_cuda_internal_async::streams)/sizeof(cudaStream_t), "wrong number of side streams");
+static_assert(CUDA_CACHE_FILL_STREAMS + 2 == sizeof(ggml_cuda_internal_async::streams)/sizeof(cudaStream_t), "wrong number of side streams");
 
 struct cache_state {
     int32_t     * map;      // [n_expert, n_layer], NULL for book
@@ -192,6 +216,25 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
             }
         }
     }
+#if defined(GGML_USE_HIP)
+    // called by 32 threads, which are half a wave with 64 lanes
+    const unsigned int m_hip = (unsigned int) __ballot(empty);
+    if (m_hip != 0) {
+        return __shfl(s, __ffs(m_hip) - 1, 32);
+    }
+    int src_hip = lane;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const int64_t score_o = __shfl_xor((long long) score, offset, 32);
+        const int     src_o   = __shfl_xor(src_hip, offset, 32);
+        if (score_o > score || (score_o == score && src_o < src_hip)) {
+            score   = score_o;
+            src_hip = src_o;
+        }
+    }
+    s = __shfl(s, src_hip, 32);
+    return score < 0 ? -1 : s;
+#else
     const unsigned int m = __ballot_sync(0xffffffff, empty);
     if (m != 0) {
         return __shfl_sync(0xffffffff, s, __ffs(m) - 1, WARP_SIZE);
@@ -209,12 +252,16 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
     }
     s = __shfl_sync(0xffffffff, s, src, WARP_SIZE);
     return score < 0 ? -1 : s;
+#endif // defined(GGML_USE_HIP)
 }
 
 // one block, the list updates are serial
+// quick: up to WARP_SIZE ids, the serial scans for the first use of each expert and for the misses are done by one warp at once, same result
+// the ids of token t start at ids + t*stride
+template <bool quick>
 static __global__ void cache_assign(
-        const int32_t * ids_ptr, int32_t * dst_ptr, const cache_state st,
-        const int il, const int n_ids, const int n_tokens) {
+        const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, const cache_state st,
+        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero, const float promote, const int64_t stride) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
@@ -229,13 +276,16 @@ static __global__ void cache_assign(
     int32_t * s_ids   = s_miss  + n_ids;       // [n_ids]
     __shared__ int n_uniq;
     __shared__ int n_miss;
+    __shared__ int n_host; // the misses left to the host are the first ones of s_miss
 
     int32_t * map = st.map + (int64_t) il*st.n_expert;
 
+#if !defined(GGML_USE_HIP)
     // the kernels between two layers evict the lists from the caches, load them in parallel before the serial updates
     for (int i = 32*threadIdx.x; i < 4*st.n_slots + 2*st.n_class; i += 32*blockDim.x) {
         asm volatile("prefetch.global.L1 [%0];" :: "l"(st.key_of + i));
     }
+#endif
 
     for (int e = threadIdx.x; e < st.n_expert; e += blockDim.x) {
         s_slot[e]  = -2;
@@ -246,14 +296,35 @@ static __global__ void cache_assign(
     // the kernel reads the ids and the state from here on
     ggml_cuda_pdl_sync();
 
+    const int n_row = n_ids/n_tokens;
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
-        const int32_t e = ids[i];
+        const int32_t e = ids[(i/n_row)*stride + i%n_row];
         s_ids[i]       = e;
         s_slot[e]      = map[e];
         dst[n_ids + i] = -1;
     }
     __syncthreads();
 
+#ifdef CUDA_CACHE_ASSIGN_WARP_HERE
+    if constexpr (quick) {
+        if (threadIdx.x < WARP_SIZE) {
+            const int          i      = threadIdx.x;
+            const int32_t      e      = i < n_ids ? s_ids[i] : -1 - i; // no other lane has the value of a lane without an id
+            const unsigned int same   = __match_any_sync(0xffffffff, e);
+            const bool         first  = i < n_ids && __ffs(same) - 1 == i;
+            const unsigned int firsts = __ballot_sync(0xffffffff, first);
+            const int          k      = __popc(firsts & ((1u << i) - 1u));
+            if (first) {
+                s_uniq[k]  = e;
+                s_pos[k]   = i;
+                s_first[e] = k + 1;
+            }
+            if (i == 0) {
+                n_uniq = __popc(firsts);
+            }
+        }
+    } else
+#endif
     if (threadIdx.x == 0) {
         int n = 0;
         for (int i = 0; i < n_ids; ++i) {
@@ -276,10 +347,38 @@ static __global__ void cache_assign(
     }
     __syncthreads();
 
+    int n_miss_quick = 0;
+#ifdef CUDA_CACHE_ASSIGN_WARP_HERE
+    if constexpr (quick) {
+        if (threadIdx.x < WARP_SIZE) {
+            const int          k      = threadIdx.x;
+            const int32_t      e      = k < n_uniq ? s_uniq[k] : 0;
+            const int32_t      s      = k < n_uniq ? s_slot[e] : 0;
+            const unsigned int below  = (1u << k) - 1u;
+            const unsigned int misses = __ballot_sync(0xffffffff, k < n_uniq && s < 0);
+            const unsigned int hits   = __ballot_sync(0xffffffff, k < n_uniq && s >= 0);
+            if (k < n_uniq && s < 0) {
+                s_miss[__popc(misses & below)] = k;
+            } else if (k < n_uniq) {
+                const int h = __popc(hits & below);
+                st.log[3 + 2*h + 0] = e;
+                st.log[3 + 2*h + 1] = s;
+            }
+            n_miss_quick = __popc(misses);
+        }
+        __syncthreads();
+    }
+#endif
+
     if (threadIdx.x == 0) {
-        int n     = 0;
+        int n     = n_miss_quick;
         int n_hit = 0;
-        for (int k = 0; k < n_uniq; ++k) {
+#ifdef CUDA_CACHE_ASSIGN_WARP_HERE
+        const int k_serial = quick ? n_uniq : 0; // the warp has sorted all of them
+#else
+        const int k_serial = 0;
+#endif
+        for (int k = k_serial; k < n_uniq; ++k) {
             const int32_t s = s_slot[s_uniq[k]];
             if (s < 0) {
                 s_miss[n++] = k;
@@ -289,22 +388,84 @@ static __global__ void cache_assign(
                 n_hit++;
             }
         }
-        // the misses in expert order, so that consecutive experts often get consecutive slots
-        for (int i = 1; i < n; ++i) {
+
+        // with a share, part of the misses is left to the host once the cache is full, the carry keeps the share right on average
+        int n_keep = 0;
+        if (carry != nullptr) {
+            const uint64_t acc = (uint64_t) n*(*st.n_filled == st.n_slots ? share_q : 0) + (uint32_t) carry[il];
+            carry[il] = (int32_t) (acc & 0xffff);
+            n_keep    = (int) min(acc >> 16, (uint64_t) n);
+            if (promote > 0.0f && *st.n_filled == st.n_slots) {
+                // LLAMA_MOE_CPU_POOL_PROMOTE: the misses whose CRF (updated above for this use) reaches the threshold are copied,
+                // the host computes the others
+                n_keep = 0;
+                for (int i = 0; i < n; ++i) {
+                    n_keep += st.crf[(int64_t) il*st.n_expert + s_uniq[s_miss[i]]] < promote;
+                }
+            }
+        }
+        if (n_keep > 0) {
+            // the misses with the lowest CRF, all the misses are used at the same clock
+            const float * crf = st.crf + (int64_t) il*st.n_expert;
+            for (int i = 1; i < n; ++i) {
+                const int32_t k = s_miss[i];
+                const int32_t e = s_uniq[k];
+                int j = i;
+                for (; j > 0; --j) {
+                    const int32_t e_j = s_uniq[s_miss[j - 1]];
+                    if (!(crf[e_j] > crf[e] || (crf[e_j] == crf[e] && e_j > e))) {
+                        break;
+                    }
+                    s_miss[j] = s_miss[j - 1];
+                }
+                s_miss[j] = k;
+            }
+            // each gets one of the n_zero slots after the cached ones that its tokens do not use yet, a miss that gets none is copied
+            const int n_used = n_ids/n_tokens;
+            uint64_t token_zero[CUDA_CACHE_SHARE_MAX_TOKENS] = { 0 };
+            for (int i = 0; i < n_keep; ) {
+                const int32_t e = s_uniq[s_miss[i]];
+                uint64_t used = 0;
+                for (int k = 0; k < n_ids; ++k) {
+                    if (s_ids[k] == e) {
+                        used |= token_zero[k/n_used];
+                    }
+                }
+                const int z = used == ~0ull ? 64 : __ffsll((long long) ~used) - 1;
+                if (z >= n_zero) {
+                    n_keep--;
+                    const int32_t t = s_miss[i];
+                    s_miss[i]      = s_miss[n_keep];
+                    s_miss[n_keep] = t;
+                    continue;
+                }
+                for (int k = 0; k < n_ids; ++k) {
+                    if (s_ids[k] == e) {
+                        token_zero[k/n_used] |= 1ull << z;
+                    }
+                }
+                s_slot[e] = st.n_slots + z;
+                i++;
+            }
+        }
+
+        // the copied misses in expert order, so that consecutive experts often get consecutive slots
+        for (int i = n_keep + 1; i < n; ++i) {
             const int32_t k = s_miss[i];
             int j = i;
-            for (; j > 0 && s_uniq[s_miss[j - 1]] > s_uniq[k]; --j) {
+            for (; j > n_keep && s_uniq[s_miss[j - 1]] > s_uniq[k]; --j) {
                 s_miss[j] = s_miss[j - 1];
             }
             s_miss[j] = k;
         }
         n_miss = n;
+        n_host = n_keep;
     }
     __syncthreads();
 
     if (threadIdx.x < WARP_SIZE) {
         const int lane = threadIdx.x;
-        for (int i = 0; i < n_miss; ++i) {
+        for (int i = n_host; i < n_miss; ++i) {
             const int32_t k = s_miss[i];
             const int32_t e = s_uniq[k];
             const int32_t v = cache_victim(st, il, s_slot, lane);
@@ -319,10 +480,15 @@ static __global__ void cache_assign(
                 s_slot[e]    = v;
                 cache_move(st, v, cache_class_of(st, il*st.n_expert + e));
                 dst[n_ids + s_pos[k]] = e;
-                st.log[3 + 2*(n_uniq - n_miss + i) + 0] = e;
-                st.log[3 + 2*(n_uniq - n_miss + i) + 1] = v;
+                st.log[3 + 2*(n_uniq - n_miss + i - n_host) + 0] = e;
+                st.log[3 + 2*(n_uniq - n_miss + i - n_host) + 1] = v;
             }
+#if defined(GGML_USE_HIP)
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
+            __builtin_amdgcn_wave_barrier();
+#else
             __syncwarp();
+#endif
         }
     }
     __syncthreads();
@@ -330,15 +496,19 @@ static __global__ void cache_assign(
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
         const int32_t e      = s_ids[i];
         const int32_t s      = s_slot[e];
+        const bool    host   = s >= st.n_slots;
         const bool    copied = dst[n_ids + s_pos[s_first[e] - 1]] >= 0;
         dst[i]           = s;
-        dst[2*n_ids + i] = copied ? -1 : s;
+        dst[2*n_ids + i] = copied || host ? -1 : s;
         dst[3*n_ids + i] = copied ? s : -1;
+        if (carry != nullptr) {
+            dst[4*n_ids + i] = host ? e : -1;
+        }
     }
 
     if (threadIdx.x == 0) {
         st.log[0] = n_uniq - n_miss;
-        st.log[1] = n_miss;
+        st.log[1] = n_miss - n_host;
         st.log[2] = n_tokens;
     }
 }
@@ -369,11 +539,14 @@ static __global__ void cache_book(const cache_state st, const int il) {
 }
 
 // ggml_internal_cache_assign: give a cache slot to each selected expert of a layer
-// args: ids I32 [n_used, n_tokens]: the selected experts, in [0, n_expert), then map, lru, crf, last_use, clock, decay
-// params: layer, n_slots, n_class
+// args: ids I32 [n_used, n_tokens]: the selected experts, in [0, n_expert), then map, lru, crf, last_use, clock, decay, and carry for a share
+// params: layer, n_slots, n_class, and for a share: the share of the misses in 1/65536, n_zero
 // dst:  I32 [n_used*n_tokens, 4]: the slot of each selected expert, the expert to copy to that slot (-1 if none),
 //       the slot if the expert was cached (else -1), the slot if the expert is copied (else -1)
 // a miss takes an empty slot, else the least recently used slot of each class with the max age/2^class
+// with a share, dst is [n_used*n_tokens, 5]: once all the slots are in use, the share of the misses with the lowest CRF is left to the host.
+// such an expert is not cached: its slot is one of the n_zero slots after the cached ones, which no other expert of its tokens has (a miss
+// that gets none is copied), it is -1 in the two planes after it, and the last plane has the expert, -1 for the others
 // the CRF and the list position of the hits, the clock and the counters are left to ggml_internal_cache_book,
 // which must run before the next assign on the same state
 static size_t ggml_cuda_internal_cache_assign_smem(const ggml_tensor * op) {
@@ -388,21 +561,70 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
     const cache_state st    = cache_state_init(op, op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6]);
     const int64_t     n_ids = ggml_nelements(ids);
 
-    return ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
-        op->ne[0] == n_ids && op->ne[1] == 4 && n_ids > 0 &&
+    const ggml_tensor * carry = op->src[7];
+    if (carry != nullptr) {
+        const int64_t share_q = op->op_params[GGML_INTERNAL_OP_PARAMS + 3];
+        const int64_t n_zero  = op->op_params[GGML_INTERNAL_OP_PARAMS + 4];
+        if (carry->type != GGML_TYPE_I32 || !ggml_is_contiguous(carry) || ggml_nelements(carry) != st.n_layer ||
+                share_q < 0 || share_q > 65536 || n_zero < 0 || n_zero > 64 || ggml_nrows(ids) > CUDA_CACHE_SHARE_MAX_TOKENS) {
+            return false;
+        }
+    }
+
+    // the ids of the tokens may be rows of a wider tensor, as the top-k leaves them
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    const bool ids_ok = ggml_is_contiguous(ids);
+#else
+    const bool ids_ok = ggml_is_contiguous(ids) || (ggml_is_matrix(ids) && ids->nb[0] == sizeof(int32_t) && ids->nb[1] % sizeof(int32_t) == 0 && ids->nb[1] >= ids->ne[0]*sizeof(int32_t));
+#endif
+    return ids->type == GGML_TYPE_I32 && ids_ok && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
+        op->ne[0] == n_ids && op->ne[1] == (carry != nullptr ? 5 : 4) && n_ids > 0 &&
         std::min<int64_t>(n_ids, st.n_expert) <= std::min(st.n_slots, st.n_log) &&
         ggml_cuda_internal_cache_assign_smem(op) <= CUDA_CACHE_MAX_SMEM;
 }
 
+// param 5 (with a share): the CRF a miss needs to be copied once every slot is filled (LLAMA_MOE_CPU_POOL_PROMOTE), 0 = the share rule
+static float promote_of(const ggml_tensor * op) {
+    float p = 0.0f;
+    if (op->src[7] != nullptr) {
+        memcpy(&p, &op->op_params[GGML_INTERNAL_OP_PARAMS + 5], sizeof(float));
+    }
+    return p > 0.0f && p < 1e30f ? p : 0.0f;
+}
+
+// GGML_CUDA_CACHE_ASSIGN_QUICK=1 (default off): the lookup of up to 32 selected experts without serial scans (NVIDIA Volta and newer)
+static bool ggml_cuda_cache_assign_quick(const int device) {
+#ifdef CUDA_CACHE_ASSIGN_WARP
+    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_CACHE_ASSIGN_QUICK"); return env != nullptr && atoi(env) != 0; }();
+    return enabled && ggml_cuda_info().devices[device].cc >= GGML_CUDA_CC_VOLTA;
+#else
+    GGML_UNUSED(device);
+    return false;
+#endif
+}
+
 static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * ids = dst->src[0];
-    const int32_t       il  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    const ggml_tensor * ids   = dst->src[0];
+    const ggml_tensor * carry = dst->src[7];
+    const int32_t       il    = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
 
     const cache_state st = cache_state_init(dst, dst->src[1], dst->src[2], dst->src[3], dst->src[4], dst->src[5], dst->src[6]);
 
     const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), ggml_cuda_internal_cache_assign_smem(dst), ctx.stream());
-    ggml_cuda_kernel_launch(cache_assign, launch_params,
-        (const int32_t *) ids->data, (int32_t *) dst->data, st, il, (int) ggml_nelements(ids), (int) ggml_nrows(ids));
+    const bool    quick  = ggml_cuda_cache_assign_quick(ctx.device) && ggml_nelements(ids) <= WARP_SIZE;
+    const int64_t stride = ggml_is_contiguous(ids) ? ids->ne[0] : (int64_t) (ids->nb[1]/sizeof(int32_t));
+    if (quick || !ggml_is_contiguous(ids)) {
+        static std::atomic<uint32_t> logged{0};
+        const uint32_t form = (quick ? 1 : 0) + (ggml_is_contiguous(ids) ? 0 : 2);
+        if ((logged.fetch_or(1u << form) & (1u << form)) == 0) {
+            GGML_LOG_INFO("%s: lookup of %d experts%s%s\n", __func__, (int) ggml_nelements(ids), quick ? ", scans by one warp if this build has them for the card (GGML_CUDA_CACHE_ASSIGN_QUICK=1)" : "",
+                ggml_is_contiguous(ids) ? "" : ", ids read where the top-k left them (LLAMA_MOE_CACHE_IDS_IN_PLACE=1)");
+        }
+    }
+    ggml_cuda_kernel_launch(quick ? cache_assign<true> : cache_assign<false>, launch_params,
+        (const int32_t *) ids->data, (int32_t *) dst->data, carry ? (int32_t *) carry->data : nullptr, st, il,
+        (int) ggml_nelements(ids), (int) ggml_nrows(ids),
+        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4], promote_of(dst), stride);
 }
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
@@ -464,6 +686,24 @@ static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
     return (const char *) (intptr_t) addr;
 }
 
+#if defined(GGML_USE_HIP)
+static void * hip_host_dev_ptr(const void * ptr);
+#endif
+
+// true if the device reads and writes the host memory at its host address
+static bool ggml_cuda_internal_host_mapped(const void * ptr) {
+#if defined(GGML_USE_HIP)
+    return hip_host_dev_ptr(ptr) != nullptr;
+#else
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return attr.type == cudaMemoryTypeHost && attr.devicePointer == ptr;
+#endif
+}
+
 static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
     const ggml_tensor * fills = op->src[0];
     const ggml_tensor * rows  = op->src[1];
@@ -476,15 +716,7 @@ static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {
 
     // the device must be able to read the host memory at its host address, a graph that is only measured has none
     const char * host = ggml_cuda_internal_cache_fill_host(op);
-    if (host == nullptr) {
-        return true;
-    }
-    cudaPointerAttributes attr;
-    if (cudaPointerGetAttributes(&attr, host) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    return attr.type == cudaMemoryTypeHost && attr.devicePointer == host;
+    return host == nullptr || ggml_cuda_internal_host_mapped(host);
 }
 
 static bool cache_overlap(const ggml_tensor * a, const ggml_tensor * b) {
@@ -493,6 +725,7 @@ static bool cache_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     return a->buffer == b->buffer && a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
 }
 
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
 // stream dst waits for the work that stream src got so far
 static void cache_stream_wait(ggml_cuda_internal_async & as, cudaStream_t dst, cudaStream_t src) {
     if (as.event == nullptr) {
@@ -516,10 +749,20 @@ static void cache_join_fills(ggml_backend_cuda_context & ctx) {
     }
     as.fills.clear();
 }
+#endif // GGML_CUDA_INTERNAL_CACHE_ASYNC
 
 // the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
 // the cached rows are read while the missing ones are copied, and the copies of a layer run next to each other
 static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(GGML_USE_HIP)
+    const ggml_tensor * rows = dst->src[1];
+    const char        * host = (const char *) hip_host_dev_ptr(ggml_cuda_internal_cache_fill_host(dst));
+    GGML_ASSERT(host != nullptr);
+
+    const ggml_cuda_kernel_launch_params launch_params(dim3(HIP_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
+    ggml_cuda_kernel_launch(cache_fill, launch_params,
+        (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dst->op_params[GGML_INTERNAL_OP_PARAMS + 2]]);
+#else
     ggml_cuda_internal_async & as = *ctx.internal_async;
     const ggml_tensor * rows = dst->src[1];
     const int32_t       dim  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
@@ -542,6 +785,7 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
     ggml_cuda_kernel_launch(cache_fill, launch_params,
         (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+#endif // defined(GGML_USE_HIP)
 }
 
 // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
@@ -560,14 +804,20 @@ static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_
 
     const cache_state st = cache_state_init(dst, nullptr, dst, dst->src[2], dst->src[3], dst->src[4], dst->src[5]);
 
+#if defined(GGML_USE_HIP)
+    GGML_UNUSED(as);
+    cudaStream_t side = ctx.stream();
+#else
     cudaStream_t side = cache_side_stream(as, CUDA_CACHE_FILL_STREAMS);
     cache_stream_wait(as, side, ctx.stream());
     as.books.push_back(dst);
+#endif
 
     const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
     ggml_cuda_kernel_launch(cache_book, launch_params, st, il);
 }
 
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
 static bool cache_is_fill(const ggml_tensor * node) {
     const char * id = ggml_internal_op_id(node);
     return id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0;
@@ -588,11 +838,436 @@ static bool cache_reads_fill(const ggml_cuda_internal_async & as, const ggml_ten
     }
     return false;
 }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+#endif // GGML_CUDA_INTERNAL_CACHE_ASYNC
+
+// a function of the host called from within the graph, e.g. to compute part of a layer on the CPU while the device computes the rest
+//
+// ggml_internal_host_call: copy tensors to host memory and call a function of the host
+// args: cond I32, then up to 3 more tensors of any type
+// params: address of the host memory (int64), of the function void (*)(void *) (int64) and of its argument (int64)
+// the host memory gets the number of elements >= 0 of cond (int32) and, if it is not 0, the args from byte 64 on, one after the other,
+// each padded to 64 bytes. Then the function is called, in any case
+// result: I32 [1], that number
+// the copy and the call run on a side stream next to the nodes after the op, until a node takes the result
+// the function is called by the thread that queues the graph or waits for the backend, which has the threads of the application to compute:
+// the stream waits for it on a thread of the CUDA runtime. If no thread comes in time, e.g. because it waits for the device
+// in some other way, that thread calls the function
+// the thread of the runtime spins while it waits: an application is slowed down by it when its own threads or other programs
+// use all the CPUs
+#define CUDA_HOST_CALL_MAX_ARGS 4
+#define CUDA_HOST_CALL_ARGS 64
+#define CUDA_HOST_CALL_TIMEOUT_MS 100
+
+struct host_call_args {
+    const char * data[CUDA_HOST_CALL_MAX_ARGS];
+    int64_t      size[CUDA_HOST_CALL_MAX_ARGS];
+    int          n;
+};
+
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
+// one block, the arguments are small
+static __global__ void host_call_store(const host_call_args args, char * host_ptr, int32_t * dst_ptr) {
+    char    * GGML_CUDA_RESTRICT host = host_ptr;
+    int32_t * GGML_CUDA_RESTRICT dst  = dst_ptr;
+
+    __shared__ int count;
+    if (threadIdx.x == 0) {
+        count = 0;
+    }
+    __syncthreads();
+
+    const int32_t * cond = (const int32_t *) args.data[0];
+    int n = 0;
+    for (int64_t i = threadIdx.x; i < args.size[0]/4; i += blockDim.x) {
+        n += cond[i] >= 0;
+    }
+    if (n > 0) {
+        atomicAdd(&count, n);
+    }
+    __syncthreads();
+
+    if (count > 0) {
+        int64_t offset = CUDA_HOST_CALL_ARGS;
+        for (int a = 0; a < args.n; ++a) {
+            const char * s = args.data[a];
+            char       * d = host + offset;
+            if ((((uintptr_t) s | (uintptr_t) d | (uintptr_t) args.size[a]) & 15) == 0) {
+                for (int64_t i = threadIdx.x; i < args.size[a]/16; i += blockDim.x) {
+                    ((int4 *) d)[i] = ((const int4 *) s)[i];
+                }
+            } else if ((((uintptr_t) s | (uintptr_t) args.size[a]) & 3) == 0) {
+                for (int64_t i = threadIdx.x; i < args.size[a]/4; i += blockDim.x) {
+                    ((int32_t *) d)[i] = ((const int32_t *) s)[i];
+                }
+            } else {
+                for (int64_t i = threadIdx.x; i < args.size[a]; i += blockDim.x) {
+                    d[i] = s[i];
+                }
+            }
+            offset += (args.size[a] + 63) & ~(int64_t) 63;
+        }
+    }
+
+    if (threadIdx.x == 0) {
+        dst[0]            = count;
+        *(int32_t *) host = count;
+    }
+
+    // the host reads the memory after the kernel
+    __threadfence_system();
+}
+
+static void host_call_run(ggml_cuda_internal_async::host_request * req) {
+    req->fn(req->user);
+    req->n_served.fetch_add(1);
+}
+
+// call the function of the host call that waits for it, if any
+static void host_call_serve(ggml_cuda_internal_async & as) {
+    ggml_cuda_internal_async::host_request * req = as.pending.exchange(nullptr);
+    if (req != nullptr) {
+        host_call_run(req);
+    }
+}
+
+#endif // GGML_CUDA_INTERNAL_CACHE_ASYNC
+
+// one step of a wait without a system call
+static inline void host_call_relax() {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#elif defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(_M_ARM64)
+    __yield();
+#endif
+}
+
+#if defined(GGML_USE_HIP)
+#include "internal-ops-hip.cuh"
+#else
+// on a thread of the CUDA runtime, one call at a time: they are on one stream
+static void CUDART_CB host_call_gate(void * data) {
+    ggml_cuda_internal_async::host_request * req = (ggml_cuda_internal_async::host_request *) data;
+
+    const int64_t n = req->n_served.load();
+    req->as->pending.store(req);
+
+    // the wait yields only now and then: a loop of yields is a loop of system calls, and those slow down the thread that computes
+    // on the other logical CPU of the core
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int64_t i = 1; req->n_served.load() == n; ++i) {
+        if (i % 1024 != 0) {
+            host_call_relax();
+            continue;
+        }
+        std::this_thread::yield();
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(CUDA_HOST_CALL_TIMEOUT_MS)) {
+            ggml_cuda_internal_async::host_request * expected = req;
+            if (req->as->pending.compare_exchange_strong(expected, nullptr)) {
+                host_call_run(req);
+            }
+        }
+    }
+}
+
+#include "internal-ops-mailbox.cuh"
+#endif // defined(GGML_USE_HIP)
+
+static void * ggml_cuda_internal_address(const ggml_tensor * op, const int i) {
+    int64_t addr;
+    memcpy(&addr, &op->op_params[GGML_INTERNAL_OP_PARAMS + 2*i], sizeof(addr));
+    return (void *) (intptr_t) addr;
+}
+
+static bool ggml_cuda_internal_host_call_supported(const ggml_tensor * op) {
+    int n_args = 0;
+    while (n_args < GGML_MAX_SRC && op->src[n_args] != nullptr) {
+        if (!ggml_is_contiguous(op->src[n_args])) {
+            return false;
+        }
+        n_args++;
+    }
+    if (n_args == 0 || n_args > CUDA_HOST_CALL_MAX_ARGS || op->src[0]->type != GGML_TYPE_I32 || op->type != GGML_TYPE_I32 || ggml_nelements(op) != 1) {
+        return false;
+    }
+
+    // a graph that is only measured has no host memory
+    const void * host = ggml_cuda_internal_address(op, 0);
+#if defined(GGML_USE_HIP)
+    if (host != nullptr && !hip_is_mailbox(host)) {
+        return false;
+    }
+#endif
+    return host == nullptr || ((uintptr_t) host % 64 == 0 && ggml_cuda_internal_host_mapped(host) && ggml_cuda_internal_address(op, 1) != nullptr);
+}
+
+static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_internal_async & as = *ctx.internal_async;
+
+    host_call_args args = {};
+    while (args.n < CUDA_HOST_CALL_MAX_ARGS && dst->src[args.n] != nullptr) {
+        args.data[args.n] = (const char *) dst->src[args.n]->data;
+        args.size[args.n] = ggml_nbytes(dst->src[args.n]);
+        args.n++;
+    }
+    char * host = (char *) ggml_cuda_internal_address(dst, 0);
+    GGML_ASSERT(host != nullptr);
+
+    // the request of the call, also for the graphs that capture it
+    void (*fn)(void *) = (void (*)(void *)) ggml_cuda_internal_address(dst, 1);
+    void * user        = ggml_cuda_internal_address(dst, 2);
+#if defined(GGML_USE_HIP)
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        GGML_LOG_INFO("%s: GGML_HIP_CPU_EXPERTS: host call engaged (mailbox %p)\n", __func__, (void *) host);
+    }
+    hip_host_worker::get().begin(as.hip_active);
+    host_call_store_hip<<<1, CUDA_CACHE_BLOCK_SIZE, 0, ctx.stream()>>>(
+        args, (char *) hip_host_dev_ptr(host), (int32_t *) dst->data, (uint64_t) (uintptr_t) fn, (uint64_t) (uintptr_t) user);
+    CUDA_CHECK(cudaGetLastError());
+#else
+    if (ggml_cuda_host_mailbox::enabled(ggml_cuda_info().devices[ctx.device].cc) && !as.mailbox && !as.mailbox_failed) {
+        as.mailbox = std::make_shared<ggml_cuda_host_mailbox>();
+        if (!as.mailbox->init()) {
+            as.mailbox.reset();
+            as.mailbox_failed = true;
+        }
+    }
+    if (as.mailbox) {
+        // on the stream of the graph: the nodes after it run while the host computes, until the add
+        as.mailbox->begin();
+        host_call_store_mailbox<<<1, CUDA_CACHE_BLOCK_SIZE, 0, ctx.stream()>>>(
+            args, host, (int32_t *) dst->data, as.mailbox->hdr, as.mailbox->dev, (uint64_t) (uintptr_t) fn, (uint64_t) (uintptr_t) user);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    ggml_cuda_internal_async::host_request * req = nullptr;
+    for (const auto & r : as.requests) {
+        if (r->fn == fn && r->user == user) {
+            req = r.get();
+        }
+    }
+    if (req == nullptr) {
+        as.requests.push_back(std::make_unique<ggml_cuda_internal_async::host_request>());
+        req = as.requests.back().get();
+        req->as   = &as;
+        req->fn   = fn;
+        req->user = user;
+    }
+
+    cudaStream_t side = cache_side_stream(as, CUDA_CACHE_FILL_STREAMS + 1);
+    cache_stream_wait(as, side, ctx.stream());
+
+    // without a capture, the function is called before the call joins
+    cudaStreamCaptureStatus capture;
+    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
+    int64_t n_served = -1;
+    if (capture == cudaStreamCaptureStatusNone) {
+        n_served = req->n_served.load() + 1;
+        for (const auto & w : as.waits) {
+            n_served += w.first == req && w.second >= 0;
+        }
+    }
+    as.calls.push_back(dst);
+    as.waits.emplace_back(req, n_served);
+
+    // a plain launch: the kernel must not start before the function of the call before it has returned
+    host_call_store<<<1, CUDA_CACHE_BLOCK_SIZE, 0, side>>>(args, host, (int32_t *) dst->data);
+    CUDA_CHECK(cudaGetLastError());
+
+    // a node that writes to the arguments waits for the copy, not for the function
+    if (as.event_call == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&as.event_call, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(as.event_call, side));
+
+#if CUDART_VERSION >= 13040
+    // A 13.4 runtime can run with a 13.0 driver, which lacks cuLaunchHostFunc_v13010.
+    static const bool spin_wait = [] {
+        const char * guard = getenv("GGML_CUDA_HOST_CALL_GUARD");
+        if (guard && guard[0] == '0' && guard[1] == 0) {
+            return true; // original unguarded v2 path
+        }
+        int driver = 0;
+        CUDA_CHECK(cudaDriverGetVersion(&driver));
+        return driver >= 13010;
+    }();
+    if (spin_wait) {
+        CUDA_CHECK(cudaLaunchHostFunc_v2(side, host_call_gate, req, cudaHostTaskSpinWait));
+        return;
+    }
+#endif // CUDART_VERSION >= 13040
+    CUDA_CHECK(cudaLaunchHostFunc(side, host_call_gate, req));
+#endif // defined(GGML_USE_HIP)
+}
+
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
+// grid: [rows, chunks of a row]
+template <bool vec4>
+static __global__ void host_add(const int32_t * ticket, const int32_t * rows, const float * host_ptr, float * dst_ptr, const int64_t ne0) {
+    const float * GGML_CUDA_RESTRICT host = host_ptr;
+    float       * GGML_CUDA_RESTRICT dst  = dst_ptr;
+
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const int64_t k = blockIdx.x;
+    const int64_t i = (int64_t) blockIdx.y*blockDim.x + threadIdx.x;
+
+    if (ticket[0] == 0 || (rows != nullptr && rows[k] < 0)) {
+        return;
+    }
+
+    // 4 elements per load: the reads of the host memory are bound by their latency
+    if (vec4) {
+        if (i < ne0/4) {
+            const int64_t j = k*(ne0/4) + i;
+            const float4  a = ((const float4 *) dst)[j];
+            const float4  b = ((const float4 *) host)[j];
+            ((float4 *) dst)[j] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        }
+    } else if (i < ne0) {
+        dst[k*ne0 + i] += host[k*ne0 + i];
+    }
+}
+
+#endif // GGML_CUDA_INTERNAL_CACHE_ASYNC
+
+// ggml_internal_host_add: add rows that the function of a ggml_internal_host_call left in host memory, in place
+// args: x F32, the result of the call, optional rows I32 with one element per row of x: the host memory has the rows with an element >= 0
+//       more args are not read: with the arguments of the call here, the graph keeps them until the function has returned
+// params: address of the host memory (int64), which has the layout of x
+// the rows are added after the function returned, and only if the result of the call is not 0
+static bool ggml_cuda_internal_host_add_supported(const ggml_tensor * op) {
+    const ggml_tensor * x      = op->src[0];
+    const ggml_tensor * ticket = op->src[1];
+    const ggml_tensor * rows   = op->src[2];
+
+    if (x == nullptr || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || op->type != GGML_TYPE_F32 || !ggml_are_same_shape(op, x) ||
+            ticket == nullptr || ticket->type != GGML_TYPE_I32 || ggml_nelements(ticket) != 1 ||
+            (rows != nullptr && (rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) || ggml_nelements(rows) != ggml_nrows(x)))) {
+        return false;
+    }
+
+    // a graph that is only measured has no host memory
+    const void * host = ggml_cuda_internal_address(op, 0);
+    return host == nullptr || ((uintptr_t) host % sizeof(float) == 0 && ggml_cuda_internal_host_mapped(host));
+}
+
+static void ggml_cuda_internal_host_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * ticket = dst->src[1];
+    const ggml_tensor * rows   = dst->src[2];
+    const float       * host   = (const float *) ggml_cuda_internal_address(dst, 0);
+    GGML_ASSERT(host != nullptr);
+
+    const bool    vec4 = dst->ne[0] % 4 == 0 && (((uintptr_t) dst->data | (uintptr_t) host) & 15) == 0;
+    const int64_t n    = vec4 ? dst->ne[0]/4 : dst->ne[0];
+
+    const dim3 grid(ggml_nrows(dst), (n + CUDA_CACHE_BLOCK_SIZE - 1)/CUDA_CACHE_BLOCK_SIZE);
+    const ggml_cuda_kernel_launch_params launch_params(grid, dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
+#if defined(GGML_USE_HIP)
+    // the call that the add waits for has the sequence numbers at the start of its host memory
+    const ggml_tensor * call = ticket;
+    while (ggml_cuda_is_view_or_noop(call) && call->src[0] != nullptr) {
+        call = call->src[0];
+    }
+    const char * hdr = (const char *) hip_host_dev_ptr(ggml_cuda_internal_address(call, 0));
+    const float * host_dev = (const float *) hip_host_dev_ptr(host);
+    GGML_ASSERT(hdr != nullptr && host_dev != nullptr);
+    if (vec4) {
+        ggml_cuda_kernel_launch(host_add_hip<true>, launch_params,
+            (const int32_t *) ticket->data, rows ? (const int32_t *) rows->data : nullptr, hdr, host_dev, (float *) dst->data, (int64_t) dst->ne[0]);
+    } else {
+        ggml_cuda_kernel_launch(host_add_hip<false>, launch_params,
+            (const int32_t *) ticket->data, rows ? (const int32_t *) rows->data : nullptr, hdr, host_dev, (float *) dst->data, (int64_t) dst->ne[0]);
+    }
+#else
+    if (ctx.internal_async->mailbox) {
+        ggml_cuda_host_mailbox & mb = *ctx.internal_async->mailbox;
+        const ggml_cuda_host_mailbox::header * hdr = mb.hdr;
+        if (vec4) {
+            ggml_cuda_kernel_launch(host_add_mailbox<true>, launch_params,
+                (const int32_t *) ticket->data, rows ? (const int32_t *) rows->data : nullptr, hdr, mb.dev, host, (float *) dst->data, (int64_t) dst->ne[0]);
+        } else {
+            ggml_cuda_kernel_launch(host_add_mailbox<false>, launch_params,
+                (const int32_t *) ticket->data, rows ? (const int32_t *) rows->data : nullptr, hdr, mb.dev, host, (float *) dst->data, (int64_t) dst->ne[0]);
+        }
+        return;
+    }
+    if (vec4) {
+        ggml_cuda_kernel_launch(host_add<true>, launch_params,
+            (const int32_t *) ticket->data, rows ? (const int32_t *) rows->data : nullptr, host, (float *) dst->data, (int64_t) dst->ne[0]);
+    } else {
+        ggml_cuda_kernel_launch(host_add<false>, launch_params,
+            (const int32_t *) ticket->data, rows ? (const int32_t *) rows->data : nullptr, host, (float *) dst->data, (int64_t) dst->ne[0]);
+    }
+#endif // defined(GGML_USE_HIP)
+}
+
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
+// true if the node takes the result of an open host call, also through views
+static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tensor * node) {
+    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+        for (const ggml_tensor * src = node->src[j]; src != nullptr; src = ggml_cuda_is_view_or_noop(src) ? src->src[0] : nullptr) {
+            if (std::find(as.calls.begin(), as.calls.end(), src) != as.calls.end()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+#endif // GGML_CUDA_INTERNAL_CACHE_ASYNC
+#endif // !defined(GGML_USE_MUSA)
+
+#if defined(GGML_USE_HIP)
+bool ggml_cuda_cpu_experts_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_CPU_EXPERTS");
+        const bool v = e != nullptr && atoi(e) > 0;
+        if (v) {
+            GGML_LOG_INFO("%s: GGML_HIP_CPU_EXPERTS=1: the MoE cache lookup within the graph and its host calls run on HIP\n", __func__);
+        }
+        return v;
+    }();
+    return on;
+}
+
+void ggml_cuda_internal_async_idle(ggml_backend_cuda_context & ctx) {
+    hip_host_worker::get().end(ctx.internal_async->hip_active);
+}
+#endif
+
+void ggml_cuda_internal_mailbox_begin(ggml_backend_cuda_context & ctx) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
+    if (ctx.internal_async->mailbox) {
+        ctx.internal_async->mailbox->begin();
+    }
+#else
+    GGML_UNUSED(ctx);
+#endif
+}
+
+void ggml_cuda_internal_mailbox_end(ggml_backend_cuda_context & ctx) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
+    if (ctx.internal_async->mailbox) {
+        ctx.internal_async->mailbox->end();
+    }
+#else
+    GGML_UNUSED(ctx);
+#endif
+}
 
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+#if defined(GGML_USE_HIP)
+    hip_host_worker::get().end(hip_active);
+#endif
     if (event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(event));
+    }
+    if (event_call != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(event_call));
     }
     for (cudaStream_t stream : streams) {
         if (stream != nullptr) {
@@ -602,12 +1277,15 @@ ggml_cuda_internal_async::~ggml_cuda_internal_async() {
 }
 
 bool ggml_cuda_internal_async_open(const ggml_backend_cuda_context & ctx) {
-    return !ctx.internal_async->fills.empty() || !ctx.internal_async->books.empty();
+    return !ctx.internal_async->fills.empty() || !ctx.internal_async->books.empty() || !ctx.internal_async->calls.empty();
 }
 
 void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
-#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
     ggml_cuda_internal_async & as = *ctx.internal_async;
+
+    // the thread that queues the graph calls the functions of its host calls
+    host_call_serve(as);
 
     // a node that takes or updates a tensor of the state of an open book kernel
     bool join = node == nullptr;
@@ -634,17 +1312,307 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
     if (join && !as.fills.empty()) {
         cache_join_fills(ctx);
     }
+
+    // a node that takes the result of an open host call waits for its function
+    // a node that writes to the arguments of an open call waits for their copy to the host
+    if (!as.calls.empty()) {
+        if (node == nullptr || host_reads_call(as, node)) {
+            cache_stream_wait(as, ctx.stream(), as.streams[CUDA_CACHE_FILL_STREAMS + 1]);
+
+            // the functions are called before the nodes after this one: such a node may wait for the stream (e.g. a MUL_MAT_ID that reads
+            // its ids on the host), and the function of a call that the stream waits for would not be called then
+            for (const auto & w : as.waits) {
+                while (w.first->n_served.load() < w.second) {
+                    host_call_serve(as);
+                }
+            }
+            as.calls.clear();
+            as.waits.clear();
+        } else {
+            bool wait = false;
+            for (const ggml_tensor * call : as.calls) {
+                for (int j = 0; j < GGML_MAX_SRC && call->src[j] != nullptr; ++j) {
+                    wait = wait || cache_overlap(node, call->src[j]);
+                }
+            }
+            if (wait) {
+                CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), as.event_call, 0));
+            }
+        }
+    }
 #else
     GGML_UNUSED_VARS(ctx, node);
 #endif
 }
 
+void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
+    ggml_cuda_internal_async & as = *ctx.internal_async;
+    if (as.requests.empty()) {
+        return;
+    }
+    while (cudaStreamQuery(ctx.stream()) == cudaErrorNotReady) {
+        host_call_serve(as);
+    }
+    (void) cudaGetLastError(); // not ready is no error
+#elif defined(GGML_USE_HIP)
+    hip_host_worker::get().begin(ctx.internal_async->hip_active);
+#else
+    GGML_UNUSED(ctx);
+#endif
+}
+
+void ggml_cuda_internal_async_serve_copy(ggml_backend_cuda_context & ctx, const void * host) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
+    if (ctx.internal_async->requests.empty()) {
+        return; // no host call needs this thread
+    }
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, host) != cudaSuccess) {
+        (void) cudaGetLastError();
+    } else if (attr.type == cudaMemoryTypeHost) {
+        return; // pinned: the copy is only queued
+    }
+    ggml_cuda_internal_async_serve(ctx);
+#else
+    GGML_UNUSED_VARS(ctx, host);
+#endif
+}
+
 bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
-#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
-    return cache_reads_fill(*ctx.internal_async, node);
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
+    return cache_reads_fill(*ctx.internal_async, node) || host_reads_call(*ctx.internal_async, node);
 #else
     GGML_UNUSED_VARS(ctx, node);
     return false;
+#endif
+}
+
+void ggml_cuda_internal_async_reorder(ggml_cgraph * cgraph) {
+    // with the cache ops on ROCm all fills run on the stream of the graph: nothing overlaps, so there is nothing to reorder
+#if defined(GGML_CUDA_INTERNAL_CACHE_OPS) && !defined(GGML_USE_HIP)
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_CACHE_OVERLAP");
+        return env != nullptr && atoi(env) != 0; // not timed in this fork yet: off unless asked for
+    }();
+    if (!enabled || cgraph == nullptr || cgraph->n_nodes <= 1) {
+        return;
+    }
+
+    auto base_tensor = [](const ggml_tensor * t) {
+        while (t != nullptr && t->view_src != nullptr) {
+            t = t->view_src;
+        }
+        return t;
+    };
+
+    auto is_async_op = [](const ggml_tensor * t, const char * target) {
+        const char * id = ggml_internal_op_id(t);
+        return id != nullptr && strcmp(id, target) == 0;
+    };
+
+    auto reads_any = [](const ggml_tensor * node, const std::vector<const ggml_tensor *> & open) {
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            for (const ggml_tensor * src = node->src[j]; src != nullptr; src = ggml_cuda_is_view_or_noop(src) ? src->src[0] : nullptr) {
+                if (std::find(open.begin(), open.end(), src) != open.end()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    auto is_mutating_op = [](const ggml_tensor * t) {
+        if (t->op == GGML_OP_CPY || t->op == GGML_OP_SET || t->op == GGML_OP_SET_ROWS ||
+            t->op == GGML_OP_FILL || t->op == GGML_OP_CUSTOM || t->op == GGML_OP_NONE) {
+            return true;
+        }
+        if (t->view_src != nullptr && !ggml_cuda_is_view_or_noop(t)) {
+            return true; // in-place op
+        }
+        return false;
+    };
+
+    std::vector<const ggml_tensor *> open_fills;
+    std::vector<const ggml_tensor *> open_calls;
+
+    int i = 0;
+    while (i < cgraph->n_nodes) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_cuda_is_view_or_noop(node)) {
+            i++;
+            continue;
+        }
+        if (cache_is_fill(node)) {
+            open_fills.push_back(node);
+            i++;
+            continue;
+        }
+        if (is_async_op(node, "ggml_internal_host_call")) {
+            open_calls.push_back(node);
+            i++;
+            continue;
+        }
+
+        const bool joins_fill = !open_fills.empty() && reads_any(node, open_fills);
+        const bool joins_call = !open_calls.empty() && reads_any(node, open_calls);
+        if (!joins_fill && !joins_call) {
+            i++;
+            continue;
+        }
+
+        // node at index i is the first compute node that joins an open fill or host call.
+        // Scan forward past i for an independent pure parallel branch (e.g. MoE shared expert FFN)
+        // that merges back into the blocked chain, and hoist its backward slice to just before i.
+        constexpr int max_lookahead = 64;
+        const int scan_end = std::min(cgraph->n_nodes, i + max_lookahead);
+
+        std::unordered_set<const ggml_tensor *> blocked;
+        std::unordered_set<const ggml_tensor *> cand_set;
+        std::unordered_set<const ggml_tensor *> mutated_bases;
+        std::vector<int> cand_indices;
+        const ggml_tensor * merge_node = nullptr;
+
+        auto mark_mutated = [&](const ggml_tensor * t) {
+            if (const ggml_tensor * b = base_tensor(t)) {
+                mutated_bases.insert(b);
+            }
+        };
+
+        blocked.insert(node);
+        if (is_mutating_op(node)) {
+            mark_mutated(node);
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                mark_mutated(node->src[j]);
+            }
+        }
+
+        for (int k = i + 1; k < scan_end; ++k) {
+            ggml_tensor * cand = cgraph->nodes[k];
+            if (is_async_op(cand, "ggml_internal_cache_assign") ||
+                cache_is_fill(cand) ||
+                is_async_op(cand, "ggml_internal_cache_book") ||
+                is_async_op(cand, "ggml_internal_host_call")) {
+                break;
+            }
+
+            if (is_mutating_op(cand)) {
+                blocked.insert(cand);
+                mark_mutated(cand);
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    mark_mutated(cand->src[j]);
+                }
+                continue;
+            }
+
+            bool can_hoist = (cand->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
+            if (can_hoist &&
+                ((!open_fills.empty() && reads_any(cand, open_fills)) ||
+                 (!open_calls.empty() && reads_any(cand, open_calls)))) {
+                can_hoist = false;
+            }
+            if (can_hoist && cand->view_src != nullptr) {
+                if (blocked.count(cand->view_src) || mutated_bases.count(base_tensor(cand->view_src))) {
+                    can_hoist = false;
+                }
+            }
+            for (int j = 0; j < GGML_MAX_SRC && can_hoist; ++j) {
+                const ggml_tensor * s = cand->src[j];
+                if (s == nullptr) {
+                    continue;
+                }
+                if (blocked.count(s) || mutated_bases.count(base_tensor(s))) {
+                    can_hoist = false;
+                }
+            }
+
+            if (can_hoist) {
+                cand_indices.push_back(k);
+                cand_set.insert(cand);
+            } else {
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (cand->src[j] != nullptr && cand_set.count(cand->src[j])) {
+                        merge_node = cand;
+                        break;
+                    }
+                }
+                if (merge_node != nullptr) {
+                    break;
+                }
+                blocked.insert(cand);
+            }
+        }
+
+        if (merge_node != nullptr && !cand_indices.empty()) {
+            // Keep only the backward slice of cand_set that feeds merge_node.
+            std::unordered_set<const ggml_tensor *> needed;
+            std::vector<const ggml_tensor *> stack;
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (merge_node->src[j] != nullptr && cand_set.count(merge_node->src[j])) {
+                    if (needed.insert(merge_node->src[j]).second) {
+                        stack.push_back(merge_node->src[j]);
+                    }
+                }
+            }
+            while (!stack.empty()) {
+                const ggml_tensor * cur = stack.back();
+                stack.pop_back();
+                if (cur->view_src != nullptr && cand_set.count(cur->view_src) && needed.insert(cur->view_src).second) {
+                    stack.push_back(cur->view_src);
+                }
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (cur->src[j] != nullptr && cand_set.count(cur->src[j]) && needed.insert(cur->src[j]).second) {
+                        stack.push_back(cur->src[j]);
+                    }
+                }
+            }
+
+            std::vector<int> hoist_indices;
+            bool has_compute = false;
+            for (int idx : cand_indices) {
+                const ggml_tensor * t = cgraph->nodes[idx];
+                if (needed.count(t)) {
+                    hoist_indices.push_back(idx);
+                    if (!ggml_cuda_is_view_or_noop(t)) {
+                        has_compute = true;
+                    }
+                }
+            }
+
+            if (has_compute && !hoist_indices.empty()) {
+                const int end = hoist_indices.back() + 1;
+                std::vector<ggml_tensor *> reordered;
+                reordered.reserve(end - i);
+                size_t hi = 0;
+                for (int idx = i; idx < end; ++idx) {
+                    if (hi < hoist_indices.size() && hoist_indices[hi] == idx) {
+                        reordered.push_back(cgraph->nodes[idx]);
+                        hi++;
+                    }
+                }
+                hi = 0;
+                for (int idx = i; idx < end; ++idx) {
+                    if (hi < hoist_indices.size() && hoist_indices[hi] == idx) {
+                        hi++;
+                    } else {
+                        reordered.push_back(cgraph->nodes[idx]);
+                    }
+                }
+                std::copy(reordered.begin(), reordered.end(), cgraph->nodes + i);
+                i += (int) hoist_indices.size();
+            }
+        }
+
+        if (joins_fill) {
+            open_fills.clear();
+        }
+        if (joins_call) {
+            open_calls.clear();
+        }
+        i++;
+    }
+#else
+    GGML_UNUSED(cgraph);
 #endif
 }
 
@@ -660,6 +1628,119 @@ struct ggml_cuda_internal_op {
     void (*forward)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 };
 
+#define CUDA_DFLASH2_CONV_BLOCK_SIZE 256
+
+static __global__ void dflash2_conv_f32(
+        const float * __restrict__ hidden,
+        const float * __restrict__ dynamic,
+        const float * __restrict__ base,
+        float       * __restrict__ dst,
+        const int32_t hidden_size,
+        const int32_t block_size,
+        const int32_t kernel_size,
+        const int32_t group_size,
+        const int32_t n_groups,
+        const int32_t n_taps,
+        const int32_t side) {
+    const int32_t d   = (int32_t) (blockIdx.x * CUDA_DFLASH2_CONV_BLOCK_SIZE + threadIdx.x);
+    const int32_t tok = (int32_t) blockIdx.y;
+    if (d >= hidden_size) {
+        return;
+    }
+
+    const int32_t grp      = d / group_size;
+    const int32_t t_in_blk = tok % block_size;
+    const int64_t dyn_base = (int64_t) (tok * 2 + side) * kernel_size * n_groups + grp;
+    const int64_t bas_base = (int64_t) side * kernel_size * hidden_size + d;
+    const int64_t hid_idx  = (int64_t) tok * hidden_size + d;
+
+    // explicit _rn intrinsics: no FMA contraction, so the result matches the unfused ADD, MUL and ADD kernels bit for bit
+    float acc = __fmul_rn(__fadd_rn(dynamic[dyn_base], base[bas_base]), hidden[hid_idx]);
+    if (n_taps == 2) {
+        if (t_in_blk >= 1) {
+            const float w1 = __fadd_rn(dynamic[dyn_base + n_groups], base[bas_base + hidden_size]);
+            acc = __fadd_rn(acc, __fmul_rn(w1, hidden[hid_idx - hidden_size]));
+        }
+    } else {
+        for (int32_t tap = 1; tap < n_taps; ++tap) {
+            if (t_in_blk >= tap) {
+                const float w = __fadd_rn(dynamic[dyn_base + (int64_t) tap * n_groups], base[bas_base + (int64_t) tap * hidden_size]);
+                acc = __fadd_rn(acc, __fmul_rn(w, hidden[hid_idx - (int64_t) tap * hidden_size]));
+            }
+        }
+    }
+    dst[hid_idx] = acc;
+}
+
+static bool ggml_cuda_internal_dflash2_conv_supported(const ggml_tensor * op) {
+    const ggml_tensor * hidden  = op->src[0];
+    const ggml_tensor * dynamic = op->src[1];
+    const ggml_tensor * base    = op->src[2];
+    if (hidden == nullptr || dynamic == nullptr || base == nullptr) {
+        return false;
+    }
+    if (hidden->type != GGML_TYPE_F32 || dynamic->type != GGML_TYPE_F32 ||
+            base->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(hidden) || !ggml_is_contiguous(dynamic) ||
+            !ggml_is_contiguous(base) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    if (op->ne[2] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+
+    int32_t op_p[4];
+    memcpy(op_p, &op->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(op_p));
+    const int64_t n_blocks    = op_p[0];
+    const int64_t kernel_size = op_p[1];
+    const int64_t group_size  = op_p[2];
+    const int64_t side        = op_p[3];
+
+    if (n_blocks <= 0 || kernel_size <= 0 || group_size <= 0 || (side != 0 && side != 1)) {
+        return false;
+    }
+    const int64_t hidden_size = op->ne[0];
+    const int64_t n_tokens    = op->ne[1];
+    if (hidden_size <= 0 || n_tokens <= 0 || hidden_size % group_size != 0 || n_tokens % n_blocks != 0) {
+        return false;
+    }
+    const int64_t n_groups = hidden_size / group_size;
+    return hidden->ne[0] == hidden_size && hidden->ne[1] == n_tokens &&
+           dynamic->ne[0] == 2 * kernel_size * n_groups && dynamic->ne[1] == n_tokens &&
+           base->ne[0] == hidden_size && base->ne[1] == kernel_size && base->ne[2] == 2;
+}
+
+static void ggml_cuda_internal_dflash2_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    int32_t op_p[4];
+    memcpy(op_p, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(op_p));
+    const int64_t n_blocks    = op_p[0];
+    const int64_t kernel_size = op_p[1];
+    const int64_t group_size  = op_p[2];
+    const int64_t side        = op_p[3];
+
+    const int64_t hidden_size = dst->ne[0];
+    const int64_t n_tokens    = dst->ne[1];
+    const int64_t block_size  = n_tokens / n_blocks;
+    const int64_t n_groups    = hidden_size / group_size;
+    const int64_t n_taps      = std::min(kernel_size, block_size);
+
+    const dim3 grid((unsigned int) ((hidden_size + CUDA_DFLASH2_CONV_BLOCK_SIZE - 1) / CUDA_DFLASH2_CONV_BLOCK_SIZE),
+                    (unsigned int) n_tokens, 1u);
+    dflash2_conv_f32<<<grid, CUDA_DFLASH2_CONV_BLOCK_SIZE, 0, ctx.stream()>>>(
+        (const float *) hidden->data,
+        (const float *) dynamic->data,
+        (const float *) base->data,
+        (float *) dst->data,
+        (int32_t) hidden_size, (int32_t) block_size, (int32_t) kernel_size,
+        (int32_t) group_size, (int32_t) n_groups, (int32_t) n_taps, (int32_t) side);
+}
+
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
@@ -667,7 +1748,10 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
+    { "ggml_internal_host_call",    ggml_cuda_internal_host_call_supported,    ggml_cuda_internal_host_call    },
+    { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add     },
 #endif
+    { "ggml_internal_dflash2_conv", ggml_cuda_internal_dflash2_conv_supported, ggml_cuda_internal_dflash2_conv },
 };
 
 static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tensor * op) {
@@ -685,6 +1769,11 @@ static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tenso
 
 bool ggml_cuda_internal_op_supported(const ggml_tensor * op) {
     const ggml_cuda_internal_op * iop = ggml_cuda_internal_op_find(op);
+#if defined(GGML_USE_HIP)
+    if (iop != nullptr && (strncmp(iop->id, "ggml_internal_cache_", 20) == 0 || strncmp(iop->id, "ggml_internal_host_", 19) == 0) && !ggml_cuda_cpu_experts_enabled()) {
+        return false;
+    }
+#endif
     return iop != nullptr && iop->supported(op);
 }
 

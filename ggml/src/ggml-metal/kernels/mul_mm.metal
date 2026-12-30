@@ -325,7 +325,7 @@ kernel void kernel_mul_mm_id_map0(
     // every slice is padded by one entry for the uniform dummy store of pass 2 - and emit the
     // entry tile descriptors of kernel_mul_mm_id: (expert, first entry, valid rows) per tile
     if (tpitg == 0) {
-        constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
+        const uint32_t NTILE = args.nr1; // NR1 of the grouped kernel
 
         uint32_t base = 0;
         uint32_t tile = 0;
@@ -410,6 +410,165 @@ kernel void kernel_mul_mm_id_map0(
     }
 }
 
+// the same map in chunks of ntg = n_expert tokens, one threadgroup each: count, base, fill
+// hcnt [n_expert, n_chunks + 1]: the entries of an expert in a chunk, then the place of the first of them in the list
+// the row after the last chunk holds the padding slot of each expert
+template<short ne20> // n_expert_used
+kernel void kernel_mul_mm_id_map_count(
+        constant ggml_metal_kargs_mul_mm_id_map0 & args,
+        device const char * src2,
+        device   uint32_t * hcnt,
+        threadgroup uint16_t * sids [[threadgroup(0)]],
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort   ntg[[threads_per_threadgroup]]) {
+    const int i21 = tgpig*ntg;
+    const short nt = min((int) ntg, args.ne21 - i21);
+
+    if (tpitg < nt) {
+        device const int32_t * src2_i32 = (device const int32_t *) (src2 + (i21 + tpitg)*args.nb21);
+
+        FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+            const int32_t id = src2_i32[i20];
+            sids[tpitg*ne20 + i20] = id == -1 ? 0xFFFF : (uint16_t) id;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t n = 0;
+
+    for (short t = 0; t < nt; t++) {
+        threadgroup const uint16_t * sids_t = sids + t*ne20;
+
+        FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+            n += sids_t[i20] == tpitg;
+        }
+    }
+
+    hcnt[tgpig*ntg + tpitg] = n;
+}
+
+kernel void kernel_mul_mm_id_map_base(
+        constant ggml_metal_kargs_mul_mm_id_map0 & args,
+        device uint32_t * htpe,
+        device uint32_t * hcnt,
+        threadgroup uint32_t * cnt [[threadgroup(0)]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort   ntg[[threads_per_threadgroup]]) {
+    threadgroup uint32_t * bas = cnt + FC_mul_mm_id_map0_ne02;
+
+    uint32_t n_all = 0;
+
+    for (int c = 0; c < args.nc; c++) {
+        n_all += hcnt[c*ntg + tpitg];
+    }
+
+    cnt[tpitg] = n_all;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // same slices and tile descriptors as in kernel_mul_mm_id_map0
+    if (tpitg == 0) {
+        const uint32_t NTILE = args.nr1;
+
+        uint32_t base = 0;
+        uint32_t tile = 0;
+
+        for (int e = 0; e < FC_mul_mm_id_map0_ne02; ++e) {
+            const uint32_t n = cnt[e];
+
+            bas[e] = base;
+
+            for (uint32_t k = 0; k < n; k += NTILE) {
+                htpe[1 + 3*tile    ] = e;
+                htpe[1 + 3*tile + 1] = base + k;
+                htpe[1 + 3*tile + 2] = n - k < NTILE ? n - k : NTILE;
+
+                tile++;
+            }
+
+            base += n + 1;
+        }
+
+        htpe[0] = tile;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t offs = bas[tpitg];
+
+    for (int c = 0; c < args.nc; c++) {
+        const uint32_t n = hcnt[c*ntg + tpitg];
+
+        hcnt[c*ntg + tpitg] = offs;
+        offs += n;
+    }
+
+    hcnt[args.nc*ntg + tpitg] = offs;
+}
+
+template<short ne20> // n_expert_used
+kernel void kernel_mul_mm_id_map_fill(
+        constant ggml_metal_kargs_mul_mm_id_map0 & args,
+        device const char * src2,
+        device const uint32_t * hcnt,
+        device  int32_t * ids_i32,
+        threadgroup uint16_t * sids [[threadgroup(0)]],
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort   ntg[[threads_per_threadgroup]]) {
+    const int i21 = tgpig*ntg;
+    const short nt = min((int) ntg, args.ne21 - i21);
+
+    if (tpitg < nt) {
+        device const int32_t * src2_i32 = (device const int32_t *) (src2 + (i21 + tpitg)*args.nb21);
+
+        FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+            const int32_t id = src2_i32[i20];
+            sids[tpitg*ne20 + i20] = id == -1 ? 0xFFFF : (uint16_t) id;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t ient = hcnt[tgpig*ntg + tpitg];
+
+    // the next slot of the slice can belong to the chunk after this one, so tokens without a match store to the padding slot
+    const uint32_t ipad = hcnt[args.nc*ntg + tpitg];
+
+    for (short t = 0; t < nt; t++) {
+        threadgroup const uint16_t * sids_t = sids + t*ne20;
+
+        short first = -1;
+        short n_ents = 0;
+
+        FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+            const short hit = sids_t[i20] == tpitg;
+
+            first = hit && first < 0 ? i20 : first;
+            n_ents += hit;
+        }
+
+        // one store per token for every thread, see kernel_mul_mm_id_map0
+        ids_i32[first >= 0 ? ient : ipad] = first >= 0 ? (i21 + t)*ne20 + first : 0;
+
+        if (n_ents > 1) {
+            // duplicate ids: the remaining matches of this token
+            short j = 1;
+
+            FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
+                if (sids_t[i20] == tpitg && i20 != first) {
+                    ids_i32[ient + j] = (i21 + t)*ne20 + i20;
+                    j += 1;
+                }
+            }
+        }
+
+        ient += n_ents;
+    }
+}
+
 // kernel_mul_mm_id only writes the rows that an expert owns, so the skipped rows are zeroed here
 kernel void kernel_mul_mm_id_zero(
         constant ggml_metal_kargs_mul_mm_id_zero & args,
@@ -436,16 +595,86 @@ kernel void kernel_mul_mm_id_zero(
 
 typedef decltype(kernel_mul_mm_id_map0<1>) kernel_mul_mm_id_map0_t;
 
+// keep in sync with ggml_metal_mul_mm_id_map0_supported_ne20 (ggml-metal-common.cpp)
 template [[host_name("kernel_mul_mm_id_map0_ne20_1" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<1>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_2" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<2>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_3" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<3>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_4" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<4>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_5" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<5>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_6" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<6>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_7" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<7>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_8" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<8>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_9" )]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<9>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_10")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<10>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_11")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<11>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_12")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<12>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_13")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<13>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_14")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<14>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_15")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<15>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_16")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<16>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_17")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<17>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_18")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<18>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_19")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<19>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_20")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<20>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_21")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<21>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_22")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<22>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_23")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<23>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_24")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<24>;
+template [[host_name("kernel_mul_mm_id_map0_ne20_32")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<32>;
+
+typedef decltype(kernel_mul_mm_id_map_count<1>) kernel_mul_mm_id_map_count_t;
+typedef decltype(kernel_mul_mm_id_map_fill<1>)  kernel_mul_mm_id_map_fill_t;
+
+template [[host_name("kernel_mul_mm_id_map_count_ne20_1" )]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<1>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_2" )]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<2>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_3" )]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<3>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_4" )]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<4>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_5" )]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<5>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_6" )]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<6>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_7" )]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<7>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_8" )]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<8>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_9" )]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<9>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_10")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<10>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_11")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<11>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_12")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<12>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_13")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<13>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_14")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<14>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_15")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<15>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_16")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<16>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_17")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<17>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_18")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<18>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_19")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<19>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_20")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<20>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_21")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<21>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_22")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<22>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_23")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<23>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_24")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<24>;
+template [[host_name("kernel_mul_mm_id_map_count_ne20_32")]] kernel kernel_mul_mm_id_map_count_t kernel_mul_mm_id_map_count<32>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_1" )]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<1>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_2" )]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<2>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_3" )]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<3>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_4" )]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<4>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_5" )]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<5>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_6" )]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<6>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_7" )]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<7>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_8" )]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<8>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_9" )]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<9>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_10")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<10>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_11")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<11>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_12")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<12>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_13")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<13>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_14")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<14>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_15")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<15>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_16")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<16>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_17")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<17>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_18")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<18>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_19")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<19>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_20")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<20>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_21")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<21>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_22")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<22>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_23")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<23>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_24")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<24>;
+template [[host_name("kernel_mul_mm_id_map_fill_ne20_32")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<32>;
 
 template<typename S0, typename S1, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1>
 kernel void kernel_mul_mm_id(
@@ -728,6 +957,7 @@ template [[host_name("kernel_mul_mm_iq1_m_f32_prec_bf16")]]   kernel mul_mm_t ke
 template [[host_name("kernel_mul_mm_iq4_nl_f32_prec_bf16")]]  kernel mul_mm_t kernel_mul_mm<bfloat, bfloat, block_iq4_nl,  2,     dequantize_iq4_nl,  float, float>;
 template [[host_name("kernel_mul_mm_iq4_xs_f32_prec_bf16")]]  kernel mul_mm_t kernel_mul_mm<bfloat, bfloat, block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float, float>;
 template [[host_name("kernel_mul_mm_tq2_0_f32_prec_bf16")]]   kernel mul_mm_t kernel_mul_mm<bfloat, bfloat, block_tq2_0,   QK_NL, dequantize_tq2_0,   float, float>;
+template [[host_name("kernel_mul_mm_tq1_0_f32_prec_bf16")]]   kernel mul_mm_t kernel_mul_mm<bfloat, bfloat, block_tq1_0,   QK_NL, dequantize_tq1_0,   float, float>;
 #endif
 template [[host_name("kernel_mul_mm_f32_f32_prec_f32")]]     kernel mul_mm_t kernel_mul_mm<float, float, float4x4,      1,     dequantize_f32,     float, float>;
 template [[host_name("kernel_mul_mm_f16_f32_prec_f32")]]     kernel mul_mm_t kernel_mul_mm<float, float, half4x4,       1,     dequantize_f16,     half,  float>;
@@ -756,6 +986,7 @@ template [[host_name("kernel_mul_mm_iq1_m_f32_prec_f32")]]   kernel mul_mm_t ker
 template [[host_name("kernel_mul_mm_iq4_nl_f32_prec_f32")]]  kernel mul_mm_t kernel_mul_mm<float, float, block_iq4_nl,  2,     dequantize_iq4_nl,  float, float>;
 template [[host_name("kernel_mul_mm_iq4_xs_f32_prec_f32")]]  kernel mul_mm_t kernel_mul_mm<float, float, block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float, float>;
 template [[host_name("kernel_mul_mm_tq2_0_f32_prec_f32")]]   kernel mul_mm_t kernel_mul_mm<float, float, block_tq2_0,   QK_NL, dequantize_tq2_0,   float, float>;
+template [[host_name("kernel_mul_mm_tq1_0_f32_prec_f32")]]   kernel mul_mm_t kernel_mul_mm<float, float, block_tq1_0,   QK_NL, dequantize_tq1_0,   float, float>;
 
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_mul_mm_bf16_f32_prec_f32")]] kernel mul_mm_t kernel_mul_mm<float,  float,  bfloat4x4, 1, dequantize_bf16, bfloat, float>;
@@ -790,6 +1021,7 @@ template [[host_name("kernel_mul_mm_iq1_m_f32")]]   kernel mul_mm_t kernel_mul_m
 template [[host_name("kernel_mul_mm_iq4_nl_f32")]]  kernel mul_mm_t kernel_mul_mm<half, half, block_iq4_nl,  2,     dequantize_iq4_nl,  float, float>;
 template [[host_name("kernel_mul_mm_iq4_xs_f32")]]  kernel mul_mm_t kernel_mul_mm<half, half, block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float, float>;
 template [[host_name("kernel_mul_mm_tq2_0_f32")]]   kernel mul_mm_t kernel_mul_mm<half, half, block_tq2_0,   QK_NL, dequantize_tq2_0,   float, float>;
+template [[host_name("kernel_mul_mm_tq1_0_f32")]]   kernel mul_mm_t kernel_mul_mm<half, half, block_tq1_0,   QK_NL, dequantize_tq1_0,   float, float>;
 
 template [[host_name("kernel_mul_mm_f32_f16")]]     kernel mul_mm_t kernel_mul_mm<half, half, float4x4,      1,     dequantize_f32,     float, half>;
 template [[host_name("kernel_mul_mm_f16_f16")]]     kernel mul_mm_t kernel_mul_mm<half, half, half4x4,       1,     dequantize_f16,     half,  half>;
@@ -818,6 +1050,7 @@ template [[host_name("kernel_mul_mm_iq1_m_f16")]]   kernel mul_mm_t kernel_mul_m
 template [[host_name("kernel_mul_mm_iq4_nl_f16")]]  kernel mul_mm_t kernel_mul_mm<half, half, block_iq4_nl,  2,     dequantize_iq4_nl,  float, half>;
 template [[host_name("kernel_mul_mm_iq4_xs_f16")]]  kernel mul_mm_t kernel_mul_mm<half, half, block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float, half>;
 template [[host_name("kernel_mul_mm_tq2_0_f16")]]   kernel mul_mm_t kernel_mul_mm<half, half, block_tq2_0,   QK_NL, dequantize_tq2_0,   float, half>;
+template [[host_name("kernel_mul_mm_tq1_0_f16")]]   kernel mul_mm_t kernel_mul_mm<half, half, block_tq1_0,   QK_NL, dequantize_tq1_0,   float, half>;
 
 //
 // indirect matrix-matrix multiplication
@@ -864,6 +1097,7 @@ template [[host_name("kernel_mul_mm_id_iq1_m_f32")]]   kernel mul_mm_id kernel_m
 template [[host_name("kernel_mul_mm_id_iq4_nl_f32")]]  kernel mul_mm_id kernel_mul_mm_id<half, half, block_iq4_nl,  2,     dequantize_iq4_nl,  float, float>;
 template [[host_name("kernel_mul_mm_id_iq4_xs_f32")]]  kernel mul_mm_id kernel_mul_mm_id<half, half, block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float, float>;
 template [[host_name("kernel_mul_mm_id_tq2_0_f32")]]   kernel mul_mm_id kernel_mul_mm_id<half, half, block_tq2_0,   QK_NL, dequantize_tq2_0,   float, float>;
+template [[host_name("kernel_mul_mm_id_tq1_0_f32")]]   kernel mul_mm_id kernel_mul_mm_id<half, half, block_tq1_0,   QK_NL, dequantize_tq1_0,   float, float>;
 
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_mul_mm_id_f32_f32_prec_bf16")]] kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, float4x4, 1, dequantize_f32, float, float>;
@@ -893,6 +1127,7 @@ template [[host_name("kernel_mul_mm_id_iq1_m_f32_prec_bf16")]]   kernel mul_mm_i
 template [[host_name("kernel_mul_mm_id_iq4_nl_f32_prec_bf16")]]  kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_iq4_nl,  2,     dequantize_iq4_nl,  float, float>;
 template [[host_name("kernel_mul_mm_id_iq4_xs_f32_prec_bf16")]]  kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float, float>;
 template [[host_name("kernel_mul_mm_id_tq2_0_f32_prec_bf16")]]   kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_tq2_0,   QK_NL, dequantize_tq2_0,   float, float>;
+template [[host_name("kernel_mul_mm_id_tq1_0_f32_prec_bf16")]]   kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_tq1_0,   QK_NL, dequantize_tq1_0,   float, float>;
 #endif
 
 template [[host_name("kernel_mul_mm_id_f32_f32_prec_f32")]]    kernel mul_mm_id kernel_mul_mm_id<float, float, float4x4,      1,     dequantize_f32,     float, float>;
@@ -922,6 +1157,7 @@ template [[host_name("kernel_mul_mm_id_iq1_m_f32_prec_f32")]]  kernel mul_mm_id 
 template [[host_name("kernel_mul_mm_id_iq4_nl_f32_prec_f32")]] kernel mul_mm_id kernel_mul_mm_id<float, float, block_iq4_nl,  2,     dequantize_iq4_nl,  float, float>;
 template [[host_name("kernel_mul_mm_id_iq4_xs_f32_prec_f32")]] kernel mul_mm_id kernel_mul_mm_id<float, float, block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float, float>;
 template [[host_name("kernel_mul_mm_id_tq2_0_f32_prec_f32")]]  kernel mul_mm_id kernel_mul_mm_id<float, float, block_tq2_0,   QK_NL, dequantize_tq2_0,   float, float>;
+template [[host_name("kernel_mul_mm_id_tq1_0_f32_prec_f32")]]  kernel mul_mm_id kernel_mul_mm_id<float, float, block_tq1_0,   QK_NL, dequantize_tq1_0,   float, float>;
 
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_mul_mm_id_bf16_f32_prec_f32")]] kernel mul_mm_id kernel_mul_mm_id<float, float, bfloat4x4, 1, dequantize_bf16, bfloat, float>;
@@ -958,3 +1194,4 @@ template [[host_name("kernel_mul_mm_id_iq1_m_f16")]]   kernel mul_mm_id kernel_m
 template [[host_name("kernel_mul_mm_id_iq4_nl_f16")]]  kernel mul_mm_id kernel_mul_mm_id<half, half, block_iq4_nl,  2,     dequantize_iq4_nl,  float, half>;
 template [[host_name("kernel_mul_mm_id_iq4_xs_f16")]]  kernel mul_mm_id kernel_mul_mm_id<half, half, block_iq4_xs,  QK_NL, dequantize_iq4_xs,  float, half>;
 template [[host_name("kernel_mul_mm_id_tq2_0_f16")]]   kernel mul_mm_id kernel_mul_mm_id<half, half, block_tq2_0,   QK_NL, dequantize_tq2_0,   float, half>;
+template [[host_name("kernel_mul_mm_id_tq1_0_f16")]]   kernel mul_mm_id kernel_mul_mm_id<half, half, block_tq1_0,   QK_NL, dequantize_tq1_0,   float, half>;

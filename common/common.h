@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <functional>
 #include <map>
 #include <algorithm>
 #include <filesystem>
@@ -44,6 +45,9 @@
 #define COM_WRN(fmt, ...) LOG_WRN("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define COM_ERR(fmt, ...) LOG_ERR("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define COM_CNT(fmt, ...) LOG_CNT(""              fmt,               __VA_ARGS__)
+
+// --preempt-policy default: "fcfs" (park the newest arrival, resume in arrival order)
+#define COMMON_PREEMPT_POLICY_DEFAULT "fcfs"
 
 #define die(msg)          do { fputs("error: " msg "\n", stderr);                exit(1); } while (0)
 #define die_fmt(fmt, ...) do { fprintf(stderr, "error: " fmt "\n", __VA_ARGS__); exit(1); } while (0)
@@ -86,6 +90,12 @@ struct common_cpu_params {
 
 int32_t common_cpu_get_num_physical_cores();
 int32_t common_cpu_get_num_math();
+
+#if defined(__linux__)
+// Cores among these logical CPUs that are no efficiency cores, each core once, whether it has hyper-threading or not.
+// root is /sys/devices/system/cpu; is_efficiency gives 1, 0 or -1 (unknown). -1: the topology is not known.
+int32_t common_cpu_count_performance_cores(const std::string & root, const std::vector<int> & cpus, const std::function<int(int)> & is_efficiency);
+#endif
 
 //
 // Common params
@@ -252,6 +262,7 @@ struct common_params_sampling {
     float   penalty_repeat     = 1.00f;  // 1.0 = disabled
     float   penalty_freq       = 0.00f;  // 0.0 = disabled
     float   penalty_present    = 0.00f;  // 0.0 = disabled
+    bool    penalize_prompt    = true;   // server: feed prompt tokens into the penalty and DRY history
     float   dry_multiplier     = 0.0f;   // 0.0 = disabled;      DRY repetition penalty for tokens extending repetition:
     float   dry_base           = 1.75f;  // 0.0 = disabled;      multiplier * base ^ (length of sequence before token - allowed length)
     int32_t dry_allowed_length = 2;      // tokens extending repetitions beyond this receive penalty
@@ -349,6 +360,7 @@ struct common_params_model {
 // draft-model-based speculative decoding parameters
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
+    bool    n_max_set = false; // n_max was given (--spec-draft-n-max or LLAMA_ARG_SPEC_DRAFT_N_MAX)
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
 
     float p_split = 0.1f; // speculative decoding split probability
@@ -358,10 +370,16 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    bool adaptive = false; // DFlash2 and MTP: pick the draft length per sequence in [2, n_max] from its recent acceptance
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
+
+    // set before the target model is loaded by a program that creates the draft context with common_speculative_init_from_params:
+    // that context has the target context as its ctx_other and can use its compute buffers, which --fit then counts once
+    bool ctx_paired = false;
 
     int32_t n_gpu_layers = -1; // number of layers to store in VRAM for the draft model (-1 - use default)
 
@@ -372,8 +390,11 @@ struct common_params_speculative_draft {
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
+    bool threads_set = false; // -td / -tbd given: keep them, see common_speculative_size_block_threads
 
     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
+
+    float tensor_split[128] = {0}; // split of the draft model over its devices, all 0 = the target's (--fit sets the one it measured)
 
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
 };
@@ -395,6 +416,9 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_static;  // path of static ngram cache file for lookup decoding
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
+
+// size of the KV window for every backend: recent tokens of each sequence that stay in the better type (--kv-window on)
+#define LLAMA_KV_WINDOW_DEFAULT 8192
 
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
@@ -420,6 +444,9 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    // LLAMA_SPEC_EXTEND=N: rows a lookup extension may append to a model draft (0: off), see speculative.h
+    static uint32_t extend_rows();
+
     uint32_t need_n_rs_seq() const {
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
@@ -430,13 +457,20 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
+        // the extension rows are verified with the draft, so they need the same rollback room
+        if (needs_rs_seq) {
+            return draft.n_max + extend_rows();
+        }
         return needs_rs_seq ? draft.n_max : 0u;
     }
 };
 
 struct common_params_diffusion {
     int32_t steps         = 128;
+    int32_t blocks        = 1;        // max block-autoregressive denoising blocks (block-diffusion models)
     bool    visual_mode   = false;
+    bool    visual_progress = false;  // show the step progress bar in visual mode (default: hidden)
+    int32_t visual_interval = 1;      // redraw the visual canvas every Nth step (all steps still computed)
 
     float   eps           = 0;        // epsilon for timesteps
     int32_t block_length  = 0;        // block length for generation
@@ -446,6 +480,18 @@ struct common_params_diffusion {
 
     float   cfg_scale     = 0;        // classifier-free guidance scale
     bool    add_gumbel_noise = false; // add gumbel noise to the logits if temp > 0.0
+
+    // entropy-bound decoder (DiffusionGemma canvas models); params default to GGUF metadata, then reference
+    int32_t eb_mode          = 0;     // 0=auto (on for canvas models), 1=force on, 2=off
+    float   eb_t_min         = -1.0f; // <0 / <=0 -> not overridden on the command line
+    float   eb_t_max         = -1.0f;
+    float   eb_entropy_bound = -1.0f;
+    int32_t eb_stability     = -1;
+    float   eb_confidence    = -1.0f;
+    int32_t eb_max_steps     = -1;
+    int32_t eb_kv_cache      = 0;     // prefix KV cache: 0=auto (on for single-GPU canvas), 1=on, 2=off
+    int32_t eb_gpu_sampling  = 0;     // device-resident SC: 0=auto (on for single-GPU canvas), 1=on, 2=off
+    int32_t eb_gpu_sample_reduce = 0; // Stage-1 device argmax/entropy/sample reduction: 0=auto (on for single-GPU), 1=on, 2=off
 };
 
 // reasoning API response format (not to be confused as chat template's reasoning format)
@@ -484,6 +530,8 @@ struct common_params {
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
+    bool    n_ubatch_set          = false; // -ub was given; without it --fit grows the ubatch of MoE models in free memory
+    bool    n_ubatch_grown        = false; // --fit grew n_ubatch from the default, a refit starts again from the default
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
@@ -510,6 +558,7 @@ struct common_params {
     bool    fit_params         = true;  // whether to fit unset model/context parameters to free device memory
     bool    fit_params_print   = false; // print the estimated required memory to run the model
     int32_t fit_params_min_ctx = 4096;  // minimum context size to set when trying to reduce memory use
+    bool    fit_ubatch         = true;  // whether --fit may raise n_ubatch of MoE models into leftover device memory
 
     // margin per device in bytes for fitting parameters to free memory:
     std::vector<size_t> fit_params_target = std::vector<size_t>(llama_max_devices(), 1024 * 1024*1024);
@@ -615,15 +664,38 @@ struct common_params {
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
+    bool cpu_host_buffer   = false; // also store CPU weights in the host buffer of Vulkan iGPUs (--cpu-host-buffer on)
     bool load_mtp          = false; // load MTP/NextN layers
 
     bool single_turn       = false; // single turn chat conversation
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    ggml_type act_type     = GGML_TYPE_F32; // activation data type (BF16 only where supported)
+
+    int32_t n_ubatch_stride = 0; // set by common_fit_apply_lm_batch (LLAMA_MOE_LAYER_MAJOR_STRIDE=1): the n_batch before it grew
+    int32_t kv_resident = 0; // KV cells per sequence of the sparse-attention layers kept in device memory, 0 = all
+    int32_t kv_window   = -1; // recent tokens of each sequence kept in type_kv_window, older ones in cache_type_k / cache_type_v, -1 = off, --kv-window on = LLAMA_KV_WINDOW_DEFAULT
+    int32_t kv_window_slots = 2; // sequences whose windows are in device memory at the same time, 0 = all
+    int32_t kv_sinks    = 4;  // first tokens of each sequence kept in type_kv_window as well
+    ggml_type type_kv_window = GGML_TYPE_Q8_0;
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+    bool   moe_cache_auto      = false; // let --fit choose the MoE cache size
+    bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
+
+    std::string kv_offload_dir; // directory for the mapped K/V file of the sparse attention layers, empty = off
+
+    // parameters set by the user, which moe_cache_fit keeps
+    struct {
+        bool load_mode     = false;
+        bool threads       = false;
+        bool threads_batch = false;
+        bool n_ubatch      = false;
+        bool n_batch       = false;
+        bool cpu_share     = false;
+    } moe_cache_fit_keep;
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -664,11 +736,21 @@ struct common_params {
     int32_t n_cache_reuse       = 0;     // min chunk size to reuse from the cache via KV shifting
     bool    cache_prompt        = true;  // whether to enable prompt caching
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
+    bool    kv_unified_preempt  = true;  // preempt and recompute a request when the unified KV cache is full
+    bool    kv_unified_preempt_set = false; // --kv-unified-preempt was given: it also holds where a paused request can wait forever
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+    int32_t n_seq_resident      = 0;     // with --preempt-ram: sequences resident in the unified cache at once, the rest parked (0 = all slots)
+    int32_t preempt_ram_mib     = 0;     // host RAM for parked (preempted) sequences: 0 = preemption off (the default), -1 = no limit
+    std::string preempt_policy  = COMMON_PREEMPT_POLICY_DEFAULT;  // victim choice: "fcfs"
+    bool        preempt_recompute = false;  // allow parks that drop a generating sequence's cells and re-prefill them (not token-exact on GPU)
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    bool    cache_ram_auto      = false; // --cache-ram auto: size the cache from the host RAM available after the model loads
+    std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
+    int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
+    int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
 
     // llama-connect params
     bool        server_connect      = false;
@@ -688,10 +770,12 @@ struct common_params {
     bool cors_origins_explicit = false; // for --agent option
 
     bool enable_chat_template = true;
+    bool prompt_hints = true;
     bool force_pure_content_parser = false;
     common_reasoning_format reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     int enable_reasoning = -1; // -1 = auto, 0 = disable, 1 = enable
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
+    bool chat_input_special = true; // if false, special tokens in user input are tokenized as plain text
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
 
     std::vector<std::string> api_keys;
@@ -732,6 +816,7 @@ struct common_params {
     int models_memory_margin = 0;       // MiB of device memory to keep free when loading models (0 = no memory accounting)
     bool models_autoload = true;        // automatically load models when requested via the router server
     std::string models_preset_hf = "";  // show a warning about remote presets on router loaded (if not empty)
+    std::string service_sock     = "";  // router: UNIX socket of the service API, empty = disabled
 
     bool log_json = false;
 
@@ -761,16 +846,18 @@ struct common_params {
     int32_t i_pos  = -1;  // position of the passkey in the junk text
 
     // imatrix params
-    int32_t n_out_freq  = 10; // output the imatrix every n_out_freq iterations
-    int32_t n_save_freq =  0; // save the imatrix every n_save_freq iterations
-    int32_t i_chunk     =  0; // start processing from this chunk
-    int8_t  imat_dat    =  0; // whether the legacy imatrix.dat format should be output (gguf <= 0 < dat)
+    int32_t n_out_freq     = 10; // output the imatrix every n_out_freq iterations
+    int32_t n_save_freq    =  0; // save the imatrix every n_save_freq iterations
+    int32_t i_chunk        =  0; // start processing from this chunk
+    int8_t  imat_dat       =  0; // whether the legacy imatrix.dat format should be output (gguf <= 0 < dat)
+    int32_t n_probe_chunks =  2; // chunks the dkl probe scores per tensor
 
     bool process_output         = false; // collect data for the output tensor
     bool compute_ppl            = true;  // whether to compute perplexity
     bool show_statistics        = false; // show imatrix statistics per tensor
     bool activation_statistics  = false; // generate data to calculate activation based statistics
     bool parse_special          = false; // whether to parse special tokens during imatrix tokenization
+    bool dkl_probe              = false; // measure the degrade-one delta-KL of each tensor
 
     // cvector-generator params
     int n_pca_batch = 100;
@@ -966,9 +1053,15 @@ inline bool common_create_directories(const std::filesystem::path & path, std::e
 
 std::filesystem::path fs_get_cache_directory();
 std::filesystem::path fs_get_cache_file(const std::string & filename);
+// what the user edits: ${XDG_CONFIG_HOME:-~/.config}/llama (%APPDATA%\llama on windows)
 std::filesystem::path fs_get_config_directory();
+// the config directory of older builds, to migrate from: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp (%APPDATA%\llama.cpp on windows)
+std::filesystem::path fs_get_legacy_config_directory();
+// what llama writes on its own: $LLAMA_HOME, else ~/.llama (%LOCALAPPDATA%\llama on windows)
+std::filesystem::path fs_get_data_directory();
 
-void fs_write_atomic(const std::filesystem::path & path, const std::string & data);
+// owner_only: other users cannot read the file (no effect on windows)
+void fs_write_atomic(const std::filesystem::path & path, const std::string & data, bool owner_only = false);
 
 //
 // TTY utils
@@ -1007,11 +1100,13 @@ enum common_decision_type {
     COMMON_DECISION_TYPE_LFM3_D1,       // same as lfm2-d1, non-causal, label codes A..Z then AA, AB..
     COMMON_DECISION_TYPE_LFM3_D1_OMNI,  // same as lfm3-d1
     COMMON_DECISION_TYPE_CLEF_OMNI,     // same as clef, with audio input and no video input
+    COMMON_DECISION_TYPE_NEMOTRON_DECISION, // option logits at the final mask of a bidirectional read
     COMMON_DECISION_TYPE_UNKNOWN, // a decision model of a type that is not supported
 };
 
-// lfm3-d1: max questions packed in one prompt
-#define COMMON_DECISION_LFM3_D1_SET_SIZE 16
+// lfm3-d1: max questions packed in one prompt, and max positions their answers are read at
+#define COMMON_DECISION_LFM3_D1_SET_SIZE    16
+#define COMMON_DECISION_LFM3_D1_MAX_OUTPUTS 256
 
 common_decision_type common_get_decision_type(const struct llama_model * model);
 
@@ -1020,6 +1115,8 @@ struct common_gguf_info {
     common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
+    uint32_t             n_expert      = 0;                            // 0 if unknown or not a MoE model
+    bool                 is_enc_dec    = false;                        // encoder-decoder model, it has a decoder start token
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
@@ -1046,8 +1143,13 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
+
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
+
+// --moe-cache-fit: pick the MoE cache params that the user did not set (experts in the CPU, cache size, load mode, threads, ubatch)
+// from the free memory and the CPUs, no-op if params.moe_cache_fit is false
+void common_moe_cache_fit(common_params & params);
 
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
 void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);
@@ -1110,6 +1212,15 @@ struct common_memory {
     void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
     void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
+
+    // like seq_rm, but returns false if a context refuses; the sequence is then only good for a full removal
+    bool try_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+
+    // see llama_memory_seq_wipe()
+    void seq_wipe(llama_seq_id seq_id) const;
+
+    // see llama_memory_seq_keep_batch()
+    void seq_keep_batch(llama_seq_id seq_id, const std::vector<int32_t> & idxs) const;
 };
 
 //
@@ -1119,6 +1230,11 @@ struct common_memory {
 // wrapper around llama_batch_ext that provide getter functions for downstream code
 // entries can exceed n_batch, use get_sub_batch() to decode them in chunks
 struct common_batch {
+    struct embd_source {
+        virtual ~embd_source() = default;
+        virtual int32_t transfer(llama_batch_ext * dst, llama_seq_id seq_id, int32_t offset, int32_t n) const = 0;
+    };
+
     struct token {
         llama_token  id;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for text tokens
@@ -1130,8 +1246,11 @@ struct common_batch {
         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      span_type = 0; // see llama_batch_ext_set_pool_span_type()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
+        int32_t      tree_parent = -1; // batch index of the parent in tokens, see llama_batch_ext_set_tree_parent()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
+        const embd_source * source = nullptr;
+        int32_t source_row = 0;
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
@@ -1149,7 +1268,7 @@ struct common_batch {
 
     // content type of the batch, all entries carry the same combination
     bool has_token() const { return !tokens.empty() && tokens[0].id != LLAMA_TOKEN_NULL; }
-    bool has_embd () const { return !tokens.empty() && tokens[0].embd.data != nullptr; }
+    bool has_embd () const { return !tokens.empty() && (tokens[0].embd.data || tokens[0].source); }
 
     void clear();
 
@@ -1176,6 +1295,7 @@ struct common_batch {
     // add an embedding-only entry (no token id)
     // pos points to n_pos positions
     int32_t add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output);
+    int32_t add_embd(const embd_source & source, int32_t row, size_t width, const llama_pos * pos, llama_seq_id seq_id, bool output);
 
     // add an entry whose embedding is row `row` of the layer input device buffer of the context's ctx_other
     // pos points to n_pos positions
@@ -1331,6 +1451,48 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+void * common_state_alloc(size_t size);
+void   common_state_free(void * ptr, size_t size);
+// gives the freed buffers that are kept for reuse back to the system, returns their size
+// keep: only until what is kept and the new buffers for `sizes` are at most this many bytes, oldest first, but none that serves one of `sizes`
+size_t common_state_trim(size_t keep = 0, const std::vector<size_t> & sizes = {});
+// how much freed memory is kept for reuse (default: 1 GiB, at most 1/32 of the RAM). LLAMA_STATE_POOL_MIB wins
+// exact: a kept buffer serves only states that would get a new one of its size, so that common_state_buffer_size() is what a state holds.
+// Without it a buffer up to twice as large as the state is taken
+void common_state_set_limit(size_t limit, bool exact = false);
+// for states that are only there because there is memory for them:
+// used: their bytes. They take the place of kept buffers, the limit is lower by as much. returns the size of the kept buffers
+// more: so many bytes are in states now that would not be without them. Kept buffers are given back then until all together take no more than they did
+// at most without them, less 1/32
+size_t common_state_set_extra(size_t used, size_t more);
+
+// this buffer is given back when it is freed, not kept for reuse: without the checkpoints where prompts part it would not have been there
+void common_state_no_keep(const void * ptr);
+// the memory that a state of this size takes with an exact limit
+size_t common_state_buffer_size(size_t size);
+// The model files, all splits: where the server has its own copy of the weights, the cached files are of no use any more. When the memory for a new
+// state comes slowly and little is free, so much of them is given back that the state fits. A file that this process has mapped stays. LLAMA_STATE_DROP_CACHE=0: off
+void common_state_set_files(const std::vector<std::string> & paths);
+// Makes buffers of these sizes ready while there is nothing else to do, so that the next states are copied into memory that has its pages.
+// limit: at most this many bytes of kept buffers. One call does a few ms of it; false: all are there, or the limit allows no more.
+bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit);
+
+// Where the time of a slow state copy (checkpoint, prompt cache) went. Construct it before the copy, call report() after it: one
+// warning if the copy took LLAMA_STATE_TRACE_MS (default 500, negative: never) or longer, nothing otherwise.
+// Most time as "new memory" or as kernel time with reclaims = the system is short of free memory, waiting = the device was still
+// busy, neither = the thread did not run or the driver waited.
+struct common_state_trace {
+    common_state_trace();
+    void device_ready(); // the device has finished its work, what follows is the copy
+    void report(const char * what, size_t size) const;
+
+    int64_t t_start_us;
+    int64_t t_device_us = 0;
+    int64_t alloc_us;
+    int64_t usage[6]  = {}; // user us, kernel us, minor faults, major faults, voluntary and involuntary switches of this thread
+    int64_t vmstat[4] = {}; // direct reclaims, pages scanned and freed by them, compaction stalls of the system
+};
+
 // leave default-inserted elements uninitialized; callers must fill them before use
 template <typename T>
 struct common_no_init_allocator : std::allocator<T> {
@@ -1354,6 +1516,9 @@ struct common_no_init_allocator : std::allocator<T> {
     void deallocate(T * p, size_t n) {
         munmap(p, n * sizeof(T));
     }
+#else
+    T *  allocate(size_t n)          { return static_cast<T *>(common_state_alloc(n * sizeof(T))); }
+    void deallocate(T * p, size_t n) { common_state_free(p, n * sizeof(T)); }
 #endif
 };
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "mtmd-impl.h"
@@ -47,6 +48,32 @@ struct mtmd_backends {
     // its buffers fit the largest graph reserved by the subcontexts
     ggml_backend_sched_ptr sched;
 
+    // the text context whose compute buffers sched uses, nullptr if it has its own (see mtmd_context_params::text_ctx)
+    llama_context * text_ctx = nullptr;
+
+    // call it before a graph is reserved on sched (the buffers can grow), or written to
+    void claim_compute();
+
+    // after alloc_graph(), before the first write to the graph: the text model can still compute while the graph is built and planned
+    void claim_pending();
+    bool claim_later = false;
+
+    // graph signature -> size of the shared buffers that fit it: with buffers of this size alloc_graph() moves nothing
+    std::map<uint64_t, std::vector<size_t>> sizes_fit;
+    std::vector<size_t> buffer_sizes() const;
+
+    // for the log-mel graphs of the audio preprocessors: they run while the input is tokenized, when the text model can be decoding,
+    // so they never use its compute buffers
+    ggml_backend_sched_t log_mel_sched();
+    ggml_backend_sched_ptr sched_log_mel; // nullptr if they use sched
+    int max_nodes = 0;
+
+    size_t output_size = 0;
+    std::shared_ptr<ggml_backend_buffer> output_buf;
+    ggml_tallocr output_alloc = {};
+
+    void reserve_output();
+
     // reallocations of a graph with the same size as the previous one, the GGML_SCHED_NO_REALLOC builds abort on them
     int32_t n_reallocs_unexpected = 0;
 
@@ -59,15 +86,30 @@ struct mtmd_backends {
     // the reserve splits the graph in place, so the graph to allocate is built again after it
     ggml_cgraph * alloc_graph(const std::function<ggml_cgraph * ()> & build);
 
+    // LLAMA_MMPROJ_VISIT: asked before anything is allocated on ptrs[0], with the compute buffer the graph needs there and what the backend
+    // takes next to it while it computes. false: alloc_graph() returns nullptr and sets no_room
+    std::function<bool(size_t n_bytes, size_t n_temp)> make_room;
+    bool no_room = false;
+
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
+                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data, llama_context * text_ctx = nullptr);
+
+    // for one visit of a projector on the CPU (base) to device: it allocates in the compute buffers of parent, or in its own (nullptr)
+    mtmd_backends(const mtmd_backends & base, ggml_backend_dev_t device, ggml_backend_sched_t parent);
     ~mtmd_backends();
+
+    // the subcontexts keep their reference to this object while they run on the backends of the other one
+    void swap_backends(mtmd_backends & other);
 
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;
 
     mtmd_backends(const mtmd_backends &) = delete;
     mtmd_backends & operator=(const mtmd_backends &) = delete;
+
+private:
+    void init_backends(ggml_backend_dev_t device);
+    void init_sched(ggml_backend_sched_t parent);
 };
 
 // compute the log-mel of n_frames frames, the waveform must already be padded and window must hold one whole frame
@@ -147,10 +189,27 @@ struct mtmd_subctx_kokoro_io {
     std::vector<float> * out1 = nullptr; // STAGE_F0N: energy
 };
 
+struct mtmd_output {
+    std::vector<float> host;
+    size_t n_elements = 0;
+    ggml_context_ptr ctx;
+    std::shared_ptr<ggml_backend_buffer> buf;
+    ggml_tensor * tensor = nullptr;
+
+    void release_buffer() {
+        tensor = nullptr;
+        buf.reset();
+    }
+
+    bool store(mtmd_backends & backends, ggml_tensor * src);
+    float * data();
+};
+
 struct mtmd_subctx_encode_params {
     int n_threads = 1;
     const mtmd_image_f32_batch * imgs = nullptr;
     std::vector<float> * out_embd = nullptr;
+    mtmd_output * output = nullptr;
 
     // for audio gen, imgs has exactly one entry: hidden state from backbone (GEN_CODE) or unused (GEN_WAV)
     mtmd_subctx_gen_process gen_process = MTMD_SUBCTX_GEN_PROCESS_GEN_UNKNOWN;
@@ -217,7 +276,7 @@ struct mtmd_subcontext {
 
     // TODO: remove encode_image() and always use batched version
     bool encode_image(int n_threads, const mtmd_image_f32 * img, std::vector<float> & out_vec);
-    bool encode_batch(int n_threads, const mtmd_image_f32_batch * imgs, std::vector<float> & out_batch_embd);
+    bool encode_batch(int n_threads, const mtmd_image_f32_batch * imgs, std::vector<float> & out_batch_embd, mtmd_output * output = nullptr);
 
     // n_frames_max is the maximum number of encoder frames per encode() call, free the result with delete
     mtmd_subctx_enc_state * enc_state_init(int32_t n_frames_max);
@@ -226,17 +285,27 @@ struct mtmd_subcontext {
     mtmd_subctx_gen_state * gen_state_init(uint32_t seed);
 
 private:
+    // a copy of the node, as later graph builds reuse the memory of its tensor
     struct support_info_op {
-        ggml_tensor * op;
+        ggml_op   op;
+        ggml_type type;
+        int64_t   ne[GGML_MAX_DIMS];
 
         // true if the op runs on the accelerated backend
         bool is_accel = true;
     };
 
+    struct support_info_tensor {
+        ggml_type type;
+        int64_t   ne[GGML_MAX_DIMS];
+        size_t    nb[GGML_MAX_DIMS];
+    };
+
     struct support_info_graph {
         // whether the backend supports flash attention
         bool fattn = true;
-        ggml_tensor * fattn_op = nullptr; // for debugging
+        // copies of the unsupported flash attention node and its q, k, v, for debugging
+        std::vector<support_info_tensor> fattn_op;
 
         std::vector<support_info_op> ops;
     };
@@ -248,6 +317,9 @@ private:
 
     // GEN_WAV input longer than the reserved graph: n_piece input values per graph
     bool encode_gen_wav_pieces(mtmd_subctx_encode_params * params, size_t n_piece);
+
+    // streaming audio encoders: a clip longer than max_frames is encoded in pieces, the encoder state carried between them
+    bool encode_audio_pieces(mtmd_subctx_encode_params * params, int64_t max_frames);
 
     // only initialize backend buffers, but do not allocate them yet
     support_info_graph reserve_compute_meta(const mtmd_image_f32_batch & batch);

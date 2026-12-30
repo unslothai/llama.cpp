@@ -4,6 +4,7 @@
 #include "ggml-cpu-impl.h"
 
 #include <algorithm>
+#include <exception>
 #include <memory>
 #include <type_traits>
 
@@ -80,14 +81,24 @@ inline void parallel_for(int n, const func_t & f) {
     if (nth > n) {
         nth = n;
     }
+    const auto part = [&f, n, nth](int ith) {
+        int tbegin, tend;
+        balance211(n, nth, ith, tbegin, tend);
+        f(tbegin, tend);
+    };
     std::vector<std::thread> threads;
-    threads.reserve(nth);
-    for (int ith = 0; ith < nth; ++ith) {
-        threads.emplace_back([&f, n, ith, nth] {
-            int tbegin, tend;
-            balance211(n, nth, ith, tbegin, tend);
-            f(tbegin, tend);
-        });
+    int n_started = 1;
+    try {
+        threads.reserve(nth);
+        for (; n_started < nth; ++n_started) {
+            threads.emplace_back(part, n_started);
+        }
+    } catch (const std::exception &) {
+        // the system refuses a thread: the rest is done here
+    }
+    part(0);
+    for (int ith = n_started; ith < nth; ++ith) {
+        part(ith);
     }
     for (auto & t : threads) {
         t.join();

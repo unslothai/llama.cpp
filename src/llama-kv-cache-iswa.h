@@ -28,7 +28,8 @@ public:
                llama_memory_t   mem_other,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
-        const  layer_share_cb & share);
+        const  layer_share_cb & share,
+                         bool   swa_moves = false);
 
     llama_kv_cache_iswa(
             const llama_model & model,
@@ -46,7 +47,8 @@ public:
                llama_memory_t   mem_other,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
-        const  layer_share_cb & share);
+        const  layer_share_cb & share,
+                         bool   swa_moves = false);
 
     ~llama_kv_cache_iswa() = default;
 
@@ -65,16 +67,27 @@ public:
 
     bool get_can_shift() const override;
 
+    // [TAG_PREEMPT] the base cache holds the pool; the SWA cache is a window per sequence's
+    bool shares_cells() const override { return kv_base->shares_cells(); }
+
+    int32_t n_cells_used(const llama_seq_id * seq_free, size_t n_seq_free, int32_t * n_reclaimable) const override { return kv_base->n_cells_used(seq_free, n_seq_free, n_reclaimable); }
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
+    void seq_wipe(llama_seq_id seq_id)                                                          override;
+    bool can_keep_batch() const override;
+    bool seq_keep_batch(llama_seq_id seq_id, const int32_t * idxs, int32_t n_idxs) override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
+    llama_pos seq_window_start(llama_seq_id seq_id, llama_pos p_end) const override { return kv_base->seq_window_start(seq_id, p_end); }
+    uint32_t window_seqs(uint32_t n_want) override { return kv_base->window_seqs(n_want); }
+    bool window_stats(llama_memory_window_info & info) const override { return kv_base->window_stats(info); }
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
@@ -89,6 +102,9 @@ public:
 
     llama_kv_cache * get_base() const;
     llama_kv_cache * get_swa () const;
+
+    // KV lend (LLAMA_KV_LEND): a larger copy of this memory takes over the SWA cache, whose size does not change
+    void lend_swap_swa(llama_kv_cache_iswa & other) { std::swap(kv_swa, other.kv_swa); }
 
 private:
     const bool unified;

@@ -1,6 +1,7 @@
 #include "common.h"
 #include "log.h"
 #include "ggml-backend.h"
+#include "../ggml/src/ggml-backend-impl.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-cpp.h"
@@ -15,7 +16,9 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <random>
 #include <regex>
@@ -190,6 +193,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --swa-batch              Check chats that share a sliding-window cache against each chat alone (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -209,10 +213,77 @@ static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32
     return ret;
 }
 
+// a CPU buffer type that is not host memory, e.g. experts read from a file on demand
+// the base cannot be dereferenced, so a read through tensor->data crashes; the data is only accessible with set_tensor/get_tensor
+static constexpr uintptr_t NON_HOST_BASE = 0x1000;
+
+static uint8_t * non_host_data(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, size_t offset) {
+    return (uint8_t *) buffer->context + ((uintptr_t) tensor->data - NON_HOST_BASE) + offset;
+}
+
+static ggml_backend_buffer_type_t non_host_buffer_type() {
+    static ggml_backend_buffer_i buffer_iface = {
+        /* .free_buffer   = */ [](ggml_backend_buffer_t buffer) { free(buffer->context); },
+        /* .get_base      = */ [](ggml_backend_buffer_t) { return (void *) NON_HOST_BASE; },
+        /* .init_tensor   = */ nullptr,
+        /* .memset_tensor = */ [](ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+            memset(non_host_data(buffer, tensor, offset), value, size);
+        },
+        /* .set_tensor    = */ [](ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+            memcpy(non_host_data(buffer, tensor, offset), data, size);
+        },
+        /* .get_tensor    = */ [](ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+            memcpy(data, non_host_data(buffer, tensor, offset), size);
+        },
+        /* .set_tensor_2d = */ nullptr,
+        /* .get_tensor_2d = */ nullptr,
+        /* .cpy_tensor    = */ nullptr,
+        /* .clear         = */ [](ggml_backend_buffer_t buffer, uint8_t value) { memset(buffer->context, value, buffer->size); },
+        /* .reset         = */ nullptr,
+        /* .set_tensor_n  = */ nullptr,
+        /* .get_tensor_n  = */ nullptr,
+        /* .cpy_tensor_n  = */ nullptr,
+    };
+    static ggml_backend_buffer_type buft = {
+        /* .iface = */ {
+            /* .get_name         = */ [](ggml_backend_buffer_type_t) { return "NonHost"; },
+            /* .alloc_buffer     = */ [](ggml_backend_buffer_type_t buft, size_t size) {
+                return ggml_backend_buffer_init(buft, buffer_iface, calloc(1, size), size);
+            },
+            /* .alloc_buffer_n   = */ nullptr,
+            /* .get_alignment    = */ [](ggml_backend_buffer_type_t) { return (size_t) 64; },
+            /* .get_max_size     = */ nullptr,
+            /* .get_alloc_size   = */ nullptr,
+            /* .get_alloc_size_n = */ nullptr,
+            /* .is_host          = */ nullptr,
+        },
+        /* .device  = */ ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU),
+        /* .context = */ nullptr,
+    };
+    return &buft;
+}
+
+static bool supports_moe_cache(ggml_backend_dev_t dev) {
+    ggml_init_params params = {
+        /*.mem_size   =*/ 8*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+
+    ggml_tensor * bank    = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 192, 128, 5);
+    ggml_tensor * experts = ggml_view_3d(ctx.get(), bank, 192, 128, 4, bank->nb[1], bank->nb[2], 0);
+    ggml_tensor * cur     = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 192, 2, 2);
+    ggml_tensor * ids     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 2, 2);
+
+    return ggml_backend_dev_supports_op(dev, ggml_mul_mat_id(ctx.get(), experts, cur, ids));
+}
+
 // MoE archs that are also tested with the experts in host memory
 static bool host_experts_test(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_DEEPSEEK2:
+        case LLM_ARCH_INKLING2_LOOP:
             return true;
         default:
             return false;
@@ -260,7 +331,8 @@ struct kv_writer {
     }
 };
 
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
+// looped: an inkling2 file in the earlier looped layout (one block per visit), loaded as inkling2_loop
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0, const bool looped = false) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 256;
@@ -293,21 +365,25 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_ff    = 1024;
         n_layer = 4;
     } else if (arch == LLM_ARCH_DEEPSEEK41) {
-        // window-only, Engram, ratio-2 and ratio-1 sources, top-k reuse and a candidate-masked index layer
+        // window-only, Engram, ratio-2 and ratio-1 sources, top-k reuse (also after the last KV source) and a candidate-masked index layer
         n_embd  = 512;
         n_head  = 8;
         n_ff    = 1024;
-        n_layer = 6;
+        n_layer = 7;
     } else if (arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_LAGUNA) {
         n_embd = 160; // exercise per-head tensor split granularity with head size 80
     } else if (arch == LLM_ARCH_QWEN3 || arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_AFMOE || arch == LLM_ARCH_MINICPM5_MOE || arch == LLM_ARCH_RICURSIVE) {
         n_head = 4;
+    } else if (arch == LLM_ARCH_AION) {
+        n_head  = 6;
+        n_layer = 4;
     } else if (arch == LLM_ARCH_LIMITE) {
         n_head  = 4;
         n_layer = 4; // dense connections on the last two layers
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
             || arch == LLM_ARCH_GLM_DSA
+            || arch == LLM_ARCH_GLM_LOOP
             || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_BAILINGMOE3
@@ -322,6 +398,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_embd = 128;
         n_head = 1;
         n_ff   = 192;
+        if (arch == LLM_ARCH_GLM_LOOP) {
+            n_layer = 5;
+        }
         if (arch == LLM_ARCH_MISTRAL_LARGE4) {
             n_layer = 4; // cover NoPE, shared indexer and KV sharing layers
         }
@@ -348,15 +427,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_embd  = 128;
         n_head  = 4;
         n_ff    = 24;
-        n_layer = 3;
+        n_layer = looped ? 4 : 3; // looped: prelude, two visits of the core, coda
     }
 
     uint32_t n_head_kv = n_head;
     if (arch == LLM_ARCH_QWEN3) {
         n_head_kv = 1; // MQA coverage
     } else if (arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_AFMOE || arch == LLM_ARCH_MAION_CODER ||
-            arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_LIMITE || arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_RICURSIVE ||
-            arch == LLM_ARCH_ZAYA1 || arch == LLM_ARCH_MINICPM5_MOE) {
+            arch == LLM_ARCH_BIENENELFE1 || arch == LLM_ARCH_LIMITE || arch == LLM_ARCH_GEMMA4 || arch == LLM_ARCH_RICURSIVE ||
+            arch == LLM_ARCH_ZAYA1 || arch == LLM_ARCH_MINICPM5_MOE || arch == LLM_ARCH_AION) {
         n_head_kv = 2; // GQA coverage
     }
     if (arch == LLM_ARCH_BEAM) {
@@ -365,11 +444,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_layer   = 4;
     }
     n_layer = std::max(n_layer, n_layer_min);
-    const uint32_t n_embd_head = (arch == LLM_ARCH_MINICPM5_MOE ? 2 : 1) * n_embd / n_head;
+    const uint32_t n_embd_head = arch == LLM_ARCH_AION
+        ? 64
+        : (arch == LLM_ARCH_MINICPM5_MOE ? 2 : 1) * n_embd / n_head;
 
     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      llama_arch_name(arch));
     ms.add_kv(LLM_KV_VOCAB_SIZE,                n_vocab);
-    ms.add_kv(LLM_KV_CONTEXT_LENGTH,            n_ctx);
+    // a table of learned positions, test-kv-window feeds more tokens than n_ctx
+    const bool has_pos_table = arch == LLM_ARCH_GPT2 || arch == LLM_ARCH_STARCODER || arch == LLM_ARCH_MPT;
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,            has_pos_table ? uint32_t(8192) : uint32_t(n_ctx));
     ms.add_kv(LLM_KV_EMBEDDING_LENGTH,          n_embd);
     ms.add_kv(LLM_KV_FEATURES_LENGTH,           n_embd);
     ms.add_kv(LLM_KV_BLOCK_COUNT,               n_layer);
@@ -407,9 +490,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_head_per_layer.reserve(n_layer);
         for (uint32_t il = 0; il < n_layer; il++) {
             // hy_v4_flash: the odd layers are sliding-window, with twice the heads
+            // plamo2: the first layer is recurrent, like in the released models
             n_head_per_layer.push_back(arch == LLM_ARCH_HY_V4_FLASH
                     ? (il % 2 ? 2*n_head : n_head)
-                    : (il == 1 ? 0 : n_head));
+                    : (il == (arch == LLM_ARCH_PLAMO2 ? 0u : 1u) ? 0 : n_head));
         }
         // GLM5 next KDA heads come from the uniform head count, only head_count_kv is per layer.
         if (arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_RAON1_MINI) {
@@ -442,13 +526,22 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     }
 
     ms.add_kv(LLM_KV_ATTENTION_MAX_ALIBI_BIAS, 8.0f);
-    if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
+    if (arch == LLM_ARCH_AION) {
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   n_embd_head);
+    } else if (arch == LLM_ARCH_PLAMO2) {
+        // no heads on the first layer, the head size comes from the metadata
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
+    } else if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,   n_embd_head);
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, n_embd_head);
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,   n_embd_head/2);
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
             || arch == LLM_ARCH_GLM_DSA
+            || arch == LLM_ARCH_GLM_LOOP
             || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_BAILINGMOE3
@@ -506,9 +599,22 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,            (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) ? uint32_t(64) : uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_KV_LORA_RANK,           uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, uint32_t(8));
+    if (arch == LLM_ARCH_GLM_LOOP) {
+        ms.add_kv(LLM_KV_LOOP_START, uint32_t(2));
+        ms.add_kv(LLM_KV_LOOP_END,   uint32_t(4));
+        ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES, std::vector<uint32_t>({1, 0, 1, 0, 0}));
+    }
     ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         n_ctx/8);
 
-    if (arch == LLM_ARCH_MAION_CODER) {
+    if (arch == LLM_ARCH_AION) {
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 0, 1, 1});
+        ms.add_kv(LLM_KV_ROPE_FREQ_BASE,                  32000.0f);
+        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,              10000.0f);
+        ms.add_kv(LLM_KV_ROPE_SCALING_TYPE,               "yarn");
+        ms.add_kv(LLM_KV_ROPE_SCALING_FACTOR,             16.0f);
+        ms.add_kv(LLM_KV_ROPE_SCALING_ORIG_CTX_LEN,       uint32_t(16));
+    } else if (arch == LLM_ARCH_MAION_CODER) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 1, 0, 0});
     } else if (arch == LLM_ARCH_GEMMA4) {
         ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER,      n_embd/2);
@@ -525,7 +631,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
     } else if (arch == LLM_ARCH_COHERE2MOE || arch == LLM_ARCH_MIMO2 || arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_SPARK2_5 ||
             arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_MUSE_SPARK || arch == LLM_ARCH_GRANITE_SWA || arch == LLM_ARCH_DOTS3NOTE ||
-            arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_BEAM || arch == LLM_ARCH_ERGO || arch == LLM_ARCH_RICURSIVE || arch == LLM_ARCH_DOMYN_EDGE ||
+            arch == LLM_ARCH_BIENENELFE1 || arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_FLINT || arch == LLM_ARCH_BEAM || arch == LLM_ARCH_ERGO || arch == LLM_ARCH_RICURSIVE || arch == LLM_ARCH_DOMYN_EDGE ||
             arch == LLM_ARCH_HY_V4_FLASH) {
         std::vector<uint32_t> pattern;
         pattern.reserve(n_layer);
@@ -545,6 +651,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_LFM3) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>({0, 0, 1}));
         ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,               10000.0f);
+    } else if (arch == LLM_ARCH_QUARK) {
+        // three local layers, then a global one
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>({1, 1, 1, 0}));
+        ms.add_kv(LLM_KV_ROPE_FREQ_BASE_SWA,               10000.0f);
     } else {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(2));
     }
@@ -558,7 +668,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,     true);
     }
 
-    if (arch == LLM_ARCH_KOLIBRI1 || arch == LLM_ARCH_LIMITE) {
+    if (arch == LLM_ARCH_BIENENELFE1 || arch == LLM_ARCH_LIMITE) {
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, false);
     }
 
@@ -694,6 +804,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         }
     }
 
+    if (arch == LLM_ARCH_LLAMA4) {
+        // NoPE layer in the middle instead of the default "every 4th layer", to exercise loading and the K-shift path with a non-default pattern
+        ms.add_kv(LLM_KV_ATTENTION_ROPE_PATTERN, std::vector<uint32_t>({1, 0, 1, 1}));
+    }
+
     if (arch == LLM_ARCH_MISTRAL_LARGE4) {
         // layer 3 reads the KV cache of layer 2, both are NoPE
         ms.add_kv(LLM_KV_ATTENTION_ROPE_PATTERN,     std::vector<uint32_t>({1, 1, 0, 0}));
@@ -719,10 +834,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     if (arch == LLM_ARCH_DEEPSEEK41) {
         ms.add_kv(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,          uint32_t(8));
         ms.add_kv(LLM_KV_ATTENTION_OUTPUT_LORA_RANK,            uint32_t(32));
-        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,             std::vector<uint32_t>({0, 0, 2, 2, 1, 1}));
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,             std::vector<uint32_t>({0, 0, 2, 2, 1, 1, 1}));
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_ROPE_FREQ_BASE,     160000.0f);
         ms.add_kv(LLM_KV_ATTENTION_KV_SOURCE_LAYERS,            std::vector<uint32_t>({2, 4}));
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS,       std::vector<uint32_t>({2, 4, 5}));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS,       std::vector<uint32_t>({2, 4, 6}));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER, int32_t(4));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, uint32_t(4096));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   uint32_t(4));
@@ -807,6 +922,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
             ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
             ms.add_kv(LLM_KV_LOOP_VARYING,   false);
+        } else if (looped) {
+            // the same model in the earlier layout, the second visit of the core is stored as block 2
+            ms.add_kv(LLM_KV_LOOP_CORE_START, uint32_t(1));
+            ms.add_kv(LLM_KV_LOOP_CORE_END,   uint32_t(2));
+            ms.add_kv(LLM_KV_NUM_LOOPS,       uint32_t(2));
+            ms.add_kv(LLM_KV_LOOP_GATE_RANK,  uint32_t(8));
         }
         ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(4));
         ms.add_kv(LLM_KV_VOCAB_SIZE,                  n_vocab + 2);
@@ -819,7 +940,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_USED_COUNT,           uint32_t(2));
         std::vector<bool> pattern(n_layer);
         for (uint32_t i = 0; i < n_layer; ++i) {
-            pattern[i] = i % 2 == 0;
+            const uint32_t phys = looped && i >= 2 ? i - 1 : i;
+            pattern[i] = phys % 2 == 0;
         }
         std::vector<uint8_t> values(pattern.begin(), pattern.end());
         gguf_set_arr_data(ret.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(), GGUF_TYPE_BOOL, values.data(), values.size());
@@ -919,6 +1041,20 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        std::vector<uint32_t> kv(n_layer), ff(n_layer), ff_exp(n_layer);
+        kv[1] = 1;
+        ff[0] = ff_exp[1] = n_ff;
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, kv);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, ff);
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE,        n_head*64);
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(3));
+        ms.add_kv(LLM_KV_ROUTER_BIAS_SPACE,     "logit");
+        ms.add_kv(LLM_KV_MOE_LATENT_SIZE,       n_embd/2);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,  3.16f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,   true);
+    }
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     ms.add_kv(LLM_KV_KDA_SAFE_GATE,             true);
     ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,      -5.0f);
@@ -932,11 +1068,43 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP,   clamp_exp);
         ms.add_kv(LLM_KV_SWIGLU_CLAMP_SHEXP, clamp_shexp);
     }
+    if (arch == LLM_ARCH_INKLING) {
+        // all required: load_arch_hparams asserts each is nonzero
+        ms.add_kv(LLM_KV_INKLING_D_REL,               uint32_t(16));
+        ms.add_kv(LLM_KV_INKLING_REL_EXTENT,          uint32_t(8));
+        ms.add_kv(LLM_KV_INKLING_REL_EXTENT_SWA,      uint32_t(4));
+        ms.add_kv(LLM_KV_INKLING_SHORTCONV_KERNEL,    uint32_t(3));
+        ms.add_kv(LLM_KV_INKLING_DENSE_BLOCK_COUNT,   uint32_t(1));
+        ms.add_kv(LLM_KV_INKLING_LOGIT_SCALE_DENOM,   16.0f);
+        ms.add_kv(LLM_KV_INKLING_LOG_SCALING_N_FLOOR, uint32_t(n_ctx));
+        ms.add_kv(LLM_KV_INKLING_LOG_SCALING_ALPHA,   0.0f);
+        ms.add_kv(LLM_KV_INKLING_UNPADDED_VOCAB_SIZE, n_vocab);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,        1.0f);
+    }
+    if (arch == LLM_ARCH_DIFFUSION_GEMMA) {
+        // ISWA: the loader reads the SWA head lengths unconditionally, and they
+        // are separate keys from the non-SWA pair above.
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA,   n_embd/n_head);
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_SWA, n_embd/n_head);
+        // canvas_length splits the forward at P = n_tokens - canvas_length and
+        // the loader rejects anything <= 0. Kept well under the 128 tokens the
+        // backend comparison decodes, so both halves of that split are exercised.
+        ms.add_kv(LLM_KV_DIFFUSION_CANVAS_LENGTH, uint32_t(16));
+        // diffusion-gemma needs a mix: with every layer sliding, the non-SWA mask
+        // is built and used by nothing, so ggml-alloc never gives it a buffer and
+        // set_input dereferences a null one. A real model has both kinds of layer.
+        std::vector<uint32_t> pattern;
+        pattern.reserve(n_layer);
+        for (uint32_t il = 0; il < n_layer; il++) {
+            pattern.push_back(il % 2);
+        }
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
+    }
     ms.add_kv(LLM_KV_WKV_HEAD_SIZE,               n_embd/n_head);
     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(3));
     ms.add_kv(LLM_KV_RESIDUAL_SCALE,              3.5565588200778455f);
     // the inkling2_loop core boundaries must be multiples of the block size
-    ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(arch == LLM_ARCH_INKLING2_LOOP ? 1 : 12));
+    ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(arch == LLM_ARCH_INKLING2_LOOP || looped ? 1 : 12));
     ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,        4.0f);
     ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
     ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,        -5.0f);
@@ -994,7 +1162,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f) {
     llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
 
     llama_context_params ctx_params = llama_context_default_params();
@@ -1007,6 +1175,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     if (moe_cache_size > 0) {
         // the MoE cache is only used for small ubatches
         ctx_params.moe_cache_size = moe_cache_size;
+        ctx_params.moe_cache_cpu_share = moe_cache_cpu_share;
         ctx_params.n_ubatch = 2;
     }
 
@@ -1051,7 +1220,7 @@ static std::vector<float> get_logits(
 // returns the llama_process() error code
 static int32_t get_logits_mixed(
         llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, const std::vector<float> & embd, bool mixed,
-        std::vector<float> & ret) {
+        std::vector<float> & ret, ggml_backend_dev_t dev = nullptr) {
     const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_embd   = llama_model_n_embd_inp(model);
     const uint32_t n_tokens = tokens.size();
@@ -1070,6 +1239,26 @@ static int32_t get_logits_mixed(
     for (size_t c = 0; c + 1 < bounds.size(); c++) {
         llama_batch_ext_clear(batch.get());
         for (uint32_t i = bounds[c]; i < bounds[c + 1]; i++) {
+            if (dev && i == i_embd_0 + 1) {
+                ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+                auto * src = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_embd, i_embd_1 - i_embd_0);
+                ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_dev_buffer_type(dev)));
+                GGML_ASSERT(buf);
+                ggml_backend_tensor_set(src, embd.data(), 0, ggml_nbytes(src));
+
+                const int32_t n = i_embd_1 - i - 1;
+                GGML_ASSERT(llama_batch_ext_add_embd_tensor(batch.get(), 0, src, 1, n + 2) < 0);
+                const int32_t first = llama_batch_ext_add_embd_tensor(batch.get(), 0, src, 1, n);
+                GGML_ASSERT(first == (int32_t) (i - bounds[c]));
+                for (int32_t j = 0; j < n; ++j) {
+                    const llama_pos p = i + j;
+                    const llama_pos pos[4] = { p, p, p, 0 };
+                    llama_batch_ext_set_pos(batch.get(), first + j, pos);
+                    llama_batch_ext_set_output_logits(batch.get(), first + j, true);
+                }
+                i += n - 1;
+                continue;
+            }
             const bool is_embd = i >= i_embd_0 && i < i_embd_1;
             const int32_t idx = is_embd
                 ? llama_batch_ext_add_embd(batch.get(), 0, { embd.data() + (size_t) (i - i_embd_0)*n_embd, 1, n_embd })
@@ -1188,6 +1377,104 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return nmse(ref, logits);
 }
 
+// a state in memory leaves out the rows of pending tokens when there are none, a file always holds them:
+// both restore the same logits, and a state with kept drafts still travels with them. Returns "" or what is wrong
+static std::string check_state_pending(llama_model * model, const std::vector<llama_token> & tokens, const std::string & path, bool smaller) {
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_prompt = tokens.size()/2;
+
+    const auto make = [&]() {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_threads       = 4;
+        cp.n_threads_batch = 4;
+        cp.n_ubatch        = 64;
+        cp.n_rs_seq        = 2;
+        llama_context_ptr ctx(llama_init_from_model(model, cp));
+        if (!ctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        return ctx;
+    };
+    const auto decode = [&](llama_context * ctx, uint32_t pos, uint32_t n) {
+        common_batch batch(ctx);
+        for (uint32_t i = 0; i < n; i++) {
+            batch.add(tokens[pos + i], pos + i, 0, i + 1 == n);
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+        const float * l = llama_get_logits_ith(ctx, n - 1);
+        return std::vector<float>(l, l + n_vocab);
+    };
+    const auto save = [&](llama_context * ctx) {
+        std::vector<uint8_t> data(llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_NONE));
+        data.resize(llama_state_seq_get_data_ext(ctx, data.data(), data.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE));
+        return data;
+    };
+
+    llama_context_ptr a = make();
+    decode(a.get(), 0, n_prompt);
+    const std::vector<uint8_t> none = save(a.get());
+    const size_t n_file = llama_state_seq_save_file(a.get(), path.c_str(), 0, tokens.data(), 0);
+
+    // two drafts, one kept: two tokens are pending now
+    decode(a.get(), n_prompt, 3);
+    if (!llama_memory_seq_rm(llama_get_memory(a.get()), 0, n_prompt + 2, -1)) {
+        return "drafts not rejected";
+    }
+    const std::vector<uint8_t> some = save(a.get());
+    const std::vector<float> ref_some = decode(a.get(), n_prompt + 2, 1);
+
+    if (none.empty() || n_file == 0 || some.empty()) {
+        return "state not saved";
+    }
+    if (smaller && (none.size() + none.size()/20 >= n_file || none.size() + none.size()/20 >= some.size())) {
+        return "state holds pending rows, " + std::to_string(none.size()) + " of " + std::to_string(n_file) + " bytes";
+    }
+
+    // the cells of the KV cache can lie elsewhere in a context that was used before, which changes the last bits
+    const auto same = [](const std::vector<float> & x, const std::vector<float> & y) { return nmse(x, y) <= 1e-10; };
+
+    llama_context_ptr b = make();
+    llama_context_ptr c = make();
+    size_t n_tok = 0;
+    llama_token tok; // without a buffer only the tokens of the file are counted
+    if (llama_state_seq_set_data_ext(b.get(), none.data(), none.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) != none.size()) {
+        return "state not restored";
+    }
+    if (llama_state_seq_load_file(c.get(), path.c_str(), 0, &tok, 1, &n_tok) == 0) {
+        return "file not restored";
+    }
+    if (save(b.get()) != none || save(c.get()) != none) {
+        return "the restored state has other bytes";
+    }
+    if (decode(b.get(), n_prompt, 1) != decode(c.get(), n_prompt, 1)) {
+        return "other logits than from the full state";
+    }
+
+    // into a context that has pending tokens itself
+    decode(b.get(), n_prompt + 1, 3);
+    llama_memory_seq_rm(llama_get_memory(b.get()), 0, n_prompt + 3, -1);
+    if (llama_state_seq_set_data_ext(b.get(), some.data(), some.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) != some.size()) {
+        return "state with pending tokens not restored";
+    }
+    if (!same(decode(b.get(), n_prompt + 2, 1), ref_some)) {
+        return "other logits after the kept draft";
+    }
+    decode(b.get(), n_prompt + 3, 3);
+    llama_memory_seq_rm(llama_get_memory(b.get()), 0, n_prompt + 4, -1);
+    if (llama_state_seq_set_data_ext(b.get(), none.data(), none.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) != none.size()) {
+        return "state not restored over pending tokens";
+    }
+    llama_context_ptr d = make();
+    llama_state_seq_set_data_ext(d.get(), none.data(), none.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+    if (!same(decode(b.get(), n_prompt, 1), decode(d.get(), n_prompt, 1))) {
+        return "other logits from the state restored over pending tokens";
+    }
+    return "";
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -1201,7 +1488,9 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_QWEN3VLMOE:
         case LLM_ARCH_CLEF_OMNI:
+        case LLM_ARCH_CLEF2:
         case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_INKLING:
         case LLM_ARCH_CLOVER_MOE:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_PHIMOE:
@@ -1212,11 +1501,13 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_DOTS3NOTE:
+        case LLM_ARCH_DIFFUSION_GEMMA:
         case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_GLM4_MOE:
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_EXAONE_MOE:
         case LLM_ARCH_BAILINGMOE:
         case LLM_ARCH_BAILINGMOE2:
@@ -1250,11 +1541,12 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_STEP35:
         case LLM_ARCH_MISTRAL4:
         case LLM_ARCH_MISTRAL_LARGE4:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_MELLUM:
         case LLM_ARCH_LAGUNA:
         case LLM_ARCH_MAPLE:
         case LLM_ARCH_MUSE_SPARK:
-        case LLM_ARCH_KOLIBRI1:
+        case LLM_ARCH_BIENENELFE1:
         case LLM_ARCH_METIS16:
         case LLM_ARCH_ZONOS3:
         case LLM_ARCH_INKLING2:
@@ -1315,10 +1607,13 @@ static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_PLM) {
         return false; // TODO tensor shapes
     }
-    if (arch == LLM_ARCH_CLEF || arch == LLM_ARCH_CLEF_OMNI || arch == LLM_ARCH_VLLM_DECISION2) {
+    if (arch == LLM_ARCH_CLEF || arch == LLM_ARCH_CLEF_OMNI || arch == LLM_ARCH_CLEF2 || arch == LLM_ARCH_VLLM_DECISION2) {
         return false; // TODO decision head tensors
     }
     if (arch == LLM_ARCH_DEEPSEEK2OCR) {
+        return false;
+    }
+    if (arch == LLM_ARCH_KOLIBRI1) {
         return false;
     }
     // FIXME: these hit scheduler/view-backed-output issues with WebGPU on CI.
@@ -1438,15 +1733,22 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         std::vector<ggml_backend_dev_t> devs;
         std::string                     label;
         llama_split_mode                split_mode;
-        bool                            host_experts; // keep the experts in host memory, see host_experts_test
+        const llama_model_tensor_buft_override * experts; // where to keep the experts instead of the devices, see host_experts_test
         size_t                          moe_cache_size;
+        float                           moe_cache_cpu_share;
 
-        device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, bool host_experts = false, size_t moe_cache_size = 0)
-            : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), host_experts(host_experts), moe_cache_size(moe_cache_size) {}
+        device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, const llama_model_tensor_buft_override * experts = nullptr, size_t moe_cache_size = 0,
+                float moe_cache_cpu_share = 0.0f)
+            : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), experts(experts), moe_cache_size(moe_cache_size),
+              moe_cache_cpu_share(moe_cache_cpu_share) {}
     };
 
     const llama_model_tensor_buft_override host_experts_overrides[] = {
         { LLM_FFN_EXPS_REGEX, ggml_backend_cpu_buffer_type() },
+        { nullptr, nullptr },
+    };
+    const llama_model_tensor_buft_override non_host_experts_overrides[] = {
+        { LLM_FFN_EXPS_REGEX, non_host_buffer_type() },
         { nullptr, nullptr },
     };
 
@@ -1477,7 +1779,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
         // the ops that use the experts are offloaded to the first device and the scheduler copies the used experts
         if (!devices_meta.empty()) {
-            dev_configs.emplace_back(devices_meta, "Host experts", LLAMA_SPLIT_MODE_LAYER, true);
+            dev_configs.emplace_back(devices_meta, "Host experts", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides);
             max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
         }
 
@@ -1486,14 +1788,21 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         if (!devices_meta.empty()) {
             const enum ggml_backend_dev_type type = ggml_backend_dev_type(devices_meta[0]);
             if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024);
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 // room for all the experts that are used, so after the first tokens every lookup is a hit
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, no eviction", LLAMA_SPLIT_MODE_LAYER, true, 4096*1024);
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, no eviction", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 4096*1024);
+                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                // the cache reads the experts with ggml_backend_tensor_get
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, non-host", LLAMA_SPLIT_MODE_LAYER, non_host_experts_overrides, 1536*1024);
+                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                // once the cache is full, the CPU computes half of the misses from the host experts
+                // the experts of the CPU read zero slots, which take part of the budget: 5 slots are left
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, CPU share", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 2304*1024, 0.5f);
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 // each GPU caches the layers assigned to it, the budget is split between the GPUs
                 if (devices_meta.size() > 1) {
-                    dev_configs.emplace_back(devices_meta, "MoE cache, layer split", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024*devices_meta.size());
+                    dev_configs.emplace_back(devices_meta, "MoE cache, layer split", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024*devices_meta.size());
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 }
             }
@@ -1534,28 +1843,33 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             continue;
         }
 
-        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+        // diffusion-gemma belongs here for the same reason as the other diffusion
+        // decoders: it sets causal_attn = false, so the whole batch is one
+        // encoder pass and n_ubatch must not be capped below n_tokens.
+        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1 || arch == LLM_ARCH_DIFFUSION_GEMMA;
         for (bool moe : {false, true}) {
             if (moe && !moe_implemented(arch)) {
                 continue;
             }
-            if (!moe && moe_mandatory(arch)) {
+            // inkling2 has no dense config, that pass runs the earlier looped layout
+            const bool looped = !moe && arch == LLM_ARCH_INKLING2;
+            if (!moe && moe_mandatory(arch) && !looped) {
                 continue;
             }
-            const std::string config_name = moe ? "MoE" : "Dense";
+            const std::string config_name = looped ? "Looped" : moe ? "MoE" : "Dense";
             // the router picks the same experts for every token (see fill_exp_probs_b) and the layers share the MoE cache:
             // the experts of 3 MoE layers do not fit, so the cache fills and evicts
-            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, moe && host_experts_test(arch) ? 4 : 0);
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe || looped, moe && host_experts_test(arch) ? 4 : 0, looped);
             if (arch == LLM_ARCH_BAILINGMOE3) {
                 GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
             }
             std::pair<llama_model_ptr, llama_context_ptr> model_and_ctx_cpu;
             std::vector<float> logits_cpu;
             for (device_config & dc : dev_configs) {
-                if (dc.host_experts && (!moe || !host_experts_test(arch))) {
+                if (dc.experts && (!(moe || looped) || !host_experts_test(arch))) {
                     continue;
                 }
-                const llama_model_tensor_buft_override * overrides = dc.host_experts ? host_experts_overrides : nullptr;
+                const llama_model_tensor_buft_override * overrides = dc.experts;
 
                 // print test config first; should anything fail during model loading or inference, at least we know which test case caused it
                 LOG(template_row_cfg.c_str(), llama_arch_name(arch), dc.label.c_str(), config_name.c_str());
@@ -1569,17 +1883,29 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 char nmse_str[12] = {0};
                 char mixed_str[12] = {0};
 
-                bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty());
+                bool skip = !arch_supported(arch) || (dc.split_mode == LLAMA_SPLIT_MODE_TENSOR && dc.devs.empty()) ||
+                    (dc.experts == non_host_experts_overrides && !supports_moe_cache(dc.devs[0]));
                 bool test_executed = false;
                 bool test_ok = true;
                 if (!skip) {
                     if (logits_cpu.empty()) {
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
+                        if (looped) {
+                            char desc[128];
+                            llama_model_desc(model_and_ctx_cpu.first.get(), desc, sizeof(desc));
+                            if (std::string(desc).rfind("inkling2_loop ", 0) != 0) {
+                                throw std::runtime_error("the looped inkling2 layout did not load as inkling2_loop: " + std::string(desc));
+                            }
+                        }
+                        if (arch == LLM_ARCH_GLM_LOOP) {
+                            GGML_ASSERT(llama_model_n_layer(model_and_ctx_cpu.first.get()) == 7);
+                            GGML_ASSERT(llama_model_n_layer_offload(model_and_ctx_cpu.first.get()) == 5);
+                        }
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
@@ -1607,7 +1933,15 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                     get_logits_mixed(model_and_ctx_dev.first.get(), lctx_dev, tokens, embd_mixed, true,  logits_mixed)  != 0) {
                                     throw std::runtime_error("failed to decode mixed batch");
                                 }
-                                const double nmse_mixed = nmse(logits_chunks, logits_mixed);
+                                double nmse_mixed = nmse(logits_chunks, logits_mixed);
+                                if ((arch == LLM_ARCH_LLAMA || arch == LLM_ARCH_QWEN3VL || arch == LLM_ARCH_GEMMA4) && dc.split_mode == LLAMA_SPLIT_MODE_LAYER) {
+                                    for (bool mixed : {false, true}) {
+                                        if (get_logits_mixed(model_and_ctx_dev.first.get(), lctx_dev, tokens, embd_mixed, mixed, logits_mixed, dc.devs[0]) != 0) {
+                                            throw std::runtime_error("failed to decode tensor embeddings");
+                                        }
+                                        nmse_mixed = std::max(nmse_mixed, nmse(logits_chunks, logits_mixed));
+                                    }
+                                }
                                 snprintf(mixed_str, sizeof(mixed_str), "(%.2e)", nmse_mixed);
                                 status_mixed = "\033[1;32mOK\033[0m";
                                 if (nmse_mixed > 1e-4) {
@@ -1636,7 +1970,11 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
                         // the k-pool layout is updated in place when drafts are rejected
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
-                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                        // LLAMA_NEMOCHONK_RS_ROLLBACK=0 keeps the NemoChonk checkpoint path, which has no in-place rollback to check
+                        const char * rs_rollback_env = getenv("LLAMA_NEMOCHONK_RS_ROLLBACK");
+                        const bool   rs_rollback     = rs_rollback_env == nullptr || atoi(rs_rollback_env) != 0;
+                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_GLM_LOOP ||
+                                 (arch == LLM_ARCH_NEMOCHONK && rs_rollback)) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
                             const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
@@ -1645,9 +1983,26 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 test_ok = false;
                             }
                         }
+
+                        // rows of pending tokens in saved states; the KDA models (GLM5 Next) keep them
+                        const bool rs_cut = arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_CLOVER_MOE;
+                        if ((rs_cut || arch == LLM_ARCH_GLM5_NEXT) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            const std::string path = get_tmp_gguf_path();
+                            const char * skip = getenv("LLAMA_RS_STATE_SKIP_PENDING");
+                            const std::string err = check_state_pending(model_and_ctx_dev.first.get(), tokens, path, rs_cut && (skip == nullptr || atoi(skip) != 0));
+                            std::filesystem::remove(path);
+                            if (!err.empty()) {
+                                printf("state: %s: %s\n", llm_arch_name(arch), err.c_str());
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (state)";
+                                }
+                                test_ok = false;
+                            }
+                        }
                     }
 
-                    if (llama_arch_supports_save(arch) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                    // the looped layout loads as inkling2_loop, which is not saved
+                    if (llama_arch_supports_save(arch) && !looped && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
                         test_executed = true;
                         GGML_ASSERT(model_and_ctx_dev.first && model_and_ctx_dev.second);
                         // FIXME: when adding a tensor to a gguf_context a copy is made, this changes the pointer which the meta backend
@@ -1658,7 +2013,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         GGML_ASSERT(file != nullptr);
 
                         {
-                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
+                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
                             const std::vector<float> logits_roundtrip = get_logits(
                                 model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
                             status_roundtrip = "\033[1;32mOK\033[0m";
@@ -1885,7 +2240,7 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
         if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
             continue;
         }
-        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
         if (encode) {
             continue;
         }
@@ -1905,8 +2260,8 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
             const double thold = pos_dependent ? 1e-4 : 1e-6;
 
             // at least 4 layers, so that "every 4th layer" patterns (NoPE, full attention) are covered
-            // exaone4 is SWA only with 64 layers, smallthinker always ropes with 4
-            const uint32_t n_layer_min = arch == LLM_ARCH_EXAONE4 ? 64 : arch == LLM_ARCH_SMALLTHINKER ? 8 : 4;
+            // smallthinker always ropes with 4
+            const uint32_t n_layer_min = arch == LLM_ARCH_SMALLTHINKER ? 8 : 4;
             gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, n_layer_min);
             // different bases, so that a shift using the wrong one is caught
             gguf_set_val_f32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ROPE_FREQ_BASE).c_str(),     20000.0f);
@@ -2019,6 +2374,160 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+// GGUFs written by converters that predate an upstream arch name use the old name as general.architecture and KV prefix.
+// Such a file must still load, and give the same CPU logits as the canonical fixture.
+static gguf_context_ptr rename_arch_kv(const gguf_context * src, const char * canonical, const char * legacy) {
+    gguf_context_ptr ret(gguf_init_empty());
+    const std::string prefix = std::string(canonical) + ".";
+    for (int64_t i = 0; i < gguf_get_n_kv(src); i++) {
+        std::string key = gguf_get_key(src, i);
+        if (key.compare(0, prefix.size(), prefix) == 0) {
+            key = std::string(legacy) + "." + key.substr(prefix.size());
+        }
+        const gguf_type type = gguf_get_kv_type(src, i);
+        if (key == "general.architecture") {
+            gguf_set_val_str(ret.get(), key.c_str(), legacy);
+        } else if (type == GGUF_TYPE_STRING) {
+            gguf_set_val_str(ret.get(), key.c_str(), gguf_get_val_str(src, i));
+        } else if (type == GGUF_TYPE_ARRAY && gguf_get_arr_type(src, i) == GGUF_TYPE_STRING) {
+            std::vector<const char *> tmp(gguf_get_arr_n(src, i));
+            for (size_t j = 0; j < tmp.size(); j++) {
+                tmp[j] = gguf_get_arr_str(src, i, j);
+            }
+            gguf_set_arr_str(ret.get(), key.c_str(), tmp.data(), tmp.size());
+        } else if (type == GGUF_TYPE_ARRAY) {
+            gguf_set_arr_data(ret.get(), key.c_str(), gguf_get_arr_type(src, i), gguf_get_arr_data(src, i), gguf_get_arr_n(src, i));
+        } else {
+            switch (type) {
+                case GGUF_TYPE_UINT8:   gguf_set_val_u8  (ret.get(), key.c_str(), gguf_get_val_u8  (src, i)); break;
+                case GGUF_TYPE_INT8:    gguf_set_val_i8  (ret.get(), key.c_str(), gguf_get_val_i8  (src, i)); break;
+                case GGUF_TYPE_UINT16:  gguf_set_val_u16 (ret.get(), key.c_str(), gguf_get_val_u16 (src, i)); break;
+                case GGUF_TYPE_INT16:   gguf_set_val_i16 (ret.get(), key.c_str(), gguf_get_val_i16 (src, i)); break;
+                case GGUF_TYPE_UINT32:  gguf_set_val_u32 (ret.get(), key.c_str(), gguf_get_val_u32 (src, i)); break;
+                case GGUF_TYPE_INT32:   gguf_set_val_i32 (ret.get(), key.c_str(), gguf_get_val_i32 (src, i)); break;
+                case GGUF_TYPE_FLOAT32: gguf_set_val_f32 (ret.get(), key.c_str(), gguf_get_val_f32 (src, i)); break;
+                case GGUF_TYPE_UINT64:  gguf_set_val_u64 (ret.get(), key.c_str(), gguf_get_val_u64 (src, i)); break;
+                case GGUF_TYPE_INT64:   gguf_set_val_i64 (ret.get(), key.c_str(), gguf_get_val_i64 (src, i)); break;
+                case GGUF_TYPE_FLOAT64: gguf_set_val_f64 (ret.get(), key.c_str(), gguf_get_val_f64 (src, i)); break;
+                case GGUF_TYPE_BOOL:    gguf_set_val_bool(ret.get(), key.c_str(), gguf_get_val_bool(src, i)); break;
+                default: GGML_ABORT("unexpected gguf type");
+            }
+        }
+    }
+    return ret;
+}
+
+static int test_legacy_arch_names(const std::string & arch_filter, const size_t seed, const float stdev) {
+    const struct {
+        llm_arch     arch;
+        const char * legacy;
+    } cases[] = {
+        { LLM_ARCH_GLM5_NEXT, "glm5next" },
+    };
+    const std::regex re(arch_filter.empty() ? std::string(".*") : arch_filter);
+    const std::vector<llama_token> tokens = get_tokens(128, 128, seed);
+    const std::vector<ggml_backend_dev_t> cpu = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) };
+    int n_failed = 0;
+    for (const auto & c : cases) {
+        const char * canonical = llama_arch_name(c.arch);
+        if (!std::regex_search(canonical, re)) {
+            continue;
+        }
+        const bool moe = moe_mandatory(c.arch);
+        try {
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(c.arch, moe);
+            gguf_context_ptr gguf_legacy = rename_arch_kv(gguf_ctx.get(), canonical, c.legacy);
+            auto mc_ref = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, cpu);
+            auto mc_old = get_model_and_ctx(gguf_legacy.get(), nullptr, seed, stdev, cpu);
+            const double err = nmse(get_logits(mc_ref.first.get(), mc_ref.second.get(), tokens),
+                                    get_logits(mc_old.first.get(), mc_old.second.get(), tokens));
+            const bool ok = err <= 1e-4;
+            LOG_INF("%s: %s loaded as %s on CPU: NMSE %.2e %s\n", __func__, c.legacy, canonical, err, ok ? "OK" : "FAIL");
+            n_failed += ok ? 0 : 1;
+        } catch (const std::exception & err) {
+            LOG_ERR("%s: %s: %s\n", __func__, c.legacy, err.what());
+            n_failed++;
+        }
+    }
+    return n_failed;
+}
+
+// LLAMA4 reads the per-layer RoPE pattern from the GGUF: all-RoPE layouts (BOOL array as written by the converter,
+// scalar UINT32 as written by llama-model-saver) must differ from the default "every 4th layer is NoPE", and the two encodings must agree
+static int test_llama4_rope_pattern(const size_t seed, const float stdev, const int verbosity) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    const std::vector<llama_token> tokens = get_tokens(16, 128, seed);
+    const std::string key = llama_arch_kv_name(LLM_ARCH_LLAMA4, LLM_KV_ATTENTION_ROPE_PATTERN);
+
+    auto run = [&](const char * name, const std::function<void(gguf_context *)> & set_pattern) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_LLAMA4, true);
+        gguf_remove_key(gguf_ctx.get(), key.c_str());
+        set_pattern(gguf_ctx.get());
+        auto mc = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {});
+        std::vector<float> logits = get_logits(mc.first.get(), mc.second.get(), tokens);
+        LOG_INF("%s: %s\n", __func__, name);
+        return logits;
+    };
+
+    const uint8_t all_rope[4] = {1, 1, 1, 1};
+    const std::vector<float> l_default = run("default", [](gguf_context *) {});
+    const std::vector<float> l_bool    = run("BOOL array 1,1,1,1", [&](gguf_context * g) {
+        gguf_set_arr_data(g, key.c_str(), GGUF_TYPE_BOOL, all_rope, 4);
+    });
+    const std::vector<float> l_u32     = run("UINT32 scalar 1", [&](gguf_context * g) {
+        gguf_set_val_u32(g, key.c_str(), 1);
+    });
+    const std::vector<float> l_mixed   = run("UINT32 array 1,0,1,1", [&](gguf_context * g) {
+        const uint32_t v[4] = {1, 0, 1, 1};
+        gguf_set_arr_data(g, key.c_str(), GGUF_TYPE_UINT32, v, 4);
+    });
+
+    const double nmse_enc     = nmse(l_bool, l_u32);
+    const double nmse_default = nmse(l_default, l_bool);
+    const double nmse_mixed   = nmse(l_mixed, l_bool);
+    LOG("llama4 rope_pattern: nmse(BOOL, scalar) = %.2e, nmse(default, all-RoPE) = %.2e, nmse(1,0,1,1, all-RoPE) = %.2e\n",
+        nmse_enc, nmse_default, nmse_mixed);
+
+    size_t n_failed = 0;
+    if (!(nmse_enc < 1e-10)) {
+        LOG("FAIL: BOOL array and scalar UINT32 all-RoPE patterns disagree\n");
+        n_failed++;
+    }
+    if (!(nmse_default > 1e-6)) {
+        LOG("FAIL: all-RoPE pattern behaves like the default pattern (rope_pattern ignored?)\n");
+        n_failed++;
+    }
+    if (!(nmse_mixed > 1e-6)) {
+        LOG("FAIL: pattern 1,0,1,1 behaves like all-RoPE\n");
+        n_failed++;
+    }
+    LOG(n_failed == 0 ? "Summary: llama4 rope_pattern test passed\n" : "Summary: llama4 rope_pattern test failed\n");
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -2044,6 +2553,250 @@ static bool add_rpc_devices(const std::string & endpoints) {
     return true;
 }
 
+// chats that share a sliding-window cache: each must get the logits it gets alone
+struct swa_batch_chat {
+    std::vector<llama_token> tokens;
+    uint32_t n_prompt;
+    uint32_t n_out;     // logits are compared from this token on
+    uint32_t n_turn;    // the part of the prompt that was there before the user went away and came back
+};
+
+static const uint32_t SWA_BATCH_N_UBATCH = 64;
+
+struct swa_batch_result {
+    std::vector<std::vector<float>> logits;  // per chat
+    uint64_t hash = 14695981039346656037ULL; // of all logits, in chat order
+};
+
+// runs the chats on n_seq slots: per batch one token for each generating chat, then prompts while there is room, as llama-server does
+// restore: after its first n_turn tokens a chat is saved, another one runs in its slot, and it is put back, as the prompt cache does when the user returns to it
+static swa_batch_result get_logits_swa_batch(llama_model * model, const std::vector<swa_batch_chat> & chats, uint32_t n_seq, bool unified, size_t seed,
+        uint32_t n_batch = 4*SWA_BATCH_N_UBATCH, bool restore = false) {
+    const uint32_t n_ubatch = SWA_BATCH_N_UBATCH;
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 1280*n_seq;
+    ctx_params.n_batch         = n_batch;
+    ctx_params.n_ubatch        = n_ubatch;
+    ctx_params.n_seq_max       = n_seq;
+    ctx_params.kv_unified      = unified;
+    ctx_params.swa_full        = false;  // a window cache, as llama-server uses by default
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+
+    struct slot { int chat = -1; uint32_t n_past = 0; uint32_t delay = 0; };
+    std::vector<slot> slots(n_seq);
+
+    std::mt19937 gen(seed);
+    swa_batch_result res;
+    res.logits.resize(chats.size());
+
+    size_t i_next = 0;
+    size_t n_done = 0;
+
+    while (n_done < chats.size()) {
+        common_batch batch(lctx.get());
+        std::vector<std::pair<int, int32_t>> out;  // chat and batch index of each output
+        uint32_t n = 0;
+
+        for (uint32_t s = 0; s < n_seq; s++) {
+            slot & sl = slots[s];
+            if (sl.chat < 0 && i_next < chats.size()) {
+                sl = { (int) i_next++, 0, n_seq > 1 ? (uint32_t) (gen() % 4) : 0 };
+                llama_memory_seq_rm(llama_get_memory(lctx.get()), s, -1, -1);
+            }
+        }
+        for (const bool prompts : {false, true}) {
+            for (uint32_t s = 0; s < n_seq; s++) {
+                slot & sl = slots[s];
+                if (sl.chat < 0 || (sl.n_past < chats[sl.chat].n_prompt) != prompts) {
+                    continue;
+                }
+                if (sl.delay > 0) {
+                    sl.delay--;
+                    continue;
+                }
+                const swa_batch_chat & c = chats[sl.chat];
+                const uint32_t n_end = restore && sl.n_past < c.n_turn ? c.n_turn : c.n_prompt;
+                const uint32_t n_add = prompts ? std::min(n_end - sl.n_past, n_batch - n) : 1;
+                for (uint32_t i = 0; i < n_add; i++) {
+                    const bool output = sl.n_past + 1 >= c.n_out;
+                    batch.add(c.tokens[sl.n_past], sl.n_past, s, output);
+                    if (output) {
+                        out.push_back({ sl.chat, (int32_t) n });
+                    }
+                    sl.n_past++;
+                    n++;
+                }
+            }
+        }
+        if (n == 0) {
+            continue;
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+
+        for (const auto & [chat, idx] : out) {
+            const float * logits = llama_get_logits_ith(lctx.get(), idx);
+            res.logits[chat].insert(res.logits[chat].end(), logits, logits + n_vocab);
+        }
+        for (uint32_t s = 0; s < n_seq; s++) {
+            slot & sl = slots[s];
+            if (sl.chat < 0) {
+                continue;
+            }
+            if (restore && sl.n_past == chats[sl.chat].n_turn) {
+                const auto save = [&]() {
+                    std::vector<uint8_t> state(llama_state_seq_get_size(lctx.get(), s));
+                    if (llama_state_seq_get_data(lctx.get(), state.data(), state.size(), s) != state.size()) {
+                        throw std::runtime_error("failed to save a sequence");
+                    }
+                    return state;
+                };
+                const std::vector<uint8_t> state = save();
+                // another chat in between, saved as well before this one comes back
+                llama_memory_seq_rm(llama_get_memory(lctx.get()), s, -1, -1);
+                common_batch other(lctx.get());
+                for (uint32_t i = 0; i < 20; i++) {
+                    other.add(chats[sl.chat].tokens[i], i, s, false);
+                }
+                if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, other.get())) {
+                    throw std::runtime_error("failed to decode the other chat");
+                }
+                save();
+                llama_memory_seq_rm(llama_get_memory(lctx.get()), s, -1, -1);
+                if (llama_state_seq_set_data(lctx.get(), state.data(), state.size(), s) == 0) {
+                    throw std::runtime_error("failed to restore a sequence");
+                }
+            }
+            if (sl.n_past == chats[sl.chat].tokens.size()) {
+                sl.chat = -1;
+                n_done++;
+            }
+        }
+    }
+
+    for (const auto & l : res.logits) {
+        const uint8_t * data = (const uint8_t *) l.data();
+        for (size_t i = 0; i < l.size()*sizeof(float); i++) {
+            res.hash = (res.hash ^ data[i])*1099511628211ULL;
+        }
+    }
+
+    return res;
+}
+
+static int test_swa_batch(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        if (common_log_get_verbosity(level) <= *(const int *) user_data) {
+            fputs(text, stderr);
+        }
+    }, const_cast<int *>(&verbosity));
+
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+
+    // long prompts beside short replies: several ubatches of one chat per batch while the others move on
+    std::mt19937 gen(seed);
+    std::vector<swa_batch_chat> chats(48);
+    for (swa_batch_chat & c : chats) {
+        c.n_prompt = 20 + gen() % 1000;
+        c.n_out    = c.n_prompt;
+        c.n_turn   = 0;
+        c.tokens   = get_tokens(c.n_prompt + 1 + gen() % 6, 128, gen());
+    }
+
+    // one chat that comes back after its window had wrapped around the 256 cells: the window is put back in cell order, so its last
+    // positions come first. The turn is a full ubatch and a part of one, which takes some of those cells
+    std::vector<swa_batch_chat> chats_back(48);
+    for (swa_batch_chat & c : chats_back) {
+        c.n_turn   = 386 + gen() % 60;
+        c.n_prompt = c.n_turn + SWA_BATCH_N_UBATCH + 1 + gen() % (SWA_BATCH_N_UBATCH - 1);
+        c.n_out    = c.n_turn + 1;
+        c.tokens   = get_tokens(c.n_prompt + 1 + gen() % 6, 128, gen());
+    }
+
+    size_t n_tests = 0;
+    size_t n_fail  = 0;
+
+    common_log_flush(common_log_main());
+    LOG("1 chat: saved and restored inside its prompt, \"Split\" with one ubatch per batch; more chats: beside each other, \"Split\" with one stream per chat\n");
+    LOG("|%20s|%6s|%5s|%16s|%16s|%13s|%28s|%s\n", "Model arch.", "Config", "Chats", "Alone (hash)", "Split (hash)", "Split, error", "Unified, error", "Status");
+
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) {
+            continue;
+        }
+        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT ||
+                strcmp(llama_arch_name(arch), "diffusion-gemma") == 0) {
+            continue; // drafters and block diffusion
+        }
+        for (bool moe : {false, true}) {
+            if ((moe && !moe_implemented(arch)) || (!moe && moe_mandatory(arch))) {
+                continue;
+            }
+            for (const uint32_t n_seq : {1, 3, 4}) {
+                gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+                const std::string key = std::string(llama_arch_name(arch)) + ".attention.sliding_window";
+                if (gguf_find_key(gguf_ctx.get(), key.c_str()) < 0) {
+                    continue;
+                }
+                // the windows of n_seq chats and a ubatch fill the window cache exactly (it is padded to 256 cells), as with the
+                // windows of real models
+                gguf_set_val_u32(gguf_ctx.get(), key.c_str(), (256 - SWA_BATCH_N_UBATCH)/n_seq);
+
+                llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {cpu});
+                if (llama_model_n_swa(model.get()) == 0 || !llama_model_has_decoder(model.get()) || llama_model_has_encoder(model.get())) {
+                    continue;
+                }
+
+                const std::vector<swa_batch_chat> & cs = n_seq == 1 ? chats_back : chats;
+
+                const swa_batch_result ref   = get_logits_swa_batch(model.get(), cs, 1, true, seed);
+                const swa_batch_result split = n_seq == 1 ? get_logits_swa_batch(model.get(), cs, 1, true, seed, SWA_BATCH_N_UBATCH, true)
+                                                          : get_logits_swa_batch(model.get(), cs, n_seq, false, seed);
+                const swa_batch_result uni   = n_seq == 1 ? get_logits_swa_batch(model.get(), cs, 1, true, seed, 4*SWA_BATCH_N_UBATCH, true)
+                                                          : get_logits_swa_batch(model.get(), cs, n_seq, true, seed);
+
+                // neither a stream of its own nor a batch of one ubatch can lose cells here: this error is what the order of the additions changes
+                double err_split = 0.0;
+                double err_uni   = 0.0;
+                for (size_t c = 0; c < cs.size(); c++) {
+                    err_split = std::max(err_split, nmse(ref.logits[c], split.logits[c]));
+                }
+                const double max_err = std::max(1e-9, 20.0*err_split);
+
+                size_t n_bad = 0;
+                for (size_t c = 0; c < cs.size(); c++) {
+                    const double err = nmse(ref.logits[c], uni.logits[c]);
+                    err_uni = std::max(err_uni, err);
+                    n_bad  += err > max_err ? 1 : 0;
+                }
+
+                char result[64];
+                snprintf(result, sizeof(result), "%.1e, %2zu/%zu wrong", err_uni, n_bad, cs.size());
+
+                n_tests++;
+                n_fail += n_bad > 0 ? 1 : 0;
+
+                LOG("|%20s|%6s|%5u|%016llx|%016llx|%13.1e|%28s|%s\n", llama_arch_name(arch), moe ? "MoE" : "Dense", n_seq,
+                        (unsigned long long) ref.hash, (unsigned long long) split.hash, err_split, result, n_bad == 0 ? "OK" : "FAIL");
+            }
+        }
+    }
+
+    LOG("%zu runs of models with a sliding window, %zu failed\n", n_tests, n_fail);
+
+    // no run at all would prove nothing
+    return n_fail == 0 && n_tests > 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2058,6 +2811,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool swa_batch = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2069,8 +2823,8 @@ int main(int argc, char ** argv) {
             if (i + 1 < argc) {
                 const std::string arch_name = argv[++i];
                 if (llama_arch_from_string(arch_name) != LLM_ARCH_UNKNOWN) {
-                    // exact architecture name
-                    arch_filter = "^" + arch_name + "$";
+                    // exact architecture name, by its canonical name so a legacy alias selects the same cases
+                    arch_filter = "^" + std::string(llama_arch_name(llama_arch_from_string(arch_name))) + "$";
                 } else {
                     try {
                         std::regex re(arch_name);
@@ -2137,6 +2891,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--swa-batch") == 0) {
+            swa_batch = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2155,10 +2911,20 @@ int main(int argc, char ** argv) {
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);
         }
+        if (swa_batch) {
+            return test_swa_batch(arch_filter, seed, stdev, verbosity);
+        }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
         }
-        return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        if (target_backend == nullptr && test_legacy_arch_names(arch_filter, seed, stdev) != 0) {
+            return 1;
+        }
+        const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
+        if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
+            return test_llama4_rope_pattern(seed, stdev, verbosity);
+        }
+        return ret;
     } catch (const std::exception & err) {
         fprintf(stderr, "encountered runtime error: %s\n", err.what());
         return -1;

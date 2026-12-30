@@ -34,6 +34,13 @@ int main(int argc, char ** argv) {
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
     params.n_outputs_max = output_limits.total;
     params.n_outputs_max_per_seq = output_limits.per_seq;
+    if (common_speculative_n_max_verify(&params.speculative) != common_speculative_n_max(&params.speculative)) {
+        // LLAMA_SPEC_EXTEND: size the output rows for the longest verified draft (model rows + lookup rows)
+        const auto ext_limits = common_speculative_get_output_limits(
+                params.n_batch, params.n_parallel, common_speculative_n_max_verify(&params.speculative));
+        params.n_outputs_max = ext_limits.total;
+        params.n_outputs_max_per_seq = ext_limits.per_seq;
+    }
 
     // init llama.cpp
     llama_backend_init();
@@ -42,6 +49,9 @@ int main(int argc, char ** argv) {
     llama_model * model_tgt = NULL;
 
     llama_context * ctx_tgt = NULL;
+
+    // the draft context is created with the target context as its ctx_other below, --fit counts their compute buffers once
+    params.speculative.draft.ctx_paired = true;
 
     // load the target model
     auto llama_init_tgt = common_init_from_params(params);

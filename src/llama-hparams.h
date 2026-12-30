@@ -109,6 +109,17 @@ struct llama_hparams {
     uint32_t n_shortconv_l_cache  = 0;
     uint32_t n_sconv_channels     = 0;
 
+    // explicit override for the rolling state size per layer (see n_embd_r())
+    uint32_t n_embd_r_impl = 0;
+
+    // inkling (private arch)
+    uint32_t inkling_d_rel          = 0;
+    uint32_t inkling_rel_extent     = 0; // global (non-SWA) layers
+    uint32_t inkling_rel_extent_swa = 0; // local (SWA) layers
+    uint32_t inkling_log_n_floor    = 0; // 0 = log-N scaling disabled
+    float    inkling_log_alpha      = 0.0f;
+    uint32_t inkling_unpadded_n_vocab = 0; // 0 = no padded-vocab masking
+
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_head_kv_arr;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_arr;
@@ -137,6 +148,8 @@ struct llama_hparams {
     float    expert_group_scale   = 0.05f;
     float    expert_weights_scale = 0.0f;
     bool     expert_weights_norm  = false;
+    bool     router_bias_on_logits = false;
+    float    relu_clamp = 0.0f;
     float    expert_weights_norm_eps = 0.0f; // > 0: weights / (sum + eps), else the sum is clamped
     bool     expert_router_f32    = false;   // compute the router logits in F32
     uint32_t expert_gating_func   = LLAMA_EXPERT_GATING_FUNC_TYPE_NONE;
@@ -213,6 +226,8 @@ struct llama_hparams {
     uint32_t ssm_d_state = 0;
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_n_group = 0;
+    uint32_t ssm_householder_count = 0;
+    float    ssm_decay_min = 0.0f;
     float    ssm_norm_eps = 0.0f; // 0 = use f_norm_rms_eps
 
     // for MiniMax-Text-01 linear attention
@@ -300,6 +315,11 @@ struct llama_hparams {
     // output embedding dimension (0 = use n_embd)
     uint32_t n_embd_out_impl = 0;
 
+    uint32_t dspark_context_rank = 0;
+    // width of the hidden state read by the NextN/MTP head (0 = use n_embd_out())
+    // e.g. hyper-connection models pass all hc residual streams
+    uint32_t n_embd_nextn_impl = 0;
+
     // output vocabulary size (0 = use the tokenizer vocabulary size)
     uint32_t n_vocab_out_impl = 0;
 
@@ -357,6 +377,8 @@ struct llama_hparams {
     uint32_t indexer_kpool     = 0; // k-pool size
     bool     indexer_kpool_select_tail = true;
     // head-size slots per cached indexer row, the last one holds the pooled key
+    // 1 (qwen4exp with LLAMA_QSA_POOL_INPLACE=1): a row is the raw key until its block is complete, then the row of the
+    // block's last member holds the pooled key
     uint32_t indexer_kpool_row = 3;
     // pools are consecutive cells in sequence order, not runs of consecutive positions
     bool     indexer_kpool_by_order = false;
@@ -519,6 +541,9 @@ struct llama_hparams {
 
     // dimension of output embeddings
     uint32_t n_embd_out() const;
+
+    // dimension of the hidden state read by the NextN/MTP head
+    uint32_t n_embd_nextn() const;
 
     // dimension of key/value embeddings for each head (per layer)
     uint32_t n_embd_head_k(uint32_t il = 0) const;

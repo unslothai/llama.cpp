@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include "../src/llama-batch.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-arch.h"
 #include "../src/llama-hparams.h"
 #include "../src/llama-memory.h"
@@ -443,6 +444,37 @@ static void test_content_types(testing & t) {
 static void test_mixed(testing & t) {
     llama_vocab vocab;
 
+    t.test("tensor_rows", [&](testing & t) {
+        batch_builder bb;
+        ggml_context_ptr ctx(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+        auto * src = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 2, 64);
+        auto * dst = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 2, 4);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+        for (int pass = 0; pass < 2; ++pass) {
+            bb.b.clear();
+            const float rows[] = { 10.0f + pass, 11, 20, 21, 30, 31, 40, 41 };
+            ggml_backend_tensor_set(src, rows, 0, sizeof(rows));
+            for (int i = 0; i < 4; ++i) {
+                t.assert_equal(i, llama_batch_ext_add_embd_tensor(&bb.b, i%2, src, i, 1));
+                const llama_pos pos = i/2;
+                bb.b.set_token_pos(i, &pos);
+            }
+            t.assert_equal(-1, llama_batch_ext_add_embd_tensor(&bb.b, 0, src, 0, 64));
+            ggml_backend_tensor_memset(src, 0, 0, sizeof(rows));
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+            llama_ubatch ub = ba.split_equal(4, false, 0);
+            t.assert_equal(4u, ub.n_tokens);
+            ub.set_input_embd(dst);
+            float out[8];
+            ggml_backend_tensor_get(dst, out, 0, sizeof(out));
+            const int order[] = { 0, 2, 1, 3 };
+            for (int i = 0; i < 8; ++i) {
+                t.assert_equal(rows[2*order[i/2] + i%2], out[i]);
+            }
+        }
+    });
+
     t.test("rejected_unless_allowed", [&](testing & t) {
         batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 10);
         bb.add_tok(3, 0, 0, false);
@@ -663,6 +695,45 @@ static void test_split(testing & t) {
         t.assert_equal(0u, ub.n_tokens);
 
         t.assert_equal(6u, ba.get_n_used());
+    });
+
+    t.test("split_equal_rows_last", [&](testing & t) {
+        // seq 0 has 3 tokens (a draft), seq 1 has 6 (a prompt), seq 2 has 1
+        batch_builder bb;
+        for (int s = 0; s < 3; ++s) {
+            for (int i = 0; i < (s == 0 ? 3 : s == 1 ? 6 : 1); ++i) {
+                bb.add(i, {s}, true);
+            }
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        ba.split_reset(0, 4); // the sequences of 2 to 4 tokens come last
+
+        std::vector<std::vector<int>> seqs;
+        while (true) {
+            llama_ubatch ub = ba.split_equal(4, false, 0);
+            if (ub.n_tokens == 0) {
+                break;
+            }
+            seqs.emplace_back();
+            for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                seqs.back().push_back(ub.seq_id[i][0]);
+            }
+        }
+
+        t.assert_true("the draft is one ubatch at the end", seqs == std::vector<std::vector<int>>({ { 1, 2 }, { 1, 1, 1, 1 }, { 1 }, { 0, 0, 0 } }));
+        t.assert_equal(10u, ba.get_n_used());
+        t.assert_true(ba.get_out_ids() == std::vector<int32_t>({ 3, 9, 4, 5, 6, 7, 8, 0, 1, 2 }));
+
+        // the longest of such sequences first
+        ba.split_reset(0, 6);
+        t.assert_equal("the sequence with one token first", 1u, ba.split_equal(4, false, 0).n_tokens);
+        t.assert_equal("then the one with six", 4u, ba.split_equal(4, false, 0).n_tokens);
+        t.assert_equal(2u, ba.split_equal(4, false, 0).n_tokens);
+        t.assert_equal("then the one with three", 3u, ba.split_equal(4, false, 0).n_tokens);
+        t.assert_equal(0u, ba.split_equal(4, false, 0).n_tokens);
     });
 
     t.test("split_equal_coupled", [&](testing & t) {

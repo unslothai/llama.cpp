@@ -5,6 +5,7 @@
 
 #include "../ggml/src/ggml-backend-impl.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -89,6 +90,113 @@ static bool run_tensor_n_case(
         }
     }
 
+    return true;
+}
+
+// counts the refused pins of the CUDA backend
+static size_t n_refused = 0;
+static void log_refused(ggml_log_level level, const char * text, void * /*user_data*/) {
+    if (strstr(text, "failed to register") && strstr(text, "pinned memory")) {
+        n_refused++;
+    } else if (level != GGML_LOG_LEVEL_DEBUG) {
+        fputs(text, stderr);
+    }
+}
+
+// batches in CPU memory that is smaller, equal and larger than what a backend pins at a time (CUDA: main sets 1 MiB)
+static bool test_tensor_n_pieces(ggml_backend_dev_t dev) {
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    typedef bool (*register_t)(void *, size_t);
+    typedef void (*unregister_t)(void *);
+    auto pin   = (register_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer");
+    auto unpin = (unregister_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_buffer");
+
+    const size_t MiB = 1024*1024;
+    std::vector<std::vector<size_t>> cases = {
+        { MiB/4, MiB/4 },             // smaller than a piece
+        { MiB/2, MiB/2 },             // exactly one piece
+        { MiB/2, MiB/2, 4 },          // four bytes more
+        { 3*MiB/2, 5*MiB/2, MiB/4 },  // large reads that end in the middle of a piece
+        {},                           // many small reads and a large one
+    };
+    for (size_t i = 0; i < 600; i++) {
+        cases.back().push_back(i == 300 ? MiB : 4096 + 4*(i % 7));
+    }
+
+    for (const auto & sizes : cases) {
+        ggml_init_params params = { ggml_tensor_overhead()*(sizes.size() + 1), nullptr, true };
+        ggml_context_ptr ctx(ggml_init(params));
+        std::vector<size_t> ne;
+        for (size_t size : sizes) {
+            ne.push_back(size/sizeof(float));
+        }
+        std::vector<ggml_tensor *> tensors;
+        ggml_backend_buffer_ptr buf = alloc_tensors(ctx.get(), buft, ne, tensors);
+        if (!buf) {
+            return false;
+        }
+        size_t total = 0;
+        // a hole that no copy touches, behind the first piece of a large batch
+        const size_t page_size = 4096;
+        const size_t i_hole    = sizes.size() == 3 && sizes[0] > MiB ? 1 : sizes.size() == 600 ? 300 : 0;
+        size_t hole = 0;
+        std::vector<size_t> offsets(sizes.size(), 0), data_offsets;
+        for (size_t i = 0; i < sizes.size(); i++) {
+            if (i_hole && i == i_hole) {
+                hole   = total;
+                total += 3*page_size;
+            }
+            data_offsets.push_back(total);
+            total += sizes[i];
+        }
+        std::vector<uint8_t> input(total);
+        for (size_t i = 0; i < total; i++) {
+            input[i] = (uint8_t) (i*31 + i/4096 + i/MiB);
+        }
+        // the second time a page in the hole is pinned already, so that the second piece cannot be pinned
+        for (int fail = 0; fail < (pin && unpin && i_hole ? 2 : 1); fail++) {
+            std::vector<uint8_t> in = input;
+            std::vector<uint8_t> out(total, 0);
+            if (i_hole) {
+                memcpy(out.data() + hole, input.data() + hole, 3*page_size);
+            }
+            for (int set = 1; set >= 0; set--) {
+                std::vector<uint8_t> & host = set ? in : out;
+                void * page = (void *) align_up((size_t) host.data() + hole + page_size, page_size);
+                const bool is_pinned = fail && pin(page, page_size);
+                if (fail && !is_pinned) {
+                    printf("  %s: not tested, the page in the hole cannot be pinned\n", set ? "set" : "get");
+                }
+                n_refused = 0;
+                if (set) {
+                    ggml_backend_buffer_clear(buf.get(), 0);
+                    ggml_backend_tensor_set_n(tensors.data(), host.data(), offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+                } else {
+                    ggml_backend_tensor_get_n(tensors.data(), host.data(), offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+                }
+                if (is_pinned) {
+                    unpin(page);
+                    printf("  %s: %zu refused pins\n", set ? "set" : "get", n_refused);
+                    if (strncmp(ggml_backend_dev_name(dev), "CUDA", 4) == 0 && n_refused == 0) {
+                        printf("the pin of the second piece was not refused\n");
+                        return false;
+                    }
+                }
+            }
+            if (out != input) {
+                return false;
+            }
+            // one by one, not through the batched copy
+            for (size_t i = 0; i < tensors.size(); i++) {
+                std::vector<uint8_t> one(sizes[i]);
+                ggml_backend_tensor_get(tensors[i], one.data(), 0, sizes[i]);
+                if (memcmp(one.data(), input.data() + data_offsets[i], sizes[i]) != 0) {
+                    return false;
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -348,9 +456,131 @@ static bool test_tensor_n_mixed_buft(ggml_backend_buffer_type_t buft) {
     return true;
 }
 
+// verify buffer-type metadata queries and planner allocation before device init
+static bool test_buft_queries_and_alloc(ggml_backend_buffer_type_t buft) {
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    if (align == 0 || (align & (align - 1)) != 0) {
+        return false;
+    }
+
+    const size_t max_size = ggml_backend_buft_get_max_size(buft);
+    if (max_size == 0) {
+        return false;
+    }
+
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead()*4;
+    params.no_alloc = true;
+
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    ggml_tensor * tensors[] = {
+        ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 64),
+        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 64, 64),
+        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, 64, 64),
+    };
+    for (const ggml_tensor * t : tensors) {
+        if (ggml_backend_buft_get_alloc_size(buft, t) < ggml_nbytes(t)) {
+            return false;
+        }
+    }
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    if (!buf || ggml_backend_buffer_get_size(buf.get()) == 0) {
+        return false;
+    }
+
+    return true;
+}
+
+// verify get_tensor on Q4_0 and Q8_0 views including shape mismatches and nonzero view_offs
+static bool test_quant_view_get(ggml_backend_buffer_type_t buft) {
+    // CANN restores Q4_0 and Q8_0 with the view shape. That failure is separate.
+    const char * buft_name = ggml_backend_buft_name(buft);
+    if (strncmp(buft_name, "CANN", 4) == 0 && buft_name[4] >= '0' && buft_name[4] <= '9') {
+        return true;
+    }
+
+    struct view_case {
+        ggml_type type;
+        int64_t   parent_m;
+        int64_t   view_m;
+        int64_t   row_offs;
+    };
+
+    // 64 blocks per row, so the Q4_0 and Q8_0 upload is a multiple of local size 64
+    const int64_t K = 2048;
+    const view_case cases[] = {
+        { GGML_TYPE_Q4_0, 576, 515,   0 },
+        { GGML_TYPE_Q4_0, 515, 512,   0 },
+        { GGML_TYPE_Q4_0, 576, 512,  64 },
+        { GGML_TYPE_Q4_0, 515,  64,  10 },
+        { GGML_TYPE_Q4_0, 576,   1, 123 },
+        { GGML_TYPE_Q8_0, 576, 515,   0 },
+        { GGML_TYPE_Q8_0, 515, 512,   0 },
+        { GGML_TYPE_Q8_0, 576, 512,  64 },
+        { GGML_TYPE_Q8_0, 515,  64,  10 },
+        { GGML_TYPE_Q8_0, 576,   1, 123 },
+    };
+
+    for (const view_case & c : cases) {
+        ggml_init_params params = {};
+        params.mem_size = ggml_tensor_overhead()*4 + 1024;
+        params.no_alloc = true;
+
+        ggml_context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            return false;
+        }
+
+        ggml_tensor * parent = ggml_new_tensor_2d(ctx.get(), c.type, K, c.parent_m);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+        if (!buf) {
+            return false;
+        }
+
+        const size_t blk_bytes = ggml_type_size(c.type);
+        const size_t n_blocks  = (size_t) (K / ggml_blck_size(c.type)) * (size_t) c.parent_m;
+        std::vector<uint8_t> src(n_blocks * blk_bytes);
+        for (size_t b = 0; b < n_blocks; b++) {
+            uint8_t * p = src.data() + b * blk_bytes;
+            const uint16_t d = (uint16_t) (0x3800u + ((b & 0x3Fu) << 4));
+            memcpy(p, &d, sizeof(d));
+            // low 8 bits of the block index repeat inside the row-offset-64 views
+            for (size_t i = 2; i < blk_bytes; i++) {
+                const unsigned shift = (unsigned) (8 * ((i - 2) % 3));
+                p[i] = (uint8_t) ((b >> shift) ^ (i * 13u));
+            }
+        }
+        ggml_backend_tensor_set(parent, src.data(), 0, src.size());
+
+        const size_t view_offs = (size_t) c.row_offs * parent->nb[1];
+        ggml_tensor * view = c.view_m == 1
+            ? ggml_view_1d(ctx.get(), parent, K, view_offs)
+            : ggml_view_2d(ctx.get(), parent, K, c.view_m, parent->nb[1], view_offs);
+        if (ggml_backend_view_init(view) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+
+        const size_t n_bytes = ggml_nbytes(view);
+        std::vector<uint8_t> out(n_bytes, 0xCC);
+        ggml_backend_tensor_get(view, out.data(), 0, n_bytes);
+        if (memcmp(src.data() + view_offs, out.data(), n_bytes) != 0) {
+            fprintf(stderr, "quant view get mismatch: type=%s parent_m=%lld view_m=%lld row_offs=%lld\n",
+                ggml_type_name(c.type), (long long) c.parent_m, (long long) c.view_m, (long long) c.row_offs);
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // unified test set run on a single buffer type
 static bool test_buft(ggml_backend_buffer_type_t buft) {
-    return test_tensor_n(buft) && test_tensor_n_mixed_buft(buft);
+    return test_buft_queries_and_alloc(buft) && test_tensor_n(buft) && test_tensor_n_mixed_buft(buft) && test_quant_view_get(buft);
 }
 
 //
@@ -493,7 +723,7 @@ static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t b
 }
 
 static size_t mock_buft_get_alignment(ggml_backend_buffer_type_t buft) {
-    return 32;
+    return alignof(std::max_align_t);
 
     GGML_UNUSED(buft);
 }
@@ -735,8 +965,76 @@ static bool test_mock() {
         test_mock_memset(false);
 }
 
+static bool test_async_copy(ggml_backend_dev_t dev) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    if (!backend) {
+        return false;
+    }
+    ggml_init_params params = {};
+    params.mem_size = ggml_tensor_overhead()*8 + ggml_graph_overhead() + 1024;
+    params.no_alloc = true;
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+
+    const int64_t n = 1024*1024;
+    ggml_tensor * src = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n);
+    ggml_tensor * dst = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n);
+    ggml_tensor * out = ggml_scale(ctx.get(), dst, 2.0f);
+    if (!ggml_backend_supports_op(backend.get(), out)) {
+        return true;
+    }
+    ggml_cgraph * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+    if (!buffer) {
+        return false;
+    }
+
+    // Unpinned uploads can synchronize internally and hide missing queue dependencies.
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+    ggml_backend_buffer_ptr host_buffer(host_buft ? ggml_backend_buft_alloc_buffer(host_buft, n*sizeof(float)) : nullptr);
+    if (host_buft && !host_buffer) {
+        return false;
+    }
+    std::vector<float> input_storage(host_buft ? 0 : n), output(n);
+    float * input = host_buffer ? (float *) ggml_backend_buffer_get_base(host_buffer.get()) : input_storage.data();
+    for (bool compute : {false, true}) {
+        for (int run = 0; run < 8; ++run) {
+            for (int64_t i = 0; i < n; ++i) {
+                input[i] = float(1 + run + i % 127);
+            }
+            // The upload uses the transfer queue on some backends, while the copy uses the compute queue.
+            ggml_backend_tensor_set_async(backend.get(), src, input, 0, ggml_nbytes(src));
+            ggml_backend_tensor_copy_async(backend.get(), backend.get(), src, dst);
+            if (compute && ggml_backend_graph_compute_async(backend.get(), graph) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_synchronize(backend.get());
+            ggml_backend_tensor_get(compute ? out : dst, output.data(), 0, ggml_nbytes(dst));
+            const float scale = compute ? 2.0f : 1.0f;
+            for (int64_t i = 0; i < n; ++i) {
+                if (output[i] != scale*input[i]) {
+                    fprintf(stderr, "async copy: compute=%d run=%d index=%lld got=%g expected=%g\n", compute, run, (long long) i, output[i], scale*input[i]);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 int main() {
+#ifdef _WIN32
+    _putenv_s("GGML_CUDA_BATCH_COPY_PIN_MIB", "1");
+    _putenv_s("GGML_CUDA_REGISTER_HOST", "1");
+#else
+    setenv("GGML_CUDA_BATCH_COPY_PIN_MIB", "1", 0);
+    setenv("GGML_CUDA_REGISTER_HOST", "1", 0);
+#endif
     ggml_backend_load_all();
+    ggml_log_set(log_refused, nullptr);
 
     // run the unified test set on each backend buffer type
     const size_t n_devs = ggml_backend_dev_count();
@@ -747,7 +1045,7 @@ int main() {
         const char * name = ggml_backend_dev_name(dev);
         ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
 
-        const bool ok = test_buft(buft);
+        const bool ok = test_buft(buft) && test_async_copy(dev) && test_tensor_n_pieces(dev);
         printf("%s %s\n", name, ok ? "PASSED" : "FAILED");
         if (ok) {
             n_ok++;

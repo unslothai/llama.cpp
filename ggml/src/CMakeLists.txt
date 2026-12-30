@@ -194,6 +194,7 @@ add_library(ggml-base
             ggml.cpp
             ggml-alloc.c
             ggml-backend.cpp
+            ggml-ext.cpp
             ggml-backend-meta.cpp
             ggml-opt.cpp
             ggml-threading.cpp
@@ -604,6 +605,7 @@ ggml_add_backend(HIP)
 ggml_add_backend(HRX)
 ggml_add_backend(METAL)
 ggml_add_backend(MUSA)
+ggml_add_backend(HGGC)
 ggml_add_backend(RPC)
 ggml_add_backend(VirtGPU)
 ggml_add_backend(SYCL)

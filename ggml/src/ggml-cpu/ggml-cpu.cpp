@@ -1,12 +1,17 @@
 #include "ggml-backend.h"
+#include "ggml-fa-hot.h"
 #include "ggml-backend-impl.h"
+#include "ggml-ext.h"
 #include "ggml-cpu.h"
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
 #include "amx/amx.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -167,10 +172,87 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
     GGML_UNUSED(backend);
 }
 
+// Waking the thread pool costs more than a small graph of row-wise ops (e.g. the input gathers of a GPU decode step).
+// Each op below computes an output row whole on one thread, so running on the calling thread gives the same bytes.
+// GGML_CPU_SMALL_GRAPH_ELEMS: max total output elements (default 262144), 0 disables.
+static int64_t ggml_cpu_small_graph_elems(void) {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_CPU_SMALL_GRAPH_ELEMS");
+        return e != nullptr ? std::max<int64_t>(0, atoll(e)) : (int64_t) 262144;
+    }();
+    return v;
+}
+
+// GGML_CPU_SMALL_GRAPH_LOG=1: log the first 32 graphs that stay on the pool and why
+static void ggml_cpu_small_graph_log(struct ggml_cgraph * cgraph, const struct ggml_tensor * t, const char * why, int64_t n) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CPU_SMALL_GRAPH_LOG");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    static std::atomic<int> n_log { 0 };
+    if (on && n_log++ < 32) {
+        GGML_LOG_INFO("%s: %d nodes on the pool (%s: %s %s, %lld total elements)\n", __func__, ggml_graph_n_nodes(cgraph), why,
+                ggml_op_desc(t), t->name, (long long) n);
+    }
+}
+
+static bool ggml_cpu_graph_small(struct ggml_cgraph * cgraph, int64_t max_elems) {
+    int64_t n = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(cgraph); i++) {
+        const struct ggml_tensor * t = ggml_graph_node(cgraph, i);
+        switch (t->op) {
+            case GGML_OP_NONE:
+            case GGML_OP_VIEW:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+                continue;
+            case GGML_OP_CPY:
+            case GGML_OP_DUP:
+            case GGML_OP_CONT:
+            case GGML_OP_GET_ROWS:
+            case GGML_OP_ADD:
+            case GGML_OP_SUB:
+            case GGML_OP_MUL:
+            case GGML_OP_DIV:
+            case GGML_OP_SCALE:
+            case GGML_OP_CONCAT:
+            case GGML_OP_REPEAT:
+            case GGML_OP_UNARY:
+            case GGML_OP_GLU:
+            case GGML_OP_NORM:
+            case GGML_OP_RMS_NORM:
+                break;
+            default:
+                ggml_cpu_small_graph_log(cgraph, t, "op", n);
+                return false;
+        }
+        // quantizing a row (CPY, ADD into a quantized tensor) costs far more than writing it
+        if (ggml_is_quantized(t->type)) {
+            ggml_cpu_small_graph_log(cgraph, t, "quant", n);
+            return false;
+        }
+        n += ggml_nelements(t);
+        if (n > max_elems) {
+            ggml_cpu_small_graph_log(cgraph, t, "size", n);
+            return false;
+        }
+    }
+    return true;
+}
+
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
-    struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
+    int n_threads = cpu_ctx->n_threads;
+    if (n_threads > 1) {
+        const int64_t max_elems = ggml_cpu_small_graph_elems();
+        if (max_elems > 0 && ggml_cpu_graph_small(cgraph, max_elems)) {
+            n_threads = 1;
+        }
+    }
+
+    struct ggml_cplan cplan = ggml_graph_plan(cgraph, n_threads, cpu_ctx->threadpool);
 
     if (cpu_ctx->work_size < cplan.work_size) {
         delete[] cpu_ctx->work_data;
@@ -430,6 +512,16 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
+    // MXFP8 is a gather-only type: GET_ROWS reads it, nothing else does (and nothing writes it)
+    if (op->type == GGML_TYPE_MXFP8) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (op->src[i] && op->src[i]->type == GGML_TYPE_MXFP8 && !(op->op == GGML_OP_GET_ROWS && i == 0)) {
+            return false;
+        }
+    }
+
     // check extra buffer types
     // note: only the first sources are checked for extra buffer types to reduce overhead, increase if necessary
     for (int i = 0; i < 4; i++) {
@@ -454,11 +546,17 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ3_XXS &&
                 op->type != GGML_TYPE_IQ3_S   &&
                 op->type != GGML_TYPE_IQ2_XXS &&
-                op->type != GGML_TYPE_IQ2_XS  &&
-                op->type != GGML_TYPE_IQ2_S   &&
-                op->type != GGML_TYPE_IQ1_S   &&
+                op->type != GGML_TYPE_IQ2_XS   &&
+                op->type != GGML_TYPE_IQ2_S    &&
+                op->type != GGML_TYPE_IQ1_S    &&
+                op->type != GGML_TYPE_IQ1_XS   &&
+                op->type != GGML_TYPE_IQ1_XXS  &&
+                op->type != GGML_TYPE_IQ1_XXXS &&
                 op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
         case GGML_OP_MUL_MAT:
+            if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
+                return false;
+            }
             if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
                 src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) {
                 // the hinted matmul is an FWHT of src1 for every src0 type, which reads F32 or F16 only;
@@ -470,6 +568,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type ||
                    (src1->type == GGML_TYPE_F16 && ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
         case GGML_OP_MUL_MAT_ID:
+            if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
+                return false;
+            }
             // src1 is converted to vec_dot_type from F32 or BF16 only
             return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
@@ -505,7 +606,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_IM2COL:
             // the result type picks the kernel, and only the F16 one reads an F16 input
             return (op->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) ||
-                   (op->type == GGML_TYPE_F16 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16));
+                   (op->type == GGML_TYPE_F16 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16)) ||
+                   (op->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32);
         case GGML_OP_IM2COL_3D:
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && src1->type == GGML_TYPE_F32;
         case GGML_OP_SSM_SCAN:
@@ -524,6 +626,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return src1->type != GGML_TYPE_BF16 || (src0->type == GGML_TYPE_BF16 && op->type == GGML_TYPE_BF16);
         case GGML_OP_RMS_NORM:
             return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && op->type == src0->type;
+        case GGML_OP_SSM_CONV:
+            return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && op->type == src0->type &&
+                   src1->type == GGML_TYPE_F32;
         case GGML_OP_SOFT_MAX:
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:
@@ -562,7 +667,6 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_GATED_LINEAR_ATTN:
         case GGML_OP_RWKV_WKV7:
         case GGML_OP_RMS_NORM_BACK:
-        case GGML_OP_SSM_CONV:
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
         case GGML_OP_OPT_STEP_ADAMW:
@@ -574,6 +678,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 }
             }
             return true;
+        case GGML_OP_MOE_CACHE_LOOKUP:
+            return false; // a device cache, only implemented by the GPU backends
         default:
             return true;
     }
@@ -631,6 +737,23 @@ static ggml_backend_dev_t ggml_backend_cpu_reg_get_device(ggml_backend_reg_t reg
 
 // This is intended to replace the the ggml_cpu_has_* functions when loading the CPU backend dynamically,
 // and additionally to allow other backends to expose their own list of features that applications can query using the same API
+static enum ggml_status ggml_backend_cpu_ext_parallel(ggml_backend_t backend, ggml_tensor * output,
+                                                      ggml_custom_op_t callback, void * user_data) {
+    if (!ggml_backend_is_cpu(backend) || !output || !callback) {
+        return GGML_STATUS_FAILED;
+    }
+    ggml_tensor node = *output;
+    ggml_custom_op_params params = { callback, GGML_N_TASKS_MAX, user_data };
+    node.op = GGML_OP_CUSTOM;
+    node.flags |= GGML_TENSOR_FLAG_COMPUTE;
+    memcpy(node.op_params, &params, sizeof(params));
+    ggml_tensor * nodes[] = { &node };
+    ggml_cgraph graph = {};
+    graph.n_nodes = 1;
+    graph.nodes = nodes;
+    return ggml_backend_cpu_graph_compute(backend, &graph);
+}
+
 static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t reg) {
     static std::vector<ggml_backend_feature> features = []() {
         ggml_cpu_init();
@@ -748,7 +871,12 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
     GGML_UNUSED(reg);
 }
 
+extern "C" const struct ggml_cpu_expert_pool_i * ggml_cpu_expert_pool_api(int32_t version);
+
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_cpu_expert_pool_api") == 0) {
+        return (void *)ggml_cpu_expert_pool_api;
+    }
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
         return (void *)fct;
@@ -766,8 +894,14 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_cpu_numa_init") == 0) {
         return (void *)ggml_numa_init;
     }
+    if (strcmp(name, "ggml_ext_cpu_parallel_v1") == 0) {
+        return (void *) ggml_backend_cpu_ext_parallel;
+    }
     if (strcmp(name, "ggml_backend_cpu_is_numa") == 0) {
         return (void *)ggml_is_numa;
+    }
+    if (strcmp(name, "ggml_backend_fa_hot") == 0) { // ggml-fa-hot.h
+        return (void *)ggml_flash_attn_ext_get_hot;
     }
     if (strcmp(name, "ggml_backend_cpu_set_use_ref") == 0) {
         return (void *)ggml_backend_cpu_set_use_ref;

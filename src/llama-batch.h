@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "ggml-cpp.h"
 
 #include "llama-arch.h"
 #include "llama-cparams.h"
@@ -34,6 +35,12 @@ struct llama_ubatch {
         return type != nullptr;
     }
 
+    bool has_embd() const {
+        return embd || (data && data->embd_tensor);
+    }
+
+    void set_input_embd(ggml_tensor * dst) const;
+
     uint32_t b_equal_seqs; // note: this is a boolean, but we use an int32_t for alignment
                            //       otherwise address sanitizer complains
     // TODO: whole_seqs for embeddings?
@@ -63,8 +70,10 @@ struct llama_ubatch {
     int32_t      *  span;       // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_pool_span()
     int32_t      *  span_type;  // [n_tokens], NULL if no entry has a span
     int32_t      *  attn_scope; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_scope()
+    int32_t      *  tree_parent; // [n_tokens], NULL if no entry has one, ubatch index of the parent (-1: root), see llama_batch_ext_set_tree_parent()
 
     struct data_t {
+        const ggml_tensor * embd_tensor = nullptr;
         std::vector<llama_token>    token;
         std::vector<float>          embd;
         std::vector<float>          embd_state;
@@ -81,6 +90,7 @@ struct llama_ubatch {
         std::vector<int32_t>        span;
         std::vector<int32_t>        span_type;
         std::vector<int32_t>        attn_scope;
+        std::vector<int32_t>        tree_parent;
 
         std::vector<llama_seq_id> seq_id_data;
     };
@@ -109,7 +119,7 @@ struct llama_hparams;
 // Other batches carry token embeddings (n_embd_inp size).
 size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch arch, const llama_hparams & hparams);
 
-// MTP contexts also take the target model's hidden state (n_embd_out size), 0 = no state input
+// MTP contexts also take the target model's hidden state (n_embd_nextn size), 0 = no state input
 size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const llama_hparams & hparams);
 
 struct llama_batch_ext {
@@ -128,7 +138,7 @@ struct llama_batch_ext {
 
     struct token {
         llama_token  id = LLAMA_TOKEN_NULL;
-        bool         has_embd = false; // whether embd_off is set
+        bool         has_embd = false;
         size_t       embd_off = 0; // index offset in the embd array
         bool         has_state = false; // whether state_off is set
         size_t       state_off = 0; // index offset in the state array
@@ -137,10 +147,19 @@ struct llama_batch_ext {
         bool         output = false; // TODO: have dedicated output flags
         int32_t      span = 0; // see llama_batch_ext_set_pool_span()
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
+        int32_t      tree_parent = -1; // see llama_batch_ext_set_tree_parent()
         std::unordered_set<llama_seq_id> seq_ids;
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
     };
     std::vector<token> tokens;
+    ggml_backend_dev_t embd_dev = nullptr;
+    ggml_context_ptr embd_ctx;
+    ggml_backend_buffer_ptr embd_buf;
+    ggml_tensor * embd_tensor = nullptr;
+
+    bool has_device_embd() const {
+        return embd_tensor && ggml_backend_buffer_get_type(embd_buf.get()) != ggml_backend_cpu_buffer_type();
+    }
     std::vector<float> embd;
     std::vector<float> state;
     std::unordered_map<int32_t, int32_t> span_types; // span id -> llama_pool_span_type, default if missing
@@ -174,6 +193,7 @@ struct llama_batch_ext {
     bool set_span(int32_t idx, int32_t span);
     bool set_span_type(int32_t span, int32_t type);
     bool set_attn_scope(int32_t idx, int32_t scope);
+    bool set_tree_parent(int32_t idx, int32_t parent);
 };
 
 // a helper for sanitizing, fulfilling and splitting a batch
@@ -204,7 +224,13 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const;
 
     // call once before splitting the batch to reset the internal state
-    void split_reset();
+    // n_seqs_max  = largest number of sequence sets in one ubatch of split_equal, 0 = no limit
+    // n_rows_last = split_equal takes the sequence sets with 2 to n_rows_last tokens after all others, the shortest at the end, 0 = batch order
+    void split_reset(uint32_t n_seqs_max = 0, uint32_t n_rows_last = 0);
+
+    // batch indices at which the state of the batch's sequence is read inside the decode, as at a batch end (in-call
+    // checkpoints): the DeepSeek-V4.1 prompt prune keeps the rows before each one like the rows before the batch end
+    std::vector<int32_t> state_reads;
 
     // simple split, unknown number of sequence sets of unequal lengths
     llama_ubatch split_simple(uint32_t n_ubatch);
@@ -218,16 +244,56 @@ public:
     // TODO: extend to support multiple _full_ sequences in the ubatch
     llama_ubatch split_seq(uint32_t n_ubatch);
 
+    // split a batch of one sequence set as if it had been submitted in pieces of n_stride tokens (0 = off); init() resets it.
+    // The ubatches (n_keep_tail included) are those of the pieces, so a caller that grows n_batch to a multiple of the old one
+    // keeps the old ubatch boundaries (common_fit_apply_lm_batch, LLAMA_MOE_LAYER_MAJOR_STRIDE). Other batches are not changed.
+    void set_ubatch_stride(uint32_t n_stride) { ubatch_stride = n_stride; }
+    uint32_t get_ubatch_stride() const { return ubatch_stride; }
+
+    // split a batch of one sequence set as if it had been submitted in two pieces, [0, n_cut) and [n_cut, n_tokens)
+    // (0 = off); init() resets it. The ubatches, n_keep_tail included, are those the two batches gave one by one, so a
+    // caller that merges two batches into one decode keeps their ubatch boundaries and outputs bit-identical
+    // (llama_set_ubatch_cut, LLAMA_SERVER_LM_TAIL_MERGE). Batches of several sequence sets are not changed.
+    void     set_ubatch_cut(uint32_t n_cut) { ubatch_cut = n_cut; }
+    // LLAMA_BATCH_CUTS_BALANCE: with n > 0 the first piece of the cut ends without a ubatch of fewer than n tokens after a
+    // full one (its last two ubatches in halves instead), so the piece does not leave a layer-major group; 0 = the two-batch split
+    void     set_ubatch_cut_min_piece(uint32_t n) { ubatch_cut_min_piece = n; }
+    uint32_t get_ubatch_cut() const { return ubatch_cut; }
+
+    // the batch index of the token of seq_id at position pos when the batch holds one sequence set and that token is
+    // not its first one, else 0; passed is set when the batch holds seq_id at pos or later
+    uint32_t find_cut(llama_seq_id seq_id, llama_pos pos, bool & passed) const;
+
     // a helper method for creating a well-defined ubatch of tokens
     // TODO: support embeddings if needed in the future
     llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);
 
+    // forced ubatch boundaries (llama_set_batch_cuts): batch indices, strictly increasing, in (0, n_tokens)
+    // every split sees the batch as ending at the next cut, so [0, c0), [c0, c1), ... split as separate batches would
+    // the cuts last until the next init()
+    void set_cuts(const std::vector<int32_t> & cuts);
+
+    // the same boundaries wherever more than n_max sequences would come together, for a memory that cannot hold more at a time
+    void set_seq_limit(uint32_t n_max);
+    uint32_t n_seqs() const; // sequences of the batch
+
 private:
     void clear();
+
+    // with a cut: the n_ubatch and n_keep_tail that give the next ubatch of the first piece (false: the cut does not apply)
+    bool cut_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) const;
+
+    uint32_t ubatch_cut = 0;
+    uint32_t ubatch_cut_min_piece = 0; // see set_ubatch_cut_min_piece()
 
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed
     llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs);
+
+    // with a stride: the n_ubatch and n_keep_tail that give the ubatch of the current piece (false: the stride does not apply)
+    bool stride_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) const;
+
+    uint32_t ubatch_stride = 0;
 
     // for debugging, start with LLAMA_BATCH_DEBUG=2
     void ubatch_print(const llama_ubatch & ubatch, int debug);
@@ -250,6 +316,7 @@ private:
 
     std::vector<llama_token>    token_vec;    // owned token IDs built from llama_batch_ext
     std::vector<float>          embd_vec;     // owned embeddings built from llama_batch_ext
+    const ggml_tensor *         embd_tensor = nullptr;
     std::vector<int8_t>         is_embd_vec;  // mixed batch only (= 1 if embd, 0 if text token)
     std::vector<float>          state_vec;    // owned state embeddings built from llama_batch_ext, llama_batch has no slot for them
     std::vector<int32_t>        embd_row_vec; // owned embd rows built from llama_batch_ext, llama_batch has no slot for them
@@ -265,7 +332,8 @@ private:
     std::vector<int32_t>        span;       // empty if no entry has one
     uint32_t                    n_spans = 0;
     std::vector<int32_t>        span_type;  // empty if no entry has a span
-    std::vector<int32_t>        attn_scope; // empty if no entry has one
+    std::vector<int32_t>        attn_scope;  // empty if no entry has one
+    std::vector<int32_t>        tree_parent; // empty if no entry has one
 
     using pos_set_t = std::set<llama_pos>;
     using seq_cpl_t = std::vector<bool>;
@@ -287,9 +355,20 @@ private:
     std::vector<int32_t> out_ids;
 
     uint32_t n_used;
+    uint32_t n_seqs_max = 0; // see split_reset
+
+    // the sequence sets that split_equal takes last, the longest first. Their tokens are marked as used until their turn, see split_reset
+    std::vector<idx_vec_t> sets_last;
+    uint32_t               n_last = 0; // tokens in sets_last
 
     // used[i] indicates if token i has already been used in a previous ubatch
     std::vector<bool> used;
+
+    // forced ubatch boundaries, see set_cuts()
+    std::vector<int32_t> cuts;
+
+    // the end of the segment the next ubatch is taken from: the first cut past the first unused token, else n_tokens
+    uint32_t split_limit() const;
 
     int debug;
 };

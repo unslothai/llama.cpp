@@ -15,6 +15,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <numeric>
 #include <random>
 #include <string>
 #include <unordered_map>
@@ -29,6 +30,7 @@ struct test_args {
 
 struct test_params {
     llama_model_ptr model;
+    bool on_cpu = false; // --device cpu
 };
 
 static llama_model_ptr load_model(const test_args & args) {
@@ -88,7 +90,9 @@ struct test_context {
             int32_t n_seq_max = -1,
             uint32_t n_outputs_max = 0,
             uint32_t n_ubatch = 0,
-            uint32_t n_outputs_max_per_seq = 1) {
+            uint32_t n_outputs_max_per_seq = 1,
+            ggml_backend_sched_eval_callback cb_eval = nullptr,
+            void * cb_eval_user_data = nullptr) {
         auto * model = params.model.get();
 
         GGML_ASSERT(model);
@@ -105,6 +109,8 @@ struct test_context {
         cparams.samplers = configs.data();
         cparams.n_samplers = configs.size();
         cparams.kv_unified = true;
+        cparams.cb_eval = cb_eval;
+        cparams.cb_eval_user_data = cb_eval_user_data;
 
         // If n_seq_max is not specified, calculate it from configs
         if (n_seq_max < 0) {
@@ -2060,6 +2066,262 @@ static void test_multi_output_cpu_suffix(const test_params & params) {
     printf("backend multi-output CPU suffix test PASSED\n");
 }
 
+// the chains without a row of the batch need a valid input: a spare row that nobody computes, not a second copy of all rows (a
+// server that verifies long drafts has 4 x 65 of them, 1 MiB each with a 250K vocabulary). LLAMA_LOGITS_ONCE: nullptr = the
+// default, on CUDA only
+static void test_multi_output_rows_once_impl(const test_params & params, const char * once, bool expect_once) {
+#ifdef _WIN32
+    _putenv_s("LLAMA_LOGITS_ONCE", once ? once : "");
+#else
+    once ? setenv("LLAMA_LOGITS_ONCE", once, 1) : unsetenv("LLAMA_LOGITS_ONCE");
+#endif
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(params.model.get()));
+
+    struct watch_state {
+        int32_t n_vocab;
+        int64_t n_rows_copied = 0; // most rows of logits that one graph copies
+        bool    seen          = false; // the callback saw a chain at work
+    } watch { n_vocab };
+
+    const auto cb_eval = [](ggml_tensor * t, bool ask, void * user_data) -> bool {
+        auto * w = (watch_state *) user_data;
+        w->seen = w->seen || (ask && t->op == GGML_OP_ARGMAX);
+        // asked for every node of the graph, also for those that are not computed
+        if (ask && t->op == GGML_OP_PAD && t->ne[0] == w->n_vocab && (t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            w->n_rows_copied = std::max(w->n_rows_copied, t->ne[1]);
+        }
+        return false;
+    };
+
+    const int n_seq = 4;
+    std::vector<llama_sampler_ptr> chains;
+    std::vector<llama_sampler_seq_config> configs;
+    for (int i = 0; i < n_seq; ++i) {
+        chains.emplace_back(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        llama_sampler_chain_add(chains.back().get(), llama_sampler_init_greedy());
+        configs.push_back({ i, chains.back().get() });
+    }
+    test_context test_ctx(params, configs, n_seq, n_seq*9, 0, 9, cb_eval, &watch);
+
+    std::vector<llama_sampler_seq_config> no_configs;
+    test_context reference_ctx(params, no_configs, n_seq, n_seq*9);
+
+    // rows with an output per sequence and step: many against none, then the other way round, no output at all, one
+    // sequence missing. A chain that reads a row another graph has overwritten picks a wrong token in one of them
+    const int steps[][4] = { { 9, 0, 1, 2 }, { 0, 9, 2, 1 }, { 0, 0, 0, 0 }, { 1, 1, 9, 1 }, { 3, 3, 3, 3 }, { 9, 9, 9, 9 }, { 1, 1, 1, 1 } };
+    int pos[4] = { 0, 0, 0, 0 };
+    int n_checked = 0;
+    for (const auto & step : steps) {
+        const auto make_batch = [&](llama_context * ctx) {
+            common_batch batch(ctx);
+            for (int s = 0; s < n_seq; ++s) {
+                const int n = std::max(1, step[s]); // a sequence without an output still decodes a token
+                for (int i = 0; i < n; ++i) {
+                    const llama_token token = (llama_token) ((int64_t) (pos[s] + i + 1)*(s + 3)*977 % std::min(n_vocab, 20000));
+                    batch.add(token, pos[s] + i, s, step[s] > 0);
+                }
+            }
+            return batch;
+        };
+        common_batch batch     = make_batch(test_ctx.ctx.get());
+        common_batch batch_ref = make_batch(reference_ctx.ctx.get());
+        GGML_ASSERT(llama_process(test_ctx.ctx.get(),      LLAMA_PROCESS_TYPE_DECODE, batch.get())     == 0);
+        GGML_ASSERT(llama_process(reference_ctx.ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch_ref.get()) == 0);
+        for (int i = 0; i < batch.size(); ++i) {
+            if (!batch.tokens[i].output) {
+                continue;
+            }
+            const float * logits = llama_get_logits_ith(reference_ctx.ctx.get(), i);
+            const llama_token token = llama_get_sampled_token_ith(test_ctx.ctx.get(), i);
+            GGML_ASSERT(token >= 0 && token < n_vocab);
+            GGML_ASSERT(logits[token] == *std::max_element(logits, logits + n_vocab));
+            n_checked++;
+        }
+        for (int s = 0; s < n_seq; ++s) {
+            pos[s] += std::max(1, step[s]);
+        }
+    }
+
+    printf("LLAMA_LOGITS_ONCE %s: rows checked: %d, most rows copied by a graph: %d\n", once ? once : "not set", n_checked, (int) watch.n_rows_copied);
+    GGML_ASSERT(n_checked == 88);
+    GGML_ASSERT(watch.seen);
+    if (expect_once) {
+        GGML_ASSERT(watch.n_rows_copied == 0 && "the logits are held twice");
+    } else {
+        GGML_ASSERT(watch.n_rows_copied == 37 && "not the padded copy of all rows");
+    }
+}
+
+static void test_multi_output_rows_once(const test_params & params) {
+    // the default is CUDA only: a run on the CPU or on a Radeon card shows that nothing changes there
+    ggml_backend_dev_t gpu = params.on_cpu ? nullptr : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    const bool is_cuda = gpu != nullptr && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(gpu)), "CUDA") == 0;
+
+    test_multi_output_rows_once_impl(params, "1",     true);
+    test_multi_output_rows_once_impl(params, "0",     false);
+    test_multi_output_rows_once_impl(params, nullptr, is_cuda);
+
+    printf("backend multi-output rows once test PASSED\n");
+}
+
+// samples the logits through smpl and checks the result against a copy of its chain applied to all logits
+static void top_k_sample_and_check(common_sampler * smpl, llama_context * ctx, int32_t idx, const std::vector<float> & logits) {
+    std::copy(logits.begin(), logits.end(), llama_get_logits_ith(ctx, idx));
+
+    std::vector<llama_token_data> cur(logits.size());
+    for (size_t i = 0; i < logits.size(); ++i) {
+        cur[i] = { (llama_token) i, logits[i], 0.0f };
+    }
+    llama_token_data_array ref = { cur.data(), cur.size(), -1, false };
+
+    llama_sampler_ptr chain(llama_sampler_clone(common_sampler_get(smpl)));
+    llama_sampler_apply(chain.get(), &ref);
+
+    const llama_token id = common_sampler_sample(smpl, ctx, idx);
+    const llama_token_data_array * got = common_sampler_get_candidates(smpl, false);
+
+    GGML_ASSERT(ref.selected >= 0 && id == ref.data[ref.selected].id);
+    GGML_ASSERT(got->selected == ref.selected && got->sorted == ref.sorted && got->size == ref.size);
+    GGML_ASSERT(memcmp(got->data, ref.data, ref.size*sizeof(llama_token_data)) == 0);
+
+    common_sampler_accept(smpl, id, true);
+}
+
+// common_sampler takes the chain's leading top-k straight from the logits; the result must not change
+static void test_top_k_from_logits(const test_params & params) {
+    std::vector<llama_sampler_seq_config> configs;
+    test_context test_ctx(params, configs, 1);
+    GGML_ASSERT(test_ctx.decode({{0, "Hello"}}));
+
+    llama_context * ctx = test_ctx.ctx.get();
+    const int32_t idx = test_ctx.idx_for_seq(0);
+    const int32_t n_vocab = test_ctx.n_vocab;
+
+    std::mt19937 rng(99);
+    std::normal_distribution<float> nd(0.0f, 2.5f);
+
+    std::vector<float> logits(n_vocab);
+    std::vector<int32_t> order(n_vocab);
+
+    const auto random_logits = [&]() {
+        for (auto & l : logits) {
+            l = nd(rng);
+        }
+    };
+
+    const auto run = [&](const char * name, common_params_sampling sp) {
+        common_sampler_ptr smpl(common_sampler_init(params.model.get(), sp));
+        const int32_t k = sp.top_k;
+        for (int it = 0; it < 64; ++it) {
+            random_logits();
+            if (it % 4 == 3) {
+                // many ties, as from an output layer that computes in f16
+                for (auto & l : logits) {
+                    l = ggml_fp16_to_fp32(ggml_fp32_to_fp16(l));
+                }
+            }
+            if (it % 4 == 1) {
+                // a tie at the k-th largest
+                std::iota(order.begin(), order.end(), 0);
+                std::partial_sort(order.begin(), order.begin() + k + 1, order.end(), [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
+                logits[order[k]] = logits[order[k - 1]];
+            }
+            if (it % 4 == 2) {
+                // a peaked row, where top-p and min-p cut inside the top k
+                logits[it] += 12.0f;
+            }
+            top_k_sample_and_check(smpl.get(), ctx, idx, logits);
+        }
+        printf("top-k from logits, %s: OK\n", name);
+    };
+
+    common_params_sampling base;
+    base.seed  = 1234;
+    base.top_k = 20;
+
+    run("default", base);
+    {
+        auto sp = base;
+        sp.temp = 0.0f;
+        run("temp 0", sp);
+    }
+    {
+        auto sp = base;
+        sp.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+        sp.top_k    = 1;
+        run("top-k 1", sp);
+    }
+
+    // an active sampler before the top-k
+    {
+        auto sp = base;
+        sp.penalty_repeat = 1.5f;
+        sp.penalty_last_n = 64;
+        run("penalties", sp);
+    }
+    {
+        auto sp = base;
+        sp.logit_bias = { { 5, 20.0f } };
+        run("logit bias", sp);
+    }
+    {
+        auto sp = base;
+        sp.samplers = { COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+        sp.top_p    = 0.5f;
+        run("top-p first", sp);
+    }
+
+    // a forced token outside the top k of the logits, and not one of the first k tokens, which are always kept
+    {
+        const llama_token tok_start  = 7;
+        const llama_token tok_forced = 100;
+
+        auto sp = base;
+        sp.reasoning_budget_tokens = 0;
+        sp.reasoning_budget_start  = { tok_start };
+        sp.reasoning_budget_end    = { { 8 } };
+        sp.reasoning_budget_forced = { tok_forced };
+
+        common_sampler_ptr smpl(common_sampler_init(params.model.get(), sp));
+
+        // with no budget left, the start tag starts forcing
+        common_sampler_accept(smpl.get(), tok_start, true);
+
+        random_logits();
+        logits[tok_forced] = -100.0f;
+        std::copy(logits.begin(), logits.end(), llama_get_logits_ith(ctx, idx));
+        GGML_ASSERT(common_sampler_sample(smpl.get(), ctx, idx) == tok_forced);
+        printf("top-k from logits, reasoning budget forcing: OK\n");
+    }
+
+    // the tokens the grammar allows are outside the top k of the logits
+    {
+        std::vector<llama_token> toks_a;
+        for (llama_token i = 0; i < n_vocab; ++i) {
+            if (test_ctx.token_to_piece(i, false) == "a") {
+                toks_a.push_back(i);
+            }
+        }
+        GGML_ASSERT(!toks_a.empty());
+
+        auto sp = base;
+        sp.grammar = { COMMON_GRAMMAR_TYPE_USER, "root ::= \"a\"" };
+
+        for (bool grammar_first : { true, false }) {
+            common_sampler_ptr smpl(common_sampler_init(params.model.get(), sp));
+
+            random_logits();
+            for (llama_token tok : toks_a) {
+                logits[tok] = -100.0f;
+            }
+            std::copy(logits.begin(), logits.end(), llama_get_logits_ith(ctx, idx));
+            const llama_token id = common_sampler_sample(smpl.get(), ctx, idx, grammar_first);
+            GGML_ASSERT(std::find(toks_a.begin(), toks_a.end(), id) != toks_a.end());
+        }
+        printf("top-k from logits, grammar: OK\n");
+    }
+}
+
 struct backend_test_case {
     std::string name;
     void (*fn)(const test_params &);
@@ -2079,6 +2341,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_min_p",                  test_min_p,                  true },
     { "test_logit_bias",             test_logit_bias,             true },
     { "test_penalties",              test_penalties,              true },
+    { "test_top_k_from_logits",      test_top_k_from_logits,      true },
     // multiple sequences
     { "test_multi_sequence",         test_multi_sequence,         true },
     { "test_dist",                   test_dist,                   true },
@@ -2092,6 +2355,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_multi_output_dist_transaction",       test_multi_output_dist_transaction,    true },
     { "test_multi_output_sampling_chain",         test_multi_output_sampling_chain,      true },
     { "test_multi_output_cpu_suffix",             test_multi_output_cpu_suffix,          true },
+    { "test_multi_output_rows_once",              test_multi_output_rows_once,           true },
 };
 
 // TODO: add usage, examples
@@ -2231,7 +2495,8 @@ int main(int argc, char ** argv) {
     llama_backend_init();
 
     test_params params = {
-        /*.model =*/ load_model(args),
+        /*.model  =*/ load_model(args),
+        /*.on_cpu =*/ args.device == "cpu",
     };
 
     const std::vector<const backend_test_case *> tests = collect_tests_to_run(args.test);

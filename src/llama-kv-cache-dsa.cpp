@@ -26,7 +26,9 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
            llama_swa_type   swa_type,
     const layer_filter_cb & filter_mla,
     const layer_filter_cb & filter_lid,
-    const  layer_reuse_cb & reuse) :
+    const  layer_reuse_cb & reuse,
+               const char * mmap_dir,
+    const layer_filter_cb & filter_mmap) :
     hparams_lid(model.hparams), n_stream(unified ? 1 : n_seq_max) {
 
     LLAMA_LOG_INFO("%s: creating main KV cache, size = %u cells\n", __func__, kv_size);
@@ -34,7 +36,8 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     kv_mla = std::make_unique<llama_kv_cache>(
             model, no_alloc, model.hparams, type_k, type_v,
             v_trans, offload, unified, kv_size, n_seq_max,
-            n_swa, swa_type, nullptr, filter_mla, reuse, nullptr);
+            n_swa, swa_type, nullptr, filter_mla, reuse, nullptr,
+            "", false, mmap_dir, filter_mmap);
 
     // we use llama_kv_cache for caching indexer keys
     // by hand-tweaking some hparams we fool it to create
@@ -82,6 +85,11 @@ void llama_kv_cache_dsa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst
     kv_lid->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
+void llama_kv_cache_dsa::seq_wipe(llama_seq_id seq_id) {
+    kv_mla->seq_wipe(seq_id);
+    kv_lid->seq_wipe(seq_id);
+}
+
 void llama_kv_cache_dsa::seq_keep(llama_seq_id seq_id) {
     kv_mla->seq_keep(seq_id);
     kv_lid->seq_keep(seq_id);
@@ -103,6 +111,10 @@ llama_pos llama_kv_cache_dsa::seq_pos_min(llama_seq_id seq_id) const {
 
 llama_pos llama_kv_cache_dsa::seq_pos_max(llama_seq_id seq_id) const {
     return kv_mla->seq_pos_max(seq_id);
+}
+
+uint32_t llama_kv_cache_dsa::n_layers_in_file() const {
+    return get_mla()->n_layers_in_file();
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa::memory_breakdown() const {
@@ -143,7 +155,8 @@ llama_memory_context_ptr llama_kv_cache_dsa::init_batch(
             break;
         }
 
-        auto sinfos_lid = kv_lid->prepare(ubatches);
+        // a KV window places the cells of the main cache, the indexer has to use the same ones
+        auto sinfos_lid = kv_mla->has_window() ? sinfos_mla : kv_lid->prepare(ubatches);
         if (sinfos_lid.empty()) {
             break;
         }
@@ -177,10 +190,13 @@ void llama_kv_cache_dsa::state_write(llama_io_write_i & io, llama_seq_id seq_id,
 }
 
 void llama_kv_cache_dsa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    kv_mla->state_read(io, seq_id, flags);
+    // both caches have to use the same cells: with a KV window the main one prefers those of the saved blocks
+    std::vector<llama_kv_cache::slot_info> sinfos;
+    const bool window = kv_mla->has_window();
+    kv_mla->state_read_sinfo(io, seq_id, flags, window ? &sinfos : nullptr, nullptr);
 
     try {
-        kv_lid->state_read(io, seq_id, flags);
+        kv_lid->state_read_sinfo(io, seq_id, flags, nullptr, window ? &sinfos : nullptr);
     } catch (...) {
         // the MLA part is already restored - undo it, so that a failed restore leaves nothing behind
         kv_mla->state_clear(seq_id);

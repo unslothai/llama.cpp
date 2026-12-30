@@ -55,6 +55,8 @@
 #include "simd-mappings.h"
 
 #include <array>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 #ifdef _MSC_VER
@@ -1914,6 +1916,24 @@ class tinyBLAS_Q0_AVX {
     }
 
     void matmul(int64_t m, int64_t n) {
+#if defined(__AVX2__) && defined(__F16C__) && VECTOR_REGISTERS == 16
+        // Two proposals plus the anchor. Avoid a second sweep of A for the
+        // third column. The 32-register path already uses the full 4x3 tile.
+        if (std::is_same<TA, block_q8_0>::value && std::is_same<TB, block_q8_0>::value &&
+            n == 3 && m >= 256 && m % 4 == 0 && k >= 8) {
+            static const int mode = [] {
+                const char * v = std::getenv("GGML_CPU_Q8_THREE");
+                return v && std::strcmp(v, "trace") == 0 ? 2 : v && std::strcmp(v, "1") == 0 ? 1 : 0;
+            }();
+            if (mode) {
+                if (mode == 2 && ith == 0) {
+                    GGML_LOG_INFO("cpu q8_0 4x3: m=%lld k_blocks=%lld nth=%d\n", (long long) m, (long long) k, nth);
+                }
+                gemm4xN<3>(0, m, 0, n);
+                return;
+            }
+        }
+#endif
         mnpack(0, m, 0, n);
     }
 

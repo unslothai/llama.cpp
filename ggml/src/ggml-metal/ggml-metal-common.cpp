@@ -5,6 +5,8 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -41,16 +43,176 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
+int64_t ggml_metal_gdn_blocks_min(void) {
+    static const int64_t n_min = [] {
+        const char * env = getenv("GGML_METAL_GDN_BLOCKS");
+        const int n = env ? atoi(env) : 0;
+        return (int64_t) (n == 0 ? 0 : n == 1 ? 128 : std::max(n, 16));
+    }();
+
+    return n_min;
+}
+
+int64_t ggml_metal_conv_rows_min(void) {
+    static const int64_t n_min = [] {
+        const char * env = getenv("GGML_METAL_CONV_ROWS");
+        const int n = env ? atoi(env) : 0;
+        return (int64_t) (n == 0 ? 0 : n == 1 ? 128 : std::max(n, 32));
+    }();
+
+    return n_min;
+}
+
+int ggml_metal_mm_f16_act_mode(void) {
+    static const int mode = [] {
+        const char * env = getenv("GGML_METAL_MM_F16_ACT");
+        const int val = env != nullptr ? atoi(env) : 0;
+        return val == 1 || val == 2 ? val : 0;
+    }();
+
+    return mode;
+}
+
+bool ggml_metal_op_mul_mat_f16_act_shape(const struct ggml_tensor * op, int mode) {
+    if (mode == 0 || op->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    // an explicit F32 or BF16 src1 precision forbids rounding the activations to f16
+    const enum ggml_prec prec_src1 = ggml_prec_get_src(op, 1);
+    if (prec_src1 == GGML_PREC_F32 || prec_src1 == GGML_PREC_BF16) {
+        return false;
+    }
+
+    // every other src0 type has a kernel_mul_mm_tensor_<type>_f16 instantiation
+    if (src1->type != GGML_TYPE_F32 || src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) {
+        return false;
+    }
+
+    // the conversion reads float4 and writes half4 rows
+    if (src1->ne[0] % 4 != 0 || src1->nb[0] != sizeof(float) ||
+        src1->nb[1] % 16 != 0 || src1->nb[2] % 16 != 0 || src1->nb[3] % 16 != 0) {
+        return false;
+    }
+
+    if (!ggml_metal_op_mul_mat_use_mm(op, true)) {
+        return false;
+    }
+
+    if (mode == 2) {
+        return true;
+    }
+
+    // the conversion is one more dispatch with a barrier on each side: below 128 rows or 4 GFLOP it costs more than it saves
+    const double flop = 2.0*(double) src0->ne[0]*(double) src0->ne[1]*(double) ggml_nrows(src1);
+
+    return src1->ne[1] >= 128 && flop >= 4e9;
+}
+
+int64_t ggml_metal_mm_nax_min_rows(void) {
+    static const int64_t min_rows = [] {
+        const char * env = getenv("GGML_METAL_MM_NAX");
+        const long long val = env != nullptr ? atoll(env) : 0;
+        if (val == 1) {
+            return (int64_t) 1024; // the f16 copy of the weights pays off from about 1000 src1 rows
+        }
+        return val >= 16 ? (int64_t) val : (int64_t) 0;
+    }();
+
+    return min_rows;
+}
+
+bool ggml_metal_op_mul_mat_nax_shape(const struct ggml_tensor * op, int64_t min_rows) {
+    if (min_rows <= 0 || !ggml_metal_op_mul_mat_f16_act_shape(op, 2)) {
+        return false;
+    }
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    // the formats with a kernel_mul_mm_dq_<type>_f16 instantiation (kernels/mul_mm_tensor.metal NAX_QTYPES), and F16
+    switch (src0->type) {
+        case GGML_TYPE_F16:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_TQ2_0:
+            break;
+        default:
+            return false;
+    }
+
+    return src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+           src0->ne[0] % 32 == 0 && src1->ne[1] >= min_rows &&
+           (src0->type != GGML_TYPE_F16 || (src0->nb[0] == sizeof(ggml_fp16_t) && src0->nb[1] % 16 == 0)) &&
+           op->nb[0] == sizeof(float) && op->nb[1] == op->ne[0]*sizeof(float) &&
+           // bound the f16 copy of the weights (keeps e.g. a 248K-row output head off this path)
+           (uint64_t) src0->ne[0]*(uint64_t) src0->ne[1]*sizeof(ggml_fp16_t) <= 512ull*1024*1024;
+}
+
+bool ggml_metal_mul_mm_id_map0_supported_ne20(int64_t ne20) {
+    // keep in sync with the kernel_mul_mm_id_map0_ne20_* instantiations in kernels/mul_mm.metal
+    return (ne20 >= 1 && ne20 <= 24) || ne20 == 32;
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    if (!(has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32)) {
+        return false;
+    }
+
+    // the grouped kernel needs an id map kernel for this n_expert_used, and the map keeps the per
+    // expert counters and the ids of a threadgroup of tokens in threadgroup memory (32 KiB on every
+    // Apple GPU); otherwise the mat-vec kernel handles the op
+    const int64_t ne20 = op->src[2]->ne[0];
+    const size_t  smem = GGML_PAD(2*(size_t) ne02*sizeof(uint32_t) + (size_t) ne02*ne20*sizeof(uint16_t), 16);
+
+    return ggml_metal_mul_mm_id_map0_supported_ne20(ne20) && smem <= 32768;
 }
 
 // the most src1 rows of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_ROWS_MAX = 16;
+
+// weight matrices with few rows give the matrix units few threadgroups, and each one walks the whole row length: from 17 src1 rows on that
+// takes up to 15 times as long as the few-row MMA kernels, which split the row length too (M5 Max: q8_0 8192x260 15 us at 16 rows, 226 us at 17).
+// GGML_METAL_MMA_ROWS_MORE=1: these matrices keep the few-row kernels up to 32 rows (at most 2048 weight rows) and 64 rows (at most 1024),
+// 2: only up to 32 rows, 3: twice as many weight rows. not set or 0: off
+static int64_t ggml_metal_op_mul_mat_mma_rows_max(const struct ggml_tensor * op) {
+    static const int mode = [] { const char * env = getenv("GGML_METAL_MMA_ROWS_MORE"); return env ? atoi(env) : 0; }();
+
+    const int64_t m = mode == 3 ? 2048 : 1024;
+
+    if (mode <= 0 || op->src[0]->ne[1] > 2*m) {
+        return GGML_METAL_MMA_ROWS_MAX;
+    }
+
+    return mode != 2 && op->src[0]->ne[1] <= m ? 64 : 32;
+}
 
 // src1 rows per 8x8 simdgroup matrix tile of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
@@ -150,6 +312,80 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
     }
 }
 
+// src1 rows per tile of the small-batch tensor kernels, 0 = the usual 128-row tile
+// measured on M5 Max (apple10): faster from 17 to 64 rows, below 17 the few-row MMA kernels are faster
+int ggml_metal_op_mul_mat_tensor_nrb(const struct ggml_tensor * op) {
+    static const bool enabled = [] { const char * env = getenv("GGML_METAL_TENSOR_NARROW"); return !(env && atoi(env) == 0); }();
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    const enum ggml_prec prec = ggml_prec_get_src(op, 1);
+
+    return enabled && ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F32 &&
+        prec != GGML_PREC_F32 && prec != GGML_PREC_BF16 && src1->ne[1] > 16 && src1->ne[1] <= 64 ? 32 : 0;
+}
+
+// kernels that unpack whole sub-blocks of 32 weights. GGML_METAL_TENSOR_SUB=0 turns them off
+// k-quants only: measured on M5 Max, q8_0 is slower at 64 rows and gains nothing from 512 rows on
+int ggml_metal_op_mul_mat_tensor_sub_nrb(const struct ggml_tensor * op) {
+    static const bool enabled = [] { const char * env = getenv("GGML_METAL_TENSOR_SUB"); return !(env && atoi(env) == 0); }();
+
+    const enum ggml_type type = op->src[0]->type;
+    const enum ggml_prec prec = ggml_prec_get_src(op, 1);
+
+    if (!enabled || op->src[1]->type != GGML_TYPE_F32 || prec == GGML_PREC_F32 || prec == GGML_PREC_BF16 ||
+            (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K && type != GGML_TYPE_Q6_K)) {
+        return 0;
+    }
+
+    return ggml_metal_op_mul_mat_tensor_nrb(op) == 0 ? 128 : op->src[1]->ne[1] <= 32 ? 32 : 64;
+}
+
+// same products in the same order as the generic grouped kernel. GGML_METAL_MM_ID_SUB=1 turns it on
+bool ggml_metal_op_mul_mat_id_tensor_sub(const struct ggml_tensor * op) {
+    static const bool enabled = [] { const char * env = getenv("GGML_METAL_MM_ID_SUB"); return env && atoi(env) != 0; }();
+
+    const enum ggml_type type = op->src[0]->type;
+    const enum ggml_prec prec = ggml_prec_get_src(op, 1);
+
+    if (!enabled || op->src[1]->type != GGML_TYPE_F32 || prec == GGML_PREC_F32 || prec == GGML_PREC_BF16) {
+        return false;
+    }
+
+    // q6_K needs experts with more entries than a tile of the generic kernel holds. measured on M5 Max with 256 experts, 8 used:
+    // 512 tokens (16 entries per expert) take 1.09x to 1.15x the time, 1024 tokens 0.95x, 2048 tokens 0.91x
+    const int64_t n_entries = op->src[2]->ne[0]*op->src[2]->ne[1];
+
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || (type == GGML_TYPE_Q6_K && n_entries >= 32*op->src[0]->ne[2]);
+}
+
+// the grouped products with the operands in registers: entries of an expert per tile, 0: not used. It needs the matrix units and OS 26.2
+// GGML_METAL_MM_ID_NAX=1: 64 entries, 2: 32 entries, not set or 0: off
+int ggml_metal_op_mul_mat_id_nax(const struct ggml_tensor * op) {
+    static const int mode = [] { const char * env = getenv("GGML_METAL_MM_ID_NAX"); return env ? atoi(env) : 0; }();
+
+    const enum ggml_type type = op->src[0]->type;
+    const enum ggml_prec prec = ggml_prec_get_src(op, 1);
+
+    const bool ok = mode > 0 && op->src[1]->type == GGML_TYPE_F32 && prec != GGML_PREC_F32 && prec != GGML_PREC_BF16 &&
+        (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) && op->src[0]->ne[1] % 32 == 0;
+
+    return ok ? (mode == 2 ? 32 : 64) : 0;
+}
+
+// GGML_METAL_MM_ID_MAP_CHUNKS=1: a threadgroup of ne02 threads takes the ids of ne02 tokens at a time (default: one threadgroup for all)
+int ggml_metal_op_mul_mat_id_map_chunks(const struct ggml_tensor * op) {
+    static const bool enabled = [] { const char * env = getenv("GGML_METAL_MM_ID_MAP_CHUNKS"); return env && atoi(env) != 0; }();
+
+    const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne21 = op->src[2]->ne[1];
+
+    const int64_t nc = (ne21 + ne02 - 1)/ne02;
+
+    return enabled && nc >= 3 && nc <= INT32_MAX ? (int) nc : 1;
+}
+
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
@@ -159,7 +395,7 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
 
     return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
         ((uintptr_t) src0->data) % 2 == 0 &&
-        src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
+        src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= ggml_metal_op_mul_mat_mma_rows_max(op) &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
 }
@@ -298,7 +534,8 @@ static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
             continue;
         }
 
-        if (mr.p0 < cmp.p1 && mr.p1 >= cmp.p0) {
+        // the ranges are half-open: ranges that only touch do not intersect
+        if (mr.p0 < cmp.p1 && mr.p1 > cmp.p0) {
             if (mrs->debug > 2) {
                 GGML_LOG_DEBUG("%s: the %s range buf=%lld, [%lld, %lld) overlaps with a previous %s range buf=%lld, [%lld, %lld)\n",
                         __func__,

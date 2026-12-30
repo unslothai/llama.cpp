@@ -77,6 +77,23 @@ void llama_model_gemma4_assistant::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+llama_model::memory_layers llama_model_gemma4_assistant::get_memory_layers(const llama_memory_params &, const llama_cparams & cparams) const {
+    memory_layers res;
+
+    // the KV cache of the target context: its last full and SWA layers
+    res.share = [this, &cparams](int32_t il) {
+        const llama_model * model_other = llama_get_model(cparams.ctx_other);
+
+        if (hparams.is_swa(il)) {
+            return llama_model_n_layer(model_other) - 2;
+        }
+
+        return llama_model_n_layer(model_other) - 1;
+    };
+
+    return res;
+}
+
 std::unique_ptr<llm_graph_context> llama_model_gemma4_assistant::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
@@ -113,7 +130,7 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
     GGML_ASSERT(cparams.ctx_other != nullptr);
     const auto * model_other = llama_get_model(cparams.ctx_other);
 
-    ggml_tensor * x = ubatch.token ? ggml_get_rows(ctx0, model_other->tok_embd, inp_tokens) : inp_embd;
+    ggml_tensor * x = ubatch.token ? build_get_rows_scaled(model_other->tok_embd, inp_tokens) : inp_embd;
     x = ggml_scale(ctx0, x, sqrtf((float) n_embd_backbone));
     cb(x, "inp_embd_target", -1);
 

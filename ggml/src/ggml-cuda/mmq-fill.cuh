@@ -7,26 +7,27 @@
 #include "mmq.cuh"
 #include "mmq-fill.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <mutex>
 
 // GGML_HIP_MMQ_FILL=N (1..8): a dense launch on AMD RDNA (no stream-k) with fewer than N * CU count tiles takes a narrower
-// tile width, see mmq-fill.h. Unset: N = 1. 0: off, the launches are unchanged. Read once per process.
-static int ggml_cuda_mmq_fill_mult() {
+// tile width, see mmq-fill.h. Unset: N = 1 on RDNA4, 0 on the older ones, where it is not measured. 0: off, the launches are
+// unchanged. Read once per process.
+static int ggml_cuda_mmq_fill_mult(const int cc) {
     static const int mult = [] {
         const char * e = getenv("GGML_HIP_MMQ_FILL");
-        const int    v = e != nullptr ? atoi(e) : 1;
-        return v < 0 ? 0 : (v > 8 ? 8 : v);
+        return e != nullptr ? std::min(std::max(atoi(e), 0), 8) : -1;
     }();
-    return mult;
+    return mult >= 0 ? mult : (GGML_CUDA_CC_IS_RDNA4(cc) ? 1 : 0);
 }
 
 // The tile width to launch a dense (no ids, no fusion) MMQ with, J_def unless GGML_HIP_MMQ_FILL picks a narrower one.
 static int ggml_cuda_mmq_fill_J(
         const ggml_type type, const int J_def, const int64_t nrows, const int64_t ncols, const int64_t nz, const int64_t k,
         const bool fallback, const int cc, const int nsm, const size_t smpbo, const ggml_prec prec_src1) {
-    const int mult = ggml_cuda_mmq_fill_mult();
-    if (mult == 0 || !GGML_CUDA_CC_IS_AMD(cc) || GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc)) {
+    const int mult = GGML_CUDA_CC_IS_AMD(cc) ? ggml_cuda_mmq_fill_mult(cc) : 0;
+    if (mult == 0 || GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc)) {
         return J_def;
     }
     const ggml_cuda_mmq_config config_def = ggml_cuda_mmq_get_config(type, J_def, fallback, cc, prec_src1);
