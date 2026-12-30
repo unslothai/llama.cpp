@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-fa-hot.h"
 #include "ggml-vulkan-common.h"
 #include <atomic>
@@ -10920,6 +10922,10 @@ static int ggml_vk_moe_pattern(const ggml_cgraph * cgraph, int node_idx, vk_moe_
     return 0;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // The views of the expert slots, as llama builds them: each one is one slot's [M, n_tok] matrix
 static bool ggml_vk_moe_views_ok(const ggml_cgraph * cgraph, int first_view, const vk_moe_down_sum & ds, int64_t M, int64_t n_tok) {
     for (int e = 0; e < ds.n_used; ++e) {
@@ -10958,6 +10964,7 @@ static bool ggml_vk_moe_sum_ok(const ggml_backend_vk_context * ctx, const ggml_c
            (uint64_t) CEIL_DIV(M / 4, (int64_t) 64) <= wg_max[0] && (uint64_t) n_tok <= wg_max[1] &&
            ggml_vk_moe_views_ok(cgraph, node_idx + 1, ds, M, n_tok);
 }
+// SPDX-SnippetEnd
 
 // Whether the tensors of the fusion that ggml_vk_moe_pattern found at node_idx suit the kernel: the types, the shapes and
 // layouts, the number of tokens, the alignment of the bindings and the device's limits. Only graph_compute checks this.

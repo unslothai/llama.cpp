@@ -1,4 +1,6 @@
 #version 450
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_KHR_memory_scope_semantics : enable
@@ -228,6 +230,10 @@ void grouped() {
     emit_tail(g, i2, i3, n_listed);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // The same list for a group of two rows, without the scratch: each pick finds the picks of both rows that come before it.
 // The work depends on the picks alone, not on the size of the cache.
 void pair() {
@@ -309,6 +315,7 @@ void pair() {
 
     emit_tail(g, i2, i3, n_listed);
 }
+// SPDX-SnippetEnd
 
 void main() {
     if (n_group == 2 && (n_top + 3) / 4 * 8 <= MAX_TOP) { // see ggml_vk_top_k_rows
