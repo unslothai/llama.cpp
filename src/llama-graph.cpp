@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-graph.h"
 
 #include "llama-impl.h"
@@ -1552,6 +1554,10 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 uint32_t llm_graph_input_mem_hybrid_iswa_rel::get_n_kv_banded(
         const llama_kv_cache_context * kv, const llama_ubatch & ubatch, bool & use_pos) const {
     // one sequence whose cells are its positions: the cell distance is the position distance
@@ -1615,6 +1621,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::get_n_kv_banded(const llama_kv_cache_i
         use_pos[0] = true;
     }
 }
+// SPDX-SnippetEnd
 
 bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_memory_hybrid_iswa_context *>(params.mctx);

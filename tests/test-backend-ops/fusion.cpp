@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -1472,6 +1474,10 @@ struct test_loop_ctrl : public test_case {
         return out;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // as control() and build_layer() of the banded graph build it: concat(norm(cur), norm(msg)) on axis 0, with norm(msg) a row view
     // of one rms_norm over all the message rows
     ggml_tensor * build_graph_shared(ggml_context * ctx) {
@@ -1506,6 +1512,7 @@ struct test_loop_ctrl : public test_case {
         ggml_set_name(out, "out");
         return out;
     }
+    // SPDX-SnippetEnd
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {

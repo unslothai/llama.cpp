@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -887,6 +889,10 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
     return n - 1;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // loop controller over shared norms: [RMS_NORM(cur) -> VIEW(norm(msgs))] -> CONCAT(norm(cur), norm(msg), axis 0) -> MUL_MAT(down) ->
 // MUL_MAT(forget) -> TANH -> MUL(cur) -> SUB(cur), MUL_MAT(gain) -> TANH -> [VIEW(msgs)] -> MUL(msg) -> ADD, where msg is a [n, T]
 // view of the message rows msgs and norm(msg) the same view of RMS_NORM(msgs). The kernels normalize cur and msg themselves, so
@@ -1023,6 +1029,7 @@ static int ggml_cuda_try_fuse_loop_ctrl_shared(ggml_backend_cuda_context * cuda_
     ggml_cuda_op_loop_ctrl(*cuda_ctx, cur, msg, eps, wd, wg, wf, nd[1], dst);
     return n_range - 1;
 }
+// SPDX-SnippetEnd
 
 // short conv: CONCAT(past, cur^T) -> the state store -> SSM_CONV -> RESHAPE -> [taps] -> ADD(cur) -> SCALE [-> ADD]
 // each tap: VIEW(x) -> TRANSPOSE -> CONT -> RESHAPE, [RESHAPE(dyn)], VIEW(dyn) -> MUL -> RESHAPE -> ADD
@@ -1210,6 +1217,10 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
             out = add;
         }
     } else if (cgraph->nodes[k]->op == GGML_OP_TRANSPOSE && cgraph->nodes[k]->src[0] == cc && ggml_cuda_inkling_shared_conv_enabled()) {
+        // SPDX-SnippetBegin
+        // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+        // SPDX-License-Identifier: AGPL-3.0-only
+        // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
         // the inputs channel-major once, xt = CONT(TRANSPOSE(x)) [C, K - 1 + Ts, S], and each tap a 4D window of xt:
         // TRANSPOSE -> CONT, then per tap VIEW(xt), [RESHAPE(dyn)], VIEW(dyn) -> MUL -> RESHAPE -> ADD
         if (k + 2 > cgraph->n_nodes) {
@@ -1271,6 +1282,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
             k += 4;
             out = add;
         }
+        // SPDX-SnippetEnd
     }
 
     if (k + 2 > cgraph->n_nodes) {
