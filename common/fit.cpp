@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "fit.h"
 
 #include "common.h"
@@ -68,6 +70,10 @@ private:
     ggml_log_level min_level;
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // free host memory as seen by the OS in bytes, -1 if unknown
 static int64_t common_fit_host_avail() {
 #if defined(_WIN32)
@@ -135,6 +141,7 @@ int64_t common_fit_uma_free_dedicated(int64_t dev_free, int64_t dedicated, int64
     }
     return std::min(dev_free, std::max<int64_t>(dedicated, 0) + capped);
 }
+// SPDX-SnippetEnd
 
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
