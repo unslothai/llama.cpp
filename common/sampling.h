@@ -5,6 +5,7 @@
 #include "common.h"
 #include "spec-tree.h"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,20 @@
 //
 
 struct common_sampler;
+
+// Observe each accepted token while its candidates are still current, including a
+// rejection correction that can differ from the sampler's original selection.
+struct common_sampler_accept_scope {
+    common_sampler_accept_scope(common_sampler * smpl, std::function<void(llama_token)> fn);
+    ~common_sampler_accept_scope();
+    common_sampler_accept_scope(const common_sampler_accept_scope &) = delete;
+    common_sampler_accept_scope & operator=(const common_sampler_accept_scope &) = delete;
+
+private:
+    common_sampler * smpl;
+    std::function<void(llama_token)> fn;
+    const std::function<void(llama_token)> * prev;
+};
 
 // llama_sampler API overloads
 
