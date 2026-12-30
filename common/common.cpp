@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -3931,6 +3933,10 @@ static common_state_pool & common_state_get_pool() {
 }
 #endif
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // time this thread spent in getting state buffers, for common_state_trace
 static thread_local int64_t common_state_alloc_us = 0;
 
@@ -4006,6 +4012,7 @@ void common_state_trace::report(const char * what, size_t size) const {
 }
 
 static void * common_state_alloc_impl(size_t size);
+// SPDX-SnippetEnd
 
 void * common_state_alloc(size_t size) {
     const int64_t t0 = ggml_time_us();
