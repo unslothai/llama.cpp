@@ -3489,6 +3489,44 @@ private:
         return server_host_ram_missing(size_tgt + size_dft) <= 0 && prompt_cache->make_idle_room(slot.prompt, server_prompt_data::size_of(size_tgt, size_dft, 0));
     }
 
+    // SPDX-SnippetBegin
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+    // The idle slots are saved and cleared when a task starts. A saved prompt that the task continues was restored before that, so its cells came after
+    // those of the idle chats. These went a moment later, and every step of the new chat read the empty cells before it. So the idle slots go first, if
+    // all of them fit into the prompt cache next to what is in it: no saved chat is lost for it.
+    // LLAMA_SERVER_CACHE_IDLE_FIRST=0: after the restore, as before
+    void cache_idle_slots_first(const server_slot & slot, const server_task & task, const std::vector<common_adapter_lora_info> & lora) {
+        static const bool enabled = [] {
+            const char * env = getenv("LLAMA_SERVER_CACHE_IDLE_FIRST");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (!enabled || !params_base.kv_unified || !params_base.cache_idle_slots ||
+                !prompt_cache->has_better(slot.prompt, task.tokens, lora, slot.n_ctx)) {
+            return;
+        }
+
+        size_t size     = 0;
+        size_t n_tokens = 0;
+        for (const auto & other : slots) {
+            if (other.id != slot.id && !other.is_processing() && other.prompt.n_tokens() > 0) {
+                size     += other.preempt_state_required();
+                n_tokens += other.prompt.n_tokens();
+                for (const auto & ckpt : other.prompt.checkpoints) {
+                    size += ckpt->size();
+                }
+            }
+        }
+        if (n_tokens == 0 || (prompt_cache->limit_size > 0 ?
+                prompt_cache->size() + size > prompt_cache->limit_size :
+                prompt_cache->limit_tokens > 0 && prompt_cache->n_tokens() + n_tokens > prompt_cache->limit_tokens)) {
+            return;
+        }
+
+        cache_idle_slots(slot.id, /*need_cells =*/ false);
+    }
+    // SPDX-SnippetEnd
+
     // call only when the task is sure to launch on the slot
     void update_prompt_cache(server_slot & slot, const server_task & task) {
         SRV_TRC("%s", "updating prompt cache\n");
@@ -3517,6 +3555,8 @@ private:
         prompt_cache->keep = nullptr;
 
         const auto lora = get_task_lora(task);
+
+        cache_idle_slots_first(slot, task, lora);
 
         slot.prompt_load_later = false;
 
