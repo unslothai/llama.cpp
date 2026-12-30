@@ -1,9 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 
 int llama_model_inkling2_loop::layer_phys(int il) const {
     return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the earlier layout (arch inkling2) stores one block per visit: the prelude, every pass over the core, then the coda;
 // fold the per-visit parameters back to the physical layers, the slot expansion below recreates the passes
 void llama_model_inkling2_loop::load_legacy_hparams() {
@@ -38,6 +44,7 @@ void llama_model_inkling2_loop::load_legacy_hparams() {
 
     hparams.n_layer_all -= n_extra;
 }
+// SPDX-SnippetEnd
 
 void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
     llama_model_inkling2::load_arch_hparams(ml);
