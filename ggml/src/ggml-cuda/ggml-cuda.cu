@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -3481,6 +3483,10 @@ static bool ggml_cuda_graph_capture_fits(ggml_backend_cuda_context * cuda_ctx, g
     return fits;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // destroys the executables of a graph, the next evaluation starts from the warmup again
 static void ggml_cuda_graph_drop(ggml_cuda_graph * graph) {
     for (ggml_cuda_graph_instance & inst : graph->instances) {
@@ -3527,6 +3533,7 @@ static bool ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, co
     }
     return ok;
 }
+// SPDX-SnippetEnd
 
 static bool ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_graph * graph, ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph) {
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
