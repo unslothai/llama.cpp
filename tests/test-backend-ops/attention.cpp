@@ -3228,13 +3228,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // FP8 cache, dense cache layout, long prefill over the dequant-KV path
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {8, 1}, 8192, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 2, 1, 3}, false));
 
-    // Only the kernels of AMD cards that sum in FP32. The matrix kernel with Q heads grouped per K/V head has one FP16 sum (most head sizes on RDNA3 and RDNA4).
+    // Only the kernels of AMD cards that sum in FP32.
     if (ggml_backend_reg_by_name("ROCm")) {
         for (int64_t hs : { 64, 72, 128, 256 }) {
             test_cases.emplace_back(new test_flash_attn_ext_large_sum(hs, 1, 512));
         }
         test_cases.emplace_back(new test_flash_attn_ext_large_sum(512, 8, 64));
         test_cases.emplace_back(new test_flash_attn_ext_large_sum(512, 8, 64, GGML_TYPE_Q8_0));
+        // the matrix kernel of RDNA3 and RDNA4: 4 and 3 Q heads per K/V head
+        for (int64_t hs : { 64, 128, 256 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_large_sum(hs, 4, 512));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_large_sum(128, 3, 512, GGML_TYPE_Q8_0));
     }
 
     for (int hs : {32, 64, 96, 128, 192, 256, 512}) {
