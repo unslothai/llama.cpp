@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-lm-batch-cap.h"
 #include "llama-lm-lend-size.h"
@@ -2368,6 +2370,10 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
     return nullptr;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // A layer-major n_batch raise above the default window (LLAMA_MOE_LAYER_MAJOR_BATCH, a -b above 4096) grows the device buffers
 // that hold one row per batch token and are allocated after the fit placed the MoE cache: the DFlash target features
 // (n_layers x n_embd floats per token) and the MTP h_nextn rows (n_embd_out floats). The fit did not price them, so the cache
@@ -2410,6 +2416,7 @@ void llama_context::lm_batch_cap(size_t row_bytes, size_t rows_extra, ggml_backe
         h_nextn_dev_alloc();
     }
 }
+// SPDX-SnippetEnd
 
 void llama_context::layer_inp_dev_alloc() {
     synchronize();
@@ -4486,6 +4493,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 }
             }
         }
+        // SPDX-SnippetBegin
+        // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+        // SPDX-License-Identifier: AGPL-3.0-only
+        // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
         // still smaller than the largest group the batch allows: the MoE cache lends slots for the prompt (LLAMA_MOE_PROMPT_LEND),
         // sized to that group's need in the mode the choice below takes for it; the memory comes back before decode
         if (lm_prompt_lend && moe_cache && moe_cache->prompt_lendable()) {
@@ -4532,6 +4543,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 }
             }
         }
+        // SPDX-SnippetEnd
         // sync mode with the routed union never copies more than the ubatches one by one: two members suffice;
         // whole sync copies (no union) move about the bytes of two routed copies, so they need three or more
         const int k_sync_min = lm_union_ok ? 2 : 3;
@@ -5400,6 +5412,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 return run_range(a, b);
             }
         }
+        // SPDX-SnippetBegin
+        // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+        // SPDX-License-Identifier: AGPL-3.0-only
+        // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
         // the scheduler measured the real growth of this graph: with prompt loans on, borrow what is missing once per group and
         // compute the range in one graph (the guard's estimate is low before the first group has grown the compute buffers,
         // and splitting copies the routed union once per piece); the growth is learned as on a split
@@ -5446,6 +5462,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 }
             }
         }
+        // SPDX-SnippetEnd
         lm_n_split++;
         if (lm_guarded && b - a >= 2 && lm_buf_seen > 0 && buf_before >= lm_buf_seen) {
             if (!lm_lend) {
