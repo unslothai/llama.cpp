@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-grammar.h"
 
 #include "llama-impl.h"
@@ -1682,6 +1684,10 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
     return new llama_grammar(grammar);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // A complete ASCII lead must match at least one live character terminal. A token
 // rule can accept by ID regardless of that byte, so keep the full matcher then.
 // On by default, LLAMA_GRAMMAR_ASCII_MASK=0 disables it.
@@ -1716,6 +1722,7 @@ static bool llama_grammar_ascii_mask(const llama_grammar & grammar, bool (&allow
     }
     return rejected >= 16;
 }
+// SPDX-SnippetEnd
 
 void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
     GGML_ASSERT(grammar.vocab != nullptr);
