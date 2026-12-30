@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "ggml-cpp.h"
@@ -2578,6 +2580,10 @@ static void test_sched_keeps_plans() {
 #endif
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // a short step does not lie in the wide plan of a whole ubatch: it gets a plan of its own size, once, and both are kept (GGML_ALLOC_PLANS_COMPACT)
 static void test_sched_compact_plans() {
     const char * names[3] = { "GGML_ALLOC_PLANS", "GGML_ALLOC_PLANS_COMPACT", "GGML_ALLOC_PLANS_COMPACT_GROW" };
@@ -2685,6 +2691,7 @@ static void test_sched_compact_plans() {
         set(names[i], before[i].c_str());
     }
 }
+// SPDX-SnippetEnd
 
 // a plan that was too small for the graph must not stay the base of the next plan once another kept plan fitted: the next reserve can be for another graph
 static void test_kept_plans_base_is_dropped() {
@@ -2771,6 +2778,10 @@ static void test_kept_plans_same_sources() {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // another allocator of the shared buffers gives them back and takes smaller ones. A kept plan that was used before must not be used again
 // without a look at them, also when the plans are paused (prompts read in layer groups) or no longer kept
 static void test_kept_plans_end_with_smaller_buffers() {
@@ -2857,6 +2868,7 @@ static void test_kept_plans_left_over_base() {
     step(16, 4, true, false, true);                    // another graph
     GGML_ASSERT(!step(64, 4, true, true, false));      // got the room of 16, not of 64
 }
+// SPDX-SnippetEnd
 
 // the plan of a graph must not be used for another one that has as many nodes and fits its sizes. As with text and picture ubatches: both
 // have the embeddings of the tokens and those of the picture, the layers read one of them, and a copy of the token embeddings is always made.
@@ -2946,6 +2958,10 @@ static void test_plan_in_place_of_a_smaller_source() {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the plan writes a product over its first source. In the next graph the second source is the first number of the first one
 static void test_plan_in_place_of_a_source_read_twice() {
     for (int n_bufs : { 1, 2 }) {
@@ -2976,6 +2992,7 @@ static void test_plan_in_place_of_a_source_read_twice() {
         }
     }
 }
+// SPDX-SnippetEnd
 
 // a larger input than the one that had its place in the plan. It is read where the plan had a large source, so its size must be compared at its own place
 static void test_plan_larger_input() {
