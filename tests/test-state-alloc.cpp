@@ -38,20 +38,34 @@ static void fill_and_check(size_t size, uint8_t v) {
 }
 
 // /proc/buddyinfo cannot be read, as in many containers: nobody knows if there are free huge pages, and a search for one can take seconds. So a new buffer
-// does not ask for them, whatever memory is free, and its small pages are made before the copy. An own process, the choice is made once
-static int test_hidden_buddyinfo() {
+// does not ask for them, whatever memory is free, and its small pages are made before the copy. The same where one memory node has no free huge pages, however
+// many another one has ("node"), and where they are gone when the server goes on with a buffer ("gone"). An own process each, the choice is made once
+static int test_no_huge_pages(const std::string & mode) {
 #if defined(__linux__)
-    setenv("LLAMA_STATE_BUDDYINFO", "/nonexistent/buddyinfo", 1);
+    const std::string node = "test-state-alloc-" + mode + "-buddyinfo.txt";
+    const auto free_huge = [&](int n0, int n1) {
+        std::ofstream(node) << "Node 0, zone   Normal   9 0 0 0 0 0 0 0 0 0 " << n0 << "\nNode 1, zone   Normal   9 0 0 0 0 0 0 0 0 0 " << n1 << std::endl;
+    };
+    free_huge(mode == "gone" ? 100000 : 0, 100000);
+    setenv("LLAMA_STATE_BUDDYINFO", mode == "hidden" ? "/nonexistent/buddyinfo" : node.c_str(), 1);
     for (const char * name : { "LLAMA_STATE_POPULATE", "LLAMA_STATE_HUGEPAGE", "LLAMA_STATE_POOL_MIB" }) {
         unsetenv(name);
     }
-    std::ofstream("test-state-alloc-hidden.txt") << "always defer defer+madvise [madvise] never" << std::endl;
-    setenv("LLAMA_STATE_THP_DEFRAG", "test-state-alloc-hidden.txt", 1); // a request for a huge page may search for one
+    const std::string thp = "test-state-alloc-" + mode + ".txt";
+    std::ofstream(thp) << "always defer defer+madvise [madvise] never" << std::endl;
+    setenv("LLAMA_STATE_THP_DEFRAG", thp.c_str(), 1); // a request for a huge page may search for one
     const size_t size = size_t(72) << 20;
+    if (mode == "gone") {
+        const bool begun = common_state_prepare({ size }, size_t(1) << 30);
+        assert(begun);
+        free_huge(0, 100000);
+    }
     void * ptr = common_state_alloc(size);
-    std::remove("test-state-alloc-hidden.txt");
+    std::remove(thp.c_str());
+    std::remove(node.c_str());
 
-    // the mapping that begins at the buffer or holds its first byte
+    // the mapping that holds the last byte: "gone" has its first 8 MiB in huge pages
+    const uintptr_t last = (uintptr_t) ptr + size - 1;
     std::ifstream f("/proc/self/smaps");
     std::string line;
     std::string flags;
@@ -62,7 +76,7 @@ static int test_hidden_buddyinfo() {
         unsigned long long beg = 0;
         unsigned long long end = 0;
         if (sscanf(line.c_str(), "%llx-%llx ", &beg, &end) == 2) {
-            is_here = beg <= (uintptr_t) ptr && (uintptr_t) ptr < end;
+            is_here = beg <= last && last < end;
         } else if (is_here && line.rfind("Rss:", 0) == 0) {
             rss = strtoull(line.c_str() + 4, nullptr, 10) << 10;
         } else if (is_here && line.rfind("AnonHugePages:", 0) == 0) {
@@ -71,12 +85,12 @@ static int test_hidden_buddyinfo() {
             flags = line + " ";
         }
     }
-    printf("buddyinfo hidden: %.0f MiB there, %.0f of it in huge pages, %s\n", rss / 1024.0 / 1024.0, huge / 1024.0 / 1024.0, flags.c_str());
+    printf("%s: %.0f MiB there, %.0f of it in huge pages, %s\n", mode.c_str(), rss / 1024.0 / 1024.0, huge / 1024.0 / 1024.0, flags.c_str());
     if (!flags.empty()) {
         assert(flags.find(" hg ") == std::string::npos);
         void * one = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (one != MAP_FAILED && madvise(one, 4096, 23) == 0) { // MADV_POPULATE_WRITE, the kernel knows it since 5.14
-            assert(rss >= size);
+            assert(rss >= size - (mode == "gone" ? size_t(8) << 20 : 0));
         }
     }
     memset(ptr, 1, size);
@@ -219,8 +233,8 @@ int main(int argc, char ** argv) {
     if (argc > 1 && (std::string(argv[1]) == "rest" || std::string(argv[1]) == "unasked")) {
         return test_left_to_the_copy(argv[1]);
     }
-    if (argc > 1 && std::string(argv[1]) == "hidden") {
-        return test_hidden_buddyinfo();
+    if (argc > 1 && (std::string(argv[1]) == "hidden" || std::string(argv[1]) == "node" || std::string(argv[1]) == "gone")) {
+        return test_no_huge_pages(argv[1]);
     }
     const size_t mib = size_t(1) << 20;
     std::vector<size_t> sizes = { 1, 4096, 4*mib - 1, 4*mib, 4*mib + 1, 6*mib, 18*mib - 1, 18*mib, 18*mib + 1, 34*mib, 35*mib + 7, 66*mib, 67*mib, 73*mib + 12345, 130*mib + 1 };

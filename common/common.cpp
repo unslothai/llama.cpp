@@ -4002,14 +4002,15 @@ static int common_state_populate_threads() {
 }
 
 // bytes free in blocks of 2 MiB or more, i.e. huge pages the kernel can hand out without reclaim or compaction
-// SIZE_MAX if /proc/buddyinfo cannot be read (containers often deny it)
+// Of the memory node that has the least: a thread takes memory from the node of its processor first, and the kernel compacts that node before it asks
+// another one. LLAMA_STATE_HUGE_STALL=0: the sum of all nodes. SIZE_MAX if /proc/buddyinfo cannot be read (containers often deny it)
 static size_t common_state_free_huge_bytes() {
     std::ifstream f(common_state_buddyinfo_path());
     std::string line;
     if (!f || f.peek() == std::ifstream::traits_type::eof()) {
         return SIZE_MAX;
     }
-    size_t total = 0;
+    std::map<int, size_t> nodes;
     while (std::getline(f, line)) {
         // "Node 0, zone   Normal   <count of order 0> <order 1> ..."
         const size_t z = line.find("zone");
@@ -4019,6 +4020,9 @@ static size_t common_state_free_huge_bytes() {
         std::istringstream is(line.substr(z + 4));
         std::string zone;
         is >> zone;
+        int node = 0;
+        sscanf(line.c_str(), "Node %d", &node);
+        size_t & total = nodes[common_state_stall_rule() ? node : 0];
         size_t count = 0;
         for (int order = 0; is >> count; ++order) {
             if (order >= 9) {
@@ -4026,7 +4030,11 @@ static size_t common_state_free_huge_bytes() {
             }
         }
     }
-    return total;
+    size_t res = nodes.empty() ? 0 : SIZE_MAX;
+    for (const auto & [node, total] : nodes) {
+        res = std::min(res, total);
+    }
+    return res;
 }
 
 // a line of /proc/meminfo in bytes, e.g. "MemAvailable:", SIZE_MAX if it cannot be read
@@ -4180,6 +4188,15 @@ static bool common_state_fault_huge(void * ptr, size_t size, size_t n) {
         }
     }
     return true;
+}
+
+// a buffer that was begun with huge pages gets the rest as small pages, if there are not enough free ones any more
+static bool common_state_still_huge(void * ptr, size_t size) {
+    if (!common_state_stall_rule() || common_state_advise_huge(size)) {
+        return true;
+    }
+    madvise(ptr, size, MADV_NOHUGEPAGE);
+    return false;
 }
 
 // make the pages that are still missing: 4 KiB faults during the copy cost several times the copy. The kernel makes them here in one call per
@@ -4478,7 +4495,8 @@ static void * common_state_alloc_impl(size_t size) {
             pool.bytes += cap;
             lock.unlock();
             // the rest needs the same watch as a new buffer: without it each of its huge pages may wait for a compaction during the copy
-            if (!(huge && common_state_stall_rule() && common_state_thp_defrag_inline() && common_state_fault_huge(ptr + done, cap - done, cap - done))) {
+            if (!(huge && common_state_stall_rule() && common_state_thp_defrag_inline() && common_state_still_huge(ptr + done, cap - done) &&
+                  common_state_fault_huge(ptr + done, cap - done, cap - done))) {
                 common_state_populate_watched(ptr + done, cap - done);
             }
             return ptr;
@@ -4674,7 +4692,7 @@ bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit) {
     const size_t n    = std::min(left, size_t(8) << 20);
     const int64_t t0  = common_state_now_us();
     if (pool.part_huge && common_state_thp_defrag_inline()) {
-        const bool ok = common_state_fault_huge(beg, left, n);
+        const bool ok = common_state_still_huge(beg, left) && common_state_fault_huge(beg, left, n);
         pool.part_huge = ok || !common_state_stall_rule(); // the rest has small pages now
     }
     common_state_populate(beg, n);
