@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "ggml-backend-impl.h"
 #include "ggml.h"
@@ -724,6 +726,10 @@ static bool ggml_gallocr_is_allocated(ggml_gallocr_t galloc, struct ggml_tensor 
         || ggml_gallocr_is_own(galloc, t); // tensor will be allocated by galloc
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // In a NemoChonk layer-major pair the two 320 MiB up products straddle
 // consecutive 816 MiB expert copies. Reuse holes across layers by packing
 // entire lifetimes, largest first, after the usual alias and view decisions.
@@ -828,6 +834,7 @@ static void nc_pack(ggml_gallocr_t ga, const struct nc_plan * plan) {
     alloc->chunks[0]->max_size = peak;
     GGML_LOG_INFO("GGML_ALLOC_NEMO_PAIR: packed %d spans, %.2f -> %.2f MiB\n", plan->count, limit/1048576.0, peak/1048576.0);
 }
+// SPDX-SnippetEnd
 
 // free the extra space at the end if the new tensor is smaller
 static void ggml_gallocr_free_extra_space(ggml_gallocr_t galloc, struct ggml_tensor * node, struct ggml_tensor * parent) {
