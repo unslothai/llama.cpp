@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -1015,6 +1017,10 @@ kernel void kernel_mul_mm_id_tensor_sub(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if defined(GGML_METAL_HAS_OS_26_2) || __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ >= 260200
 // scale and minimum of the two halves of sub-block n (32 weights), and four of its weights: the values of mul_mm_tensor_unpack
 static inline void nax_sub_scale(device const block_q4_K * x, short n, thread float * dl, thread float * ml) {
@@ -1197,6 +1203,7 @@ template [[host_name("kernel_mul_mm_id_nax_q4_K_nr32")]] kernel mul_mm_id_nax_t 
 template [[host_name("kernel_mul_mm_id_nax_q5_K_nr32")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_q5_K, 2>;
 template [[host_name("kernel_mul_mm_id_nax_q6_K_nr32")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_q6_K, 2>;
 #endif
+// SPDX-SnippetEnd
 
 typedef decltype(kernel_mul_mm_id_tensor_sub<block_q4_K>) mul_mm_id_tensor_sub_t;
 
