@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -4106,6 +4108,10 @@ static int64_t common_state_now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // see common_state_set_files
 struct common_state_files {
     std::mutex mutex;
@@ -4194,6 +4200,7 @@ static bool common_state_test_slow() {
     static const bool res = getenv("LLAMA_STATE_TEST_SLOW") != nullptr;
     return res;
 }
+// SPDX-SnippetEnd
 
 // after a slow huge page fault, fresh buffers keep 4 KiB pages for a while
 static std::atomic<int64_t> common_state_thp_backoff_until_us{0};
@@ -4318,6 +4325,10 @@ static void common_state_populate(void * ptr, size_t size) {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // 3 ms for each MiB: small pages take about 0.3 ms, 1 to 3 ms on virtual machines that get their memory from the host first
 static bool common_state_is_slow(int64_t t_us, size_t size) {
     return common_state_test_slow() || t_us > (int64_t) (3000*(size >> 20));
@@ -4438,6 +4449,7 @@ static std::shared_ptr<common_state_fill> common_state_make_pages(char * ptr, si
     common_state_fill::start(fill, std::min<size_t>(n_max, std::max<size_t>(1, size >> 24))); // 16 MiB or more for each
     return fill;
 }
+// SPDX-SnippetEnd
 
 // freed large state buffers are kept for reuse: a server makes new checkpoints of the same size for every prompt, and a
 // buffer that is already faulted in costs neither page faults nor compaction again
