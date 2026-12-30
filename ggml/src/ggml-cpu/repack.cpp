@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #define GGML_COMMON_IMPL_CPP
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
@@ -4707,6 +4709,10 @@ static constexpr bool ggml_repack_mmid_gemm_supported() {
     return (INTER_SIZE == 4 || INTER_SIZE == 8) && PARAM_TYPE == GGML_TYPE_Q8_0;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GEMV-order width-routed Q4_K MUL_MAT_ID (GGML_CPU_REPACK_MMID_Q4K_EXACT=1)
 static bool ggml_repack_mmid_q4k_exact_enabled() {
     static const bool v = [] {
@@ -4757,6 +4763,7 @@ static constexpr bool ggml_repack_mmid_q4k_exact_supported() {
     return false;
 #endif
 }
+// SPDX-SnippetEnd
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
 
@@ -5200,6 +5207,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             }
 
             int64_t ir1 = 0;
+            // SPDX-SnippetBegin
+            // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+            // SPDX-License-Identifier: AGPL-3.0-only
+            // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
             ir1 = ir1_first_gemv; // the rows before it were computed by the width-routed gemm above
             // GGML_CPU_Q4K_ROUTE4 is faster on its own shapes (AVX-512 VNNI builds), so leave those to it
             bool q4k_route4_owns = false;
@@ -5253,6 +5264,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     ir1 = n_gemm;
                 }
             }
+            // SPDX-SnippetEnd
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
             if (std::is_same<BLOC_TYPE, block_q4_K>::value && INTER_SIZE == 8 && NB_COLS == 8 &&
                     PARAM_TYPE == GGML_TYPE_Q8_K && ne11 == 1 && ne12 >= 16 && n_ids == 8 && nr1 >= 4 &&
