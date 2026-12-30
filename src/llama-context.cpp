@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-logits-bsum.h"
 #include "llama-lm-batch-cap.h"
@@ -6773,6 +6775,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, bool sampled_ids, bool
     return n_outputs_max;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 size_t llama_context::output_buf_size(uint32_t * n_allocs) const {
     if (n_allocs) {
         *n_allocs = n_output_allocs;
@@ -6819,6 +6825,7 @@ bool llama_context::output_reserve_sampling(const llm_graph_result * res) {
 
     return true;
 }
+// SPDX-SnippetEnd
 
 bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
     bool extracted = false;
