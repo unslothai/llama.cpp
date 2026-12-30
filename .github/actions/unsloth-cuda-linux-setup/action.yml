@@ -121,9 +121,9 @@ runs:
       continue-on-error: true
       uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
       with:
-        key: cuda-${{ inputs.cuda }}-${{ inputs.arch }}-${{ inputs.profile }}-${{ inputs.tag }}
+        key: cuda-depend-${{ inputs.cuda }}-${{ inputs.arch }}-${{ inputs.profile }}-${{ inputs.tag }}
         restore-keys: |
-          cuda-${{ inputs.cuda }}-${{ inputs.arch }}-${{ inputs.profile }}
+          cuda-depend-${{ inputs.cuda }}-${{ inputs.arch }}-${{ inputs.profile }}
         append-timestamp: false
         variant: ccache
         install: binary
@@ -134,9 +134,9 @@ runs:
       if: steps.ccache.outcome == 'failure'
       uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
       with:
-        key: cuda-${{ inputs.cuda }}-${{ inputs.arch }}-${{ inputs.profile }}-${{ inputs.tag }}
+        key: cuda-depend-${{ inputs.cuda }}-${{ inputs.arch }}-${{ inputs.profile }}-${{ inputs.tag }}
         restore-keys: |
-          cuda-${{ inputs.cuda }}-${{ inputs.arch }}-${{ inputs.profile }}
+          cuda-depend-${{ inputs.cuda }}-${{ inputs.arch }}-${{ inputs.profile }}
         append-timestamp: false
         variant: ccache
         install: binary
@@ -147,11 +147,15 @@ runs:
       shell: bash
       # compiler_check=content: the toolkit is re-extracted every run, so mtime identity misses a
       # byte-identical nvcc. Sloppiness is the documented safe set; level 6 fits more under max_size.
+      # depend_mode: `nvcc -E` preprocesses for the first target arch only, so the preprocessor
+      # fallback can return a stale object after an edit under a later-arch __CUDA_ARCH__ guard that
+      # keeps the line count. The "depend" keys keep older caches, which can hold such entries, out.
       run: |
         ccache --set-config=compiler_check=content
         ccache --set-config=sloppiness=include_file_mtime,include_file_ctime,pch_defines,locale
         ccache --set-config=compression_level=6
-        ccache -p | grep -E "compiler_check|sloppiness|compression|max_size|cache_dir"
+        ccache --set-config=depend_mode=true
+        ccache -p | grep -E "compiler_check|sloppiness|compression|depend_mode|max_size|cache_dir"
         ccache -z
 
     - name: Configure
