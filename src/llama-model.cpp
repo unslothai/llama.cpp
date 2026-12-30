@@ -1264,6 +1264,7 @@ struct llama_model::impl {
     uint64_t n_elements = 0;
 
     size_t n_bytes = 0;
+    size_t n_bytes_cpu_mapped = 0;
 
     std::string desc_str;
 
@@ -1961,6 +1962,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     if (buf == nullptr) {
                         throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
                     }
+                    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        pimpl->n_bytes_cpu_mapped += range.last - range.first;
+                    }
                     bufs.emplace_back(buf);
                 }
             }
@@ -2465,6 +2469,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
         }
     }
     return ret;
+}
+
+size_t llama_model::n_bytes_cpu_mapped() const {
+    return pimpl->n_bytes_cpu_mapped;
 }
 
 uint64_t llama_model::n_elements() const {

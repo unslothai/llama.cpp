@@ -370,6 +370,23 @@ llama_context::llama_context(
     cparams.kv_unified     = params.kv_unified;
     cparams.moe_cache_size = params.moe_cache_size;
 
+    // op offload uploads the host weights of every large batch to the device: when the mapped CPU weights are larger
+    // than the RAM, each upload pages them in from disk again and prompt processing stalls, the CPU path is far faster
+    if (cparams.op_offload && !model.devices.empty()) {
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        size_t ram_free  = 0;
+        size_t ram_total = 0;
+        if (cpu_dev) {
+            ggml_backend_dev_memory(cpu_dev, &ram_free, &ram_total);
+        }
+        const size_t n_mapped = model.n_bytes_cpu_mapped();
+        if (ram_total > 0 && n_mapped > ram_total) {
+            LLAMA_LOG_WARN("%s: %.2f GiB of CPU weights are mapped from the model file, more than the %.2f GiB of RAM, "
+                    "disabling op offload\n", __func__, n_mapped / 1024.0 / 1024.0 / 1024.0, ram_total / 1024.0 / 1024.0 / 1024.0);
+            cparams.op_offload = false;
+        }
+    }
+
     // initialized later
     cparams.pipeline_parallel = false;
     cparams.training = false;
