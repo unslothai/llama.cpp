@@ -13,7 +13,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-PORTED = ("PolyStrata", "Strata", "chonk.cpp", "llama-cpp-rdna-boosts")   # MIT code in the pins
+SYNC = json.loads((HERE / "upstream-sync.json").read_text(encoding="utf-8"))
+PORTED = ("DeepSeek-V4.1", "PolyStrata", "Strata", "chonk.cpp", "glimmer-turbo", "llama-cpp-rdna-boosts", "llama.cpp-LXD-8", "llama.cpp-potto007", "mlx")   # MIT code in the pins
+SUPPORTED = {"exllamav3": "MIT License", "pytorch": "From PyTorch:", "sglang": "Apache License", "transformers": "Apache License",
+             "vllm": "Apache License"}   # projects that Unsloth supports or is built on
 FILES = ("COPYING", "NOTICE", "AGENTS.md", "CLAUDE.md", "licenses/README.md", "licenses/LICENSE-Unsloth-AGPL-3.0",
          *(f"licenses/LICENSE-{p}" for p in PORTED))
 AGPL = "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"  # https://www.gnu.org/licenses/agpl-3.0.txt
@@ -40,8 +43,20 @@ class Master(unittest.TestCase):
     def test_licenses_of_ported_code(self):
         for p in PORTED:
             text = read(ROOT / "licenses" / f"LICENSE-{p}").decode()
-            self.assertRegex(text, r"Copyright \(c\) 2026 \S+", p)
+            self.assertRegex(text, r"Copyright (\(c\)|\u00a9) 20\d\d\S* \S+", p)
             self.assertIn("Permission is hereby granted, free of charge", text, p)
+
+    def test_licenses_of_supported_projects(self):
+        files = [f"licenses/LICENSE-{p}" for p in (*SUPPORTED, "llama.cpp")] + ["licenses/NOTICE-pytorch"]
+        self.assertEqual(sorted(SYNC["master_only_ok"]), sorted(files))
+        self.assertFalse(set(files) & {*SYNC["added_ok"]})
+        for p, name in SUPPORTED.items():
+            self.assertIn(name, read(ROOT / "licenses" / f"LICENSE-{p}").decode(), p)
+        self.assertEqual(read(ROOT / "licenses/LICENSE-llama.cpp"), read(ROOT / "LICENSE"))
+
+    def test_every_file_is_in_one_list(self):
+        named = {f for f in (*SYNC["added_ok"], *SYNC["master_only_ok"]) if f.startswith("licenses/") and f != "licenses/README.md"}
+        self.assertEqual(named | {"licenses/LICENSE-jsonhpp"}, {f"licenses/{f.name}" for f in (ROOT / "licenses").glob("*-*")})
 
 
 class Add(unittest.TestCase):
@@ -76,7 +91,7 @@ class Delta(unittest.TestCase):
     def test_master_as_it_is(self):
         lines = read(HERE / "readme-footer.md").count(b"\n")
         rc, out = self.run_it(("COPYING", "added", 661, 0), ("NOTICE", "added", 9, 0), ("AGENTS.md", "modified", 9, 251), ("CLAUDE.md", "added", 9, 0),
-                              ("CODEOWNERS", "removed", 0, 9), ("README.md", "modified", lines, 0), ("licenses/README.md", "added", 9, 0), ("licenses/LICENSE-Strata", "added", 9, 0),
+                              ("CODEOWNERS", "removed", 0, 9), ("README.md", "modified", lines, 0), ("licenses/README.md", "added", 9, 0), ("licenses/LICENSE-Strata", "added", 9, 0), ("licenses/LICENSE-vllm", "added", 9, 0),
                               (".github/workflows/x.yml", "removed", 0, 9), ("scripts/unsloth/a.py", "added", 1, 0))
         self.assertEqual(rc, 0, out)
 

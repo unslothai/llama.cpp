@@ -4,7 +4,7 @@
 """Check that master differs from its upstream sync point only in .github/, scripts/unsloth/ and the paths upstream-sync.json names.
 
 Reads the answer of GitHub's compare API (sync point...master) on stdin, run in a checkout of master.
-upstream-sync.json: removed_ok = may be deleted, added_ok = may be new, replaced_ok = the text is ours, footer_ok = upstream's file with
+upstream-sync.json: removed_ok = may be deleted, added_ok and master_only_ok = may be new, replaced_ok = the text is ours, footer_ok = upstream's file with
 the named text appended at its end and no other change.
 """
 from __future__ import annotations
@@ -25,7 +25,7 @@ def allowed(f: dict, cfg: dict, root: Path) -> bool:
         text = (root / footer).read_bytes()
         return status == "modified" and f["deletions"] == 0 and f["additions"] == text.count(b"\n") and (root / name).read_bytes().endswith(text)
     return (status == "removed" and name in cfg.get("removed_ok", [])
-            or status == "added" and name in cfg.get("added_ok", [])
+            or status == "added" and name in [*cfg.get("added_ok", []), *cfg.get("master_only_ok", [])]
             or status in ("added", "modified") and name in cfg.get("replaced_ok", []))
 
 
