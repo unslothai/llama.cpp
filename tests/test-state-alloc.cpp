@@ -173,6 +173,8 @@ static int test_files() {
     setenv("LLAMA_STATE_TEST_SLOW", "1", 1);
     setenv("LLAMA_STATE_BUDDYINFO", "/nonexistent/buddyinfo", 1);
     setenv("LLAMA_STATE_POPULATE", "0", 1);
+    std::ofstream("test-state-alloc-files-thp.txt") << "always defer defer+madvise [madvise] never" << std::endl;
+    setenv("LLAMA_STATE_THP_DEFRAG", "test-state-alloc-files-thp.txt", 1); // the new buffer asks for huge pages first, whatever this system is set to
     posix_fadvise(fds[0], 0, 0, POSIX_FADV_DONTNEED);
     const bool can_drop = n_cached(fds[0]) == 0; // not on a tmpfs
     { std::ifstream f(names[0], std::ios::binary); std::string all(size, 0); f.read(&all[0], size); }
@@ -199,6 +201,7 @@ static int test_files() {
         std::remove(names[i].c_str());
     }
     std::remove("test-state-alloc-files.txt");
+    std::remove("test-state-alloc-files-thp.txt");
 #endif
     return 0;
 }

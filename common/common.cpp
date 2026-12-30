@@ -4131,6 +4131,12 @@ static void common_state_make_room(size_t size) {
     }
 }
 
+// LLAMA_STATE_TEST_SLOW: all new memory counts as slow, for tests
+static bool common_state_test_slow() {
+    static const bool res = getenv("LLAMA_STATE_TEST_SLOW") != nullptr;
+    return res;
+}
+
 // after a slow huge page fault, fresh buffers keep 4 KiB pages for a while
 static std::atomic<int64_t> common_state_thp_backoff_until_us{0};
 
@@ -4164,7 +4170,7 @@ static bool common_state_fault_huge(void * ptr, size_t size, size_t n) {
     for (size_t off = 0; off < n; off += step) {
         const int64_t t0 = common_state_now_us();
         static_cast<volatile char *>(ptr)[off] = 0;
-        if (common_state_now_us() - t0 > 1000) {
+        if (common_state_now_us() - t0 > 1000 || common_state_test_slow()) {
             if (off + step < size) {
                 madvise(static_cast<char *>(ptr) + off + step, size - off - step, MADV_NOHUGEPAGE);
             }
@@ -4211,8 +4217,7 @@ static void common_state_populate(void * ptr, size_t size) {
 
 // 3 ms for each MiB: small pages take about 0.3 ms, 1 to 3 ms on virtual machines that get their memory from the host first
 static bool common_state_is_slow(int64_t t_us, size_t size) {
-    static const bool is_test = getenv("LLAMA_STATE_TEST_SLOW") != nullptr; // all of it is slow, for tests
-    return is_test || t_us > (int64_t) (3000*(size >> 20));
+    return common_state_test_slow() || t_us > (int64_t) (3000*(size >> 20));
 }
 
 // the same step by step, so that slow memory is seen before the copy
