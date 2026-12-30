@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #define _CRT_SECURE_NO_DEPRECATE // Disables "unsafe" warnings on Windows
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
@@ -649,6 +651,10 @@ static struct ggml_state g_state = {0};
 // without the switch
 static int ggml_cpu_shared_mode = 0;
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #define GGML_CPU_SHARED_FLAG 0x8000U // in ggml_threadpool.n_graph, above the number of threads: the threads of this graph sleep, see ggml_barrier
 
 #define GGML_CPU_SHARED_SPIN_US     20       // sleep after waiting for so long
@@ -721,6 +727,7 @@ static void ggml_cpu_shared_init(void) {
     }
     ggml_cpu_shared_mode = mode;
 }
+// SPDX-SnippetEnd
 
 static inline int64_t ggml_cpu_shared_now(void) {
     struct timespec ts;
@@ -728,6 +735,10 @@ static inline int64_t ggml_cpu_shared_now(void) {
     return (int64_t) ts.tv_sec*1000000 + ts.tv_nsec/1000;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static inline bool ggml_cpu_shared_is(void) {
     return ggml_cpu_shared_mode == 2 || atomic_load_explicit(&ggml_cpu_shared_state, memory_order_relaxed) == GGML_CPU_SHARED_ASLEEP;
 }
@@ -889,6 +900,7 @@ static void ggml_cpu_shared_end(const struct ggml_cpu_shared_run * run) {
 }
 
 // waits until the last thread has entered the barrier
+// SPDX-SnippetEnd
 static void ggml_barrier_shared_wait(struct ggml_threadpool * tp, int n_passed) {
     int64_t t_begin = 0;
     for (uint32_t i = 1; atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed; i++) {
