@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -2584,6 +2586,10 @@ static int32_t llama_draft_head_extra_rows() {
     return k;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // LLAMA_MTP_DRAFT_HEAD_TYPE=q2_k, q3_k, q4_0, ... (default: the type of the output matrix): the copy of the restricted draft head gets
 // this type, so that a draft reads fewer bytes, and the best LLAMA_MTP_DRAFT_HEAD_AGAIN tokens (default 64) get their logits from the
 // rows of the output matrix itself. Only the drafter reads it
@@ -2643,6 +2649,7 @@ static void llama_requantize_rows(ggml_type src_type, const uint8_t * src, ggml_
         t.join();
     }
 }
+// SPDX-SnippetEnd
 
 static std::mutex & llama_draft_head_mutex() {
     static std::mutex mtx;

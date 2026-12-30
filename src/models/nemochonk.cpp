@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 #include "llama-kv-resident-dsa.h"
 #include "llama-memory-hybrid-idx.h"
@@ -21,6 +23,10 @@ static int nemochonk_mtp_share_mode() {
     return mode;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // where the output matrix of the model that was loaded last is, for the MTP file that is loaded after it (also with --fit, which measures both)
 struct nemochonk_output_place {
     std::mutex  mutex;
@@ -56,6 +62,7 @@ static bool nemochonk_same_output(const std::string & path, size_t offs, const g
     }
     return cmp.same;
 }
+// SPDX-SnippetEnd
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
