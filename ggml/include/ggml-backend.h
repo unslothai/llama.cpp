@@ -433,6 +433,16 @@ extern "C" {
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
 
+    // prepare ahead: the next graph is planned and queued while the device still computes the last one (default off). Only where it is safe: one device,
+    // no pipeline parallelism, no weights copied during the graph, all inputs from the user in host memory; otherwise as before.
+    // the user calls ggml_backend_sched_inputs_wait before writing the inputs of a graph
+    GGML_API void                 ggml_backend_sched_set_prepare_ahead(ggml_backend_sched_t sched, bool enable);
+    // waits until the inputs in host memory of the last graph were read (all work of the scheduler if they are in device memory)
+    GGML_API void                 ggml_backend_sched_inputs_wait(ggml_backend_sched_t sched);
+    // orders the work queued from now on after the work of other, a scheduler that shares the compute buffers: on the device if both prepare ahead,
+    // otherwise it waits for other
+    GGML_API void                 ggml_backend_sched_follow(ggml_backend_sched_t sched, ggml_backend_sched_t other);
+
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.
     // This in effect deallocates all tensors that were previously allocated and leaves them with dangling pointers.
     // The correct way to use this API is to discard the deallocated tensors and create new ones.

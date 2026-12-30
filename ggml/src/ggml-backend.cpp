@@ -21,6 +21,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
+#include <cinttypes>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1430,6 +1432,19 @@ struct ggml_backend_sched {
 
     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
     bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
+
+    // see ggml_backend_sched_set_prepare_ahead
+    bool                 ahead;
+    int                  ahead_backend;     // the device backend, -1 if this scheduler cannot prepare ahead
+    ggml_backend_event_t ahead_inputs;      // recorded after the last reads of host inputs
+    ggml_backend_event_t ahead_done;        // for ggml_backend_sched_follow
+    bool                 ahead_pending;     // host inputs may still be read, ahead_inputs tells when they were
+    // both are set when a graph is split: its tensors may be gone when the next one is prepared
+    bool                 ahead_dev_input;   // the last graph has an input from the user in device memory
+    bool                 ahead_weights;     // the last graph copies weights from host memory while it runs
+    int64_t              n_ahead;           // graphs planned and graphs queued without a wait for the device
+    int64_t              n_ahead_queued;
+
     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
@@ -2053,6 +2068,22 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         GGML_ASSERT(*cur_backend_id != -1);
     }
 
+    // prepare ahead: an input that the user writes in device memory
+    sched->ahead_dev_input = false;
+    if (sched->ahead) {
+        const auto on_device = [&](struct ggml_tensor * t) {
+            const int b = tensor_backend_id(t);
+            return (t->flags & GGML_TENSOR_FLAG_INPUT) && t->view_src == NULL &&
+                (t->buffer != NULL ? !ggml_backend_buffer_is_host(t->buffer) : b >= 0 && !ggml_backend_buft_is_host(sched->bufts[b]));
+        };
+        for (int i = 0; i < graph->n_leafs && !sched->ahead_dev_input; i++) {
+            sched->ahead_dev_input = on_device(graph->leafs[i]);
+        }
+        for (int i = 0; i < graph->n_nodes && !sched->ahead_dev_input; i++) {
+            sched->ahead_dev_input = on_device(graph->nodes[i]);
+        }
+    }
+
     // the split inputs of this graph go into the context, the passes above do not use it
     ggml_backend_sched_init_context(sched, graph);
 
@@ -2484,6 +2515,15 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             }
         }
     }
+
+    if (sched->ahead) {
+        sched->ahead_weights = false;
+        for (int i = 0; i < sched->n_splits && !sched->ahead_weights; i++) {
+            for (int j = 0; j < sched->splits[i].n_inputs && !sched->ahead_weights; j++) {
+                sched->ahead_weights = ggml_backend_sched_is_host_weight(sched->splits[i].inputs[j].tensor);
+            }
+        }
+    }
 }
 
 static bool ggml_backend_sched_prefetch_drop_low_headroom(ggml_backend_sched_t sched);
@@ -2533,6 +2573,27 @@ static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
 
 extern "C" { GGML_API bool ggml_gallocr_is_other_graph(ggml_gallocr_t galloc); } // ggml-alloc.c
 
+// whether the current graph may be planned and queued while the device still computes, see ggml_backend_sched_set_prepare_ahead
+static bool ggml_backend_sched_ahead_ok(ggml_backend_sched_t sched) {
+    if (!sched->ahead || sched->ahead_backend < 0 || sched->ahead_dev_input || sched->ahead_weights || sched->pf_active || sched->expert_pending || sched->callback_eval != NULL) {
+        return false;
+    }
+    if (sched->pf[sched->ahead_backend].arena != NULL || ggml_gallocr_has_reset(sched->galloc)) {
+        return false;
+    }
+    return true;
+}
+
+// a later split on the host may write where the queued copies still read
+static bool ggml_backend_sched_host_split_after(ggml_backend_sched_t sched, int split_id) {
+    for (int i = split_id + 1; i < sched->n_splits; i++) {
+        if (sched->splits[i].backend_id != sched->ahead_backend) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     // like ggml_backend_sched_reserve: a staging arena allocated for this graph must leave the headroom, also when the graph fits the current buffers
     if (sched->pf_check) {
@@ -2558,10 +2619,15 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         }
     }
 
+    // the user writes the inputs of this graph next
+    ggml_backend_sched_inputs_wait(sched);
+    const bool ahead = ggml_backend_sched_ahead_ok(sched);
+    sched->n_ahead += ahead;
+
     const bool keep_plans = ggml_gallocr_keeps_plans(sched->galloc);
     bool moved = false;
     if (keep_plans && ggml_gallocr_use_plan(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, &moved)) {
-        if (moved) {
+        if (moved && !ahead) {
             // the split inputs are at other addresses than those of the last graph
             for (int i = 0; i < sched->n_backends; i++) {
                 ggml_backend_synchronize(sched->backends[i]);
@@ -2589,8 +2655,18 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
         // the re-allocation may cause the split inputs to be moved to a different address
         // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
-        for (int i = 0; i < sched->n_backends; i++) {
-            ggml_backend_synchronize(sched->backends[i]);
+        // when preparing ahead the new graph runs after the last one on the same queue: only a buffer that is replaced has to be idle
+        if (ahead) {
+            ggml_gallocr_set_before_realloc(sched->galloc, [](void * user_data) {
+                ggml_backend_sched_t sched = (ggml_backend_sched_t) user_data;
+                for (int i = 0; i < sched->n_backends; i++) {
+                    ggml_backend_synchronize(sched->backends[i]);
+                }
+            }, sched);
+        } else {
+            for (int i = 0; i < sched->n_backends; i++) {
+                ggml_backend_synchronize(sched->backends[i]);
+            }
         }
 
         const size_t size_prev = shared || keep_plans ? ggml_backend_sched_get_buffers_size(sched) : 0;
@@ -2605,6 +2681,8 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
         }
+
+        ggml_gallocr_set_before_realloc(sched->galloc, NULL, NULL);
 
         if ((shared || keep_plans) && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
             if (shared) {
@@ -3852,7 +3930,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         const bool host_read_pending = ggml_backend_sched_copy_split_inputs(sched, split);
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
-            ggml_backend_synchronize(split_backend);
+            if (split_backend_id == sched->ahead_backend && ggml_backend_sched_ahead_ok(sched) && !ggml_backend_sched_host_split_after(sched, split_id)) {
+                ggml_backend_event_record(sched->ahead_inputs, split_backend);
+                sched->ahead_pending = true;
+                sched->n_ahead_queued++;
+            } else {
+                ggml_backend_synchronize(split_backend);
+            }
         }
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
@@ -4151,6 +4235,14 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     }
     ggml_backend_event_free(sched->expert_start);
     ggml_backend_event_free(sched->expert_done);
+    if (sched->ahead_pending) {
+        ggml_backend_event_synchronize(sched->ahead_inputs);
+    }
+    if (sched->n_ahead > 0) {
+        GGML_LOG_INFO("%s: prepared ahead: %" PRId64 " graphs planned, %" PRId64 " queued without a wait for the device\n", __func__, sched->n_ahead, sched->n_ahead_queued);
+    }
+    ggml_backend_event_free(sched->ahead_inputs);
+    ggml_backend_event_free(sched->ahead_done);
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
@@ -4603,6 +4695,7 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
         ggml_backend_synchronize(sched->backends[i]);
     }
     ggml_backend_sched_prefetch_drain(sched);
+    sched->ahead_pending = false;
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization
         // this ensures that during generation the same copy is used every time,
@@ -4610,6 +4703,83 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
         sched->next_copy = 0;
     }
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+void ggml_backend_sched_set_prepare_ahead(ggml_backend_sched_t sched, bool enable) {
+    GGML_ASSERT(sched);
+    if (sched->ahead == enable) {
+        return;
+    }
+    ggml_backend_sched_inputs_wait(sched);
+    sched->ahead = enable;
+    // unknown until the next graph is split
+    sched->ahead_dev_input = true;
+    sched->ahead_weights   = true;
+    if (!enable || sched->ahead_inputs != NULL) {
+        return;
+    }
+    int gpu = -1;
+    int n_other = 0;
+    for (int b = 0; b < sched->n_backends; b++) {
+        ggml_backend_dev_t dev = sched->backends[b]->device;
+        const bool cpu = dev != NULL && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+        gpu = cpu ? gpu : b;
+        n_other += !cpu;
+    }
+    sched->ahead_backend = -1;
+    if (n_other == 1 && sched->n_copies == 1 && sched->fast_async_host_input[gpu] && sched->backends[gpu]->iface.event_record != NULL &&
+            sched->backends[gpu]->iface.event_wait != NULL && !ggml_backend_buft_is_host(sched->bufts[gpu])) {
+        sched->ahead_inputs = ggml_backend_event_new(sched->backends[gpu]->device);
+        sched->ahead_done   = ggml_backend_event_new(sched->backends[gpu]->device);
+        if (sched->ahead_inputs != NULL && sched->ahead_done != NULL) {
+            sched->ahead_backend = gpu;
+        }
+    }
+    static std::atomic<bool> logged { false };
+    if (!logged.exchange(true)) {
+        GGML_LOG_INFO("%s: graphs are %s\n", __func__, sched->ahead_backend >= 0 ? "prepared while the device computes the last one" :
+                "not prepared ahead here (one device with events and asynchronous inputs is needed)");
+    }
+}
+
+void ggml_backend_sched_inputs_wait(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    if (sched->ahead && sched->ahead_dev_input) {
+        // the inputs are written past the queue of the device
+        for (int i = 0; i < sched->n_backends; i++) {
+            ggml_backend_synchronize(sched->backends[i]);
+        }
+        sched->ahead_pending = false;
+    }
+    if (sched->ahead_pending) {
+        ggml_backend_event_synchronize(sched->ahead_inputs);
+        sched->ahead_pending = false;
+    }
+}
+
+void ggml_backend_sched_follow(ggml_backend_sched_t sched, ggml_backend_sched_t other) {
+    GGML_ASSERT(sched && other);
+    const int b = sched->ahead_backend;
+    if (!ggml_backend_sched_ahead_ok(sched) || !ggml_backend_sched_ahead_ok(other) || other->ahead_backend != b ||
+            sched->backends[b]->device != other->backends[b]->device) {
+        ggml_backend_sched_synchronize(other);
+        return;
+    }
+    // the host inputs share a buffer too
+    if (other->ahead_pending) {
+        ggml_backend_event_synchronize(other->ahead_inputs);
+        other->ahead_pending = false;
+    }
+    if (sched->backends[b] != other->backends[b]) {
+        ggml_backend_event_record(other->ahead_done, other->backends[b]);
+        ggml_backend_event_wait(sched->backends[b], other->ahead_done);
+    }
+}
+
+// SPDX-SnippetEnd
 
 void ggml_backend_sched_set_compute_callback(ggml_backend_sched_t sched, ggml_backend_sched_compute_callback callback, void * user_data) {
     GGML_ASSERT(sched);

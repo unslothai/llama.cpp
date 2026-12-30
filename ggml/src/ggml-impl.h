@@ -931,6 +931,12 @@ struct ggml_gallocr;
 // true if another allocator uses the compute buffers of galloc, see ggml_gallocr_new_child
 bool ggml_gallocr_buf_pool_shared(struct ggml_gallocr * galloc);
 
+// called once by the next reserve before it frees a buffer (NULL: not called)
+void ggml_gallocr_set_before_realloc(struct ggml_gallocr * galloc, void (*fn)(void * user_data), void * user_data);
+
+// whether an allocated buffer has state that a new graph resets: work queued for the last graph must be done first
+bool ggml_gallocr_has_reset(struct ggml_gallocr * galloc);
+
 #ifdef __cplusplus
 }
 #endif
