@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -2708,6 +2710,10 @@ private:
         return true;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // checkpoint the generated tokens of a completion every N tokens, before the next batch
     // the count stays bounded: past n_ctx_checkpoints / 8 of them, every other one is dropped and the spacing doubles
     // a follow-up request whose history differs from the cache inside the last answer (a sampled token sequence that
@@ -2771,6 +2777,7 @@ private:
 
         SLT_INF(slot, "generation checkpoint at n_tokens = %" PRId64 " took %.2f ms\n", n_tokens, (ggml_time_us() - t_start) / 1000.0);
     }
+    // SPDX-SnippetEnd
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
