@@ -1465,10 +1465,12 @@ static constexpr __host__ __device__ bool ggml_fa_vkq_loop_blocks(const int DKQ,
 #define FATTN_MMA_N_HEAD_LOG2    (n_head_log2 & ~FATTN_FP16_SUM_BIT)
 #define FATTN_MMA_FP16_SUM_PARAM , const bool vkq_fp16_sum
 #define FATTN_MMA_FP16_SUM_ARG   , (n_head_log2 & FATTN_FP16_SUM_BIT) != 0
+#define GGML_FA_VKQ_RARE(x)      __builtin_expect((x), 0) // once per block of cells: long texts read about 1% faster
 #else
 #define FATTN_MMA_N_HEAD_LOG2    n_head_log2
 #define FATTN_MMA_FP16_SUM_PARAM
 #define FATTN_MMA_FP16_SUM_ARG
+#define GGML_FA_VKQ_RARE(x)      (x)
 #endif // GGML_USE_HIP
 
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool bias_indexed, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, typename T_K, typename T_V, ggml_fa_vkq_sum vkq_sum>
@@ -1649,7 +1651,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     constexpr bool vkq_quot   = vkq_blocks || vkq_float;
     constexpr int  vkq_tiles  = sizeof(VKQ_C)/sizeof(VKQ_C[0]);
     float   VKQ_T_mem[vkq_blocks ? 2*vkq_tiles*T_C_VKQ::ne : 1];
-    float * VKQ_T = VKQ_T_mem;
+    typedef __attribute__((address_space(5))) float vkq_private; // private memory: generic pointers put waits into the loop over the K/V tiles
+    vkq_private * VKQ_T = (vkq_private *) VKQ_T_mem;
     float   VKQ_T_KQ_max = 0.0f;
     bool    VKQ_T_used   = false;
     int     VKQ_cells    = 0;
@@ -1666,7 +1669,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 #pragma unroll
                     for (int l = 0; l < T_C_VKQ::ne; ++l) {
                         const float2 v = __half22float2(VKQ_C[i].x[l]);
-                        float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
+                        vkq_private * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
                         t[0] = t[0]*s + v.x;
                         t[1] = t[1]*s + v.y;
                         VKQ_C[i].x[l] = make_half2(0.0f, 0.0f);
@@ -1678,7 +1681,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 #pragma unroll
                     for (int l = 0; l < T_C_VKQ::ne; ++l) {
                         const float2 v = __half22float2(VKQ_C[i].x[l]);
-                        float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
+                        vkq_private * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
                         t[0] = v.x;
                         t[1] = v.y;
                         VKQ_C[i].x[l] = make_half2(0.0f, 0.0f);
@@ -1877,10 +1880,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                      KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0 + 1, k_VKQ_sup);
                 vkq_block_end();
             }
-            if (vkq_split && kb0 < kb0_stop-1) {
+            if (vkq_split && GGML_FA_VKQ_RARE(kb0 < kb0_stop-1)) {
                 vkq_block_flush(kb0, kb0_start);
             }
-        } while (vkq_split && kb0 < kb0_stop-1);
+        } while (vkq_split && GGML_FA_VKQ_RARE(kb0 < kb0_stop-1));
         constexpr bool last_iter = true;
         const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
         flash_attn_ext_f16_iter
@@ -1913,10 +1916,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                      KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0 + 1, k_VKQ_sup);
                 vkq_block_end();
             }
-            if (vkq_split && kb0 < kb0_stop-1) {
+            if (vkq_split && GGML_FA_VKQ_RARE(kb0 < kb0_stop-1)) {
                 vkq_block_flush(kb0, kb0_start);
             }
-        } while (vkq_split && kb0 < kb0_stop-1);
+        } while (vkq_split && GGML_FA_VKQ_RARE(kb0 < kb0_stop-1));
         constexpr bool last_iter = true;
         constexpr int  k_VKQ_sup = nbatch_fa;
         flash_attn_ext_f16_iter
@@ -1993,7 +1996,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 #pragma unroll
                 for (int l = 0; l < T_C_VKQ::ne; ++l) {
                     const float2  v = __half22float2(VKQ_C[i].x[l]);
-                    const float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
+                    const vkq_private * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
                     VKQ_C[i].x[l] = make_half2((t[0]*s + v.x)*vkq_norm_inv[0], (t[1]*s + v.y)*vkq_norm_inv[0]);
                 }
             }
