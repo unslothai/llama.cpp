@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -879,6 +881,10 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     vec_case(ctx, dst);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // Reuse one K/V conversion for each GQA group in turn. Keep room for the ordinary
 // path through 32K even when sizing a longer graph. Fit has no device addresses.
@@ -957,6 +963,7 @@ static void fattn_serial_kv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     }
 }
 #endif
+// SPDX-SnippetEnd
 
 // Best FlashAttention kernel for a specific GPU:
 enum best_fattn_kernel {
