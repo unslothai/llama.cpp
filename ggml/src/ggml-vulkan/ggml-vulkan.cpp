@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-vulkan-common.h"
 
 #include <numeric>
@@ -9431,6 +9433,10 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 struct vk_op_hc_up_pre_push_constants {
     uint32_t n_embd;
     uint32_t K;
@@ -9470,6 +9476,7 @@ static void ggml_vk_hc_up_pre(ggml_backend_vk_context * ctx, vk_context& subctx,
     vk_op_hc_up_pre_push_constants pc = { n_embd, K, K / 4, scale };
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a_buf, b_buf, x_buf, d_buf }, pc, { n_embd, 1, 1 });
 }
+// SPDX-SnippetEnd
 
 void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * residual, const ggml_tensor * post, const ggml_tensor * comb, ggml_tensor * dst, const ggml_tensor * gate_scale_in) {
     VK_LOG_DEBUG("ggml_vk_dsv4_hc_post(" << x << ", " << residual << ", " << post << ", " << comb << ", " << dst << ")");
@@ -17503,6 +17510,10 @@ static bool ggml_vk_can_fuse_unary_mul_pair(const struct ggml_cgraph * cgraph, i
            ggml_vk_can_fuse_unary_mul(cgraph, node_idx, node_idx + 1);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static bool ggml_vk_hc_up_pre_shapes_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * mm, const ggml_tensor * g3, const ggml_tensor * pre, bool scheduling) {
     if (!mm || !g3 || !pre ||
         mm->op != GGML_OP_MUL_MAT || g3->op != GGML_OP_RESHAPE || pre->op != GGML_OP_DSV4_HC_PRE ||
@@ -17578,6 +17589,7 @@ static bool ggml_vk_can_fuse_hc_up_pre(const ggml_backend_vk_context * ctx, cons
     }
     return ggml_vk_hc_up_pre_shapes_ok(ctx, cgraph->nodes[node_idx], cgraph->nodes[node_idx + 1], cgraph->nodes[node_idx + 2], scheduling);
 }
+// SPDX-SnippetEnd
 
 bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx) {
     if (!ggml_can_fuse_subgraph(cgraph, node_idx, hc_post_gate_pattern, { node_idx + 3 }) ||
@@ -19668,6 +19680,10 @@ static void ggml_backend_vk_event_wait(ggml_backend_t backend, ggml_backend_even
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static void ggml_vk_graph_optimize_entry(ggml_backend_t backend, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params) {
     ggml_vk_graph_optimize(backend, graph, params);
 
@@ -19750,6 +19766,7 @@ static void ggml_vk_graph_optimize_entry(ggml_backend_t backend, struct ggml_cgr
         }
     }
 }
+// SPDX-SnippetEnd
 
 static ggml_backend_i ggml_backend_vk_interface = {
     /* .get_name                = */ ggml_backend_vk_name,
