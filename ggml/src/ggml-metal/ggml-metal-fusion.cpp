@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-fusion.h"
 
 #include "ggml-metal-common.h"
@@ -78,6 +80,10 @@ ggml_metal_fusion_id ggml_metal_fusion_get_id(const ggml_metal_fusion * fusion) 
     return fusion->id;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 bool ggml_metal_fusion_graph_is_qwen4exp(const ggml_cgraph * gf) {
     // GGML_METAL_QWEN4EXP_FUSION_DISABLE turns off only the qwen4exp_only fusions below
     static const bool disabled = getenv("GGML_METAL_QWEN4EXP_FUSION_DISABLE") != nullptr;
@@ -124,6 +130,7 @@ bool ggml_metal_fusion_graph_is_qwen4exp(const ggml_cgraph * gf) {
 
     return cache.res;
 }
+// SPDX-SnippetEnd
 
 // ---- helpers -------------------------------------------------------------
 
@@ -272,6 +279,10 @@ static bool ggml_metal_fusion_check_ssm_conv_silu(
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static bool ggml_metal_fusion_check_mul_mv_scale_silu(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -664,6 +675,7 @@ static bool ggml_metal_fusion_check_qsa_topk(
 
     return true;
 }
+// SPDX-SnippetEnd
 
 // ADD x N: each ADD reads the previous ADD as src0, and all addends must share layout and buffer
 static bool ggml_metal_fusion_check_add_chain(
@@ -761,6 +773,10 @@ static bool ggml_metal_fusion_check_gdn_cache(
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static constexpr int64_t GGML_METAL_GDN_STEP_D = 128;
 
 static bool ggml_metal_fusion_is_private_n(const ggml_tensor * t, const ggml_cgraph * gf, int raw_idx, int n_uses) {
@@ -896,7 +912,12 @@ static bool ggml_metal_fusion_check_gdn_conv_step(
 
     return true;
 }
+// SPDX-SnippetEnd
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // nodes = add, softplus, mul, sigmoid (beta), gated_delta_net, cpy, rms_norm, mul, sigmoid (z), mul; one token, S_v = 128
 static bool ggml_metal_fusion_check_gdn_delta_step(
         const ggml_metal_fusion       * fusion,
@@ -1008,6 +1029,7 @@ static bool ggml_metal_fusion_check_gdn_delta_step(
 
     return true;
 }
+// SPDX-SnippetEnd
 
 // MUL + SIN + SQR + MUL + ADD (snake activation)
 static bool ggml_metal_fusion_check_snake(

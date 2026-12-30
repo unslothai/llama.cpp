@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 constant bool FC_norm_use_scale [[function_constant(FC_NORM + 0)]];
@@ -173,6 +175,10 @@ kernel void kernel_rms_norm_fuse_impl(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // kernel_rms_norm_mul_f32_4, then the sigmoid of kernel_unary_impl and the product of kernel_bin_fuse_impl in the store
 kernel void kernel_rms_norm_mul_sigmul_f32_4(
         constant ggml_metal_kargs_norm_sigmul & args,
@@ -226,6 +232,7 @@ kernel void kernel_rms_norm_mul_sigmul_f32_4(
         y[i00] = n * g;
     }
 }
+// SPDX-SnippetEnd
 
 typedef decltype(kernel_rms_norm_fuse_impl<float4, 1>) kernel_rms_norm_fuse_t;
 

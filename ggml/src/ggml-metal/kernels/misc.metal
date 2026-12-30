@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 kernel void kernel_argmax_f32(
@@ -812,6 +814,10 @@ kernel void kernel_dsv4_hc_pre_gated_f32(
     *(device float *) (dst + i0*args.nb_d0 + it*args.nb_d1) = args.scale*result;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // same expressions, threads and reduction order as kernel_dsv4_hc_post_nocomb_f32 + kernel_rms_norm_mul_f32_4
 // FC_dsv4_hcpn_postsig: post[c] = pscale*sigmoid(inject[c]) + pbias, with the expressions of kernel_unary_impl
 constant bool FC_dsv4_hcpn_postsig [[function_constant(FC_DSV4_HC + 1)]];
@@ -877,6 +883,7 @@ kernel void kernel_dsv4_hc_post_rms_norm_mul_f32(
         yy[i00] = (hp[i00]*scale)*f0[i00];
     }
 }
+// SPDX-SnippetEnd
 
 kernel void kernel_dsv4_hc_post_nocomb_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
@@ -1075,6 +1082,10 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 constant bool FC_qsa_topk_has_blocks [[function_constant(FC_QSA_TOPK + 0)]];
 constant bool FC_qsa_topk_has_extra  [[function_constant(FC_QSA_TOPK + 1)]];
 
@@ -1268,3 +1279,4 @@ typedef decltype(kernel_qsa_topk_mask<float>) kernel_qsa_topk_mask_f_t;
 
 template [[host_name("kernel_qsa_topk_mask_f16")]] kernel kernel_qsa_topk_mask_h_t kernel_qsa_topk_mask<half>;
 template [[host_name("kernel_qsa_topk_mask_f32")]] kernel kernel_qsa_topk_mask_f_t kernel_qsa_topk_mask<float>;
+// SPDX-SnippetEnd

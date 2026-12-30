@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #ifndef GGML_METAL_IMPL
 #define GGML_METAL_IMPL
 
@@ -587,6 +589,10 @@ typedef struct {
     int16_t  r3;
 } ggml_metal_kargs_mul_mv;
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 typedef struct {
     float    scale;
     float    bias;
@@ -688,6 +694,7 @@ typedef struct {
     uint64_t nb_o1;
     float    eps;
 } ggml_metal_kargs_gdn_delta_step;
+// SPDX-SnippetEnd
 
 typedef struct {
     int32_t  ne00;

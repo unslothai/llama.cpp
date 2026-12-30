@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-ops.h"
 
 #include "ggml.h"
@@ -1510,6 +1512,10 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static int ggml_metal_op_qsa_topk(ggml_metal_op_t ctx, int idx, int n_fuse) {
     GGML_ASSERT(n_fuse >= 2 && n_fuse <= 5);
 
@@ -1584,6 +1590,7 @@ static int ggml_metal_op_qsa_topk(ggml_metal_op_t ctx, int idx, int n_fuse) {
 
     return n_fuse;
 }
+// SPDX-SnippetEnd
 
 int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
@@ -1703,6 +1710,10 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // sig_post: the SCALE(SIGMOID(inject)) of HC_TAIL_ATTN, or null
 static void ggml_metal_op_encode_hc_post_norm(
         ggml_metal_op_t ctx,
@@ -2019,6 +2030,7 @@ static int ggml_metal_op_gdn_delta_step(ggml_metal_op_t ctx, int idx, int n_fuse
 
     return n_fuse;
 }
+// SPDX-SnippetEnd
 
 int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
@@ -3485,6 +3497,10 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static int ggml_metal_op_mul_mv_scale_silu(ggml_metal_op_t ctx, int idx, int n_fuse) {
     ggml_tensor * mm = ctx->node(idx);
     ggml_tensor * sc = ctx->node(idx + 1);
@@ -3552,6 +3568,7 @@ static int ggml_metal_op_mul_mv_scale_silu(ggml_metal_op_t ctx, int idx, int n_f
 
     return n_fuse;
 }
+// SPDX-SnippetEnd
 
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);

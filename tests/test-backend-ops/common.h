@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // This file declares common test helpers.
@@ -397,6 +399,10 @@ struct test_case {
     ggml_cgraph * gf = nullptr;
     ggml_cgraph * gb = nullptr;
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // tiny signature nodes (test_qwen4exp_sig), independent of the compared outputs
     void add_qwen4exp_signature(ggml_context * ctx, int sig) {
         if (sig == SIG_NONE) {
@@ -440,6 +446,7 @@ struct test_case {
             default:               return "";
         }
     }
+    // SPDX-SnippetEnd
 
     // the group whose file registered this test, set by make_test_cases_eval/perf
     test_group registered_group = TEST_GROUP_COUNT;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 // Q1_0 dot product: dot = d * (2 * Σ(yl[i] where bit=1) - sumy)
@@ -597,6 +599,10 @@ kernel void kernel_mul_mv_q8_0_f32(
     kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // reduction of kernel_mul_mv_q8_0_f32 and epilogue expressions of kernel_unary_impl, so outputs match the unfused kernels
 [[host_name("kernel_mul_mv_q8_0_f32_scale_silu")]]
 kernel void kernel_mul_mv_q8_0_f32_scale_silu(
@@ -695,6 +701,7 @@ kernel void kernel_mul_mv_q8_0_f32_scale_silu(
         }
     }
 }
+// SPDX-SnippetEnd
 
 // mat-vec kernel processing in chunks of float4
 // chpb - chunks per quantization block

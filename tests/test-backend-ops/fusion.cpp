@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -3765,6 +3767,10 @@ struct test_epilogue_alias : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 struct test_mul_mv_scale_silu : public test_case {
     const ggml_type type_a;
     const int64_t m;
@@ -4413,6 +4419,7 @@ struct test_qsa_select : public test_case {
         }
     }
 };
+// SPDX-SnippetEnd
 
 struct test_mul_mat_fusion : public test_case {
     const ggml_type type;
@@ -5632,6 +5639,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_mul_mv_hc_pre(type_a, 2048, 256,  0.25f));
         test_cases.emplace_back(new test_mul_mv_hc_pre(type_a, 64,   512,  0.25f));
@@ -5691,6 +5702,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int sig : {SIG_NONE, SIG_HC_ONLY, SIG_PLAIN_HC_GDN}) {
         test_cases.emplace_back(new test_mul_mv_scale_silu(GGML_TYPE_Q8_0, 260, 8192, 256, 0.25f, sig));
     }
+    // SPDX-SnippetEnd
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

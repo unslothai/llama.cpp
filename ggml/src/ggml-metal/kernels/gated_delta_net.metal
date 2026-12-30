@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 constant short FC_gated_delta_net_ne20 [[function_constant(FC_GATED_DELTA_NET + 0)]];
@@ -325,6 +327,10 @@ template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float4, 4>;
 #endif
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // bit-exact with the replaced kernels: same per-op code, values cross a barrier between ops, same reduction layout
 
 // ggml_metal_log1p of unary.metal, renamed: the kernel sources may be compiled as one library
@@ -644,3 +650,4 @@ template [[host_name("kernel_gdn_delta_step_f32_4")]]  kernel kernel_gdn_delta_s
 template [[host_name("kernel_gdn_delta_step_f32_8")]]  kernel kernel_gdn_delta_step_t kernel_gdn_delta_step_f32_impl<8>;
 template [[host_name("kernel_gdn_delta_step_f32_16")]] kernel kernel_gdn_delta_step_t kernel_gdn_delta_step_f32_impl<16>;
 template [[host_name("kernel_gdn_delta_step_f32_32")]] kernel kernel_gdn_delta_step_t kernel_gdn_delta_step_f32_impl<32>;
+// SPDX-SnippetEnd
