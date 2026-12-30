@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <functional>
 #include <map>
 #include <algorithm>
 #include <filesystem>
@@ -89,6 +90,12 @@ struct common_cpu_params {
 
 int32_t common_cpu_get_num_physical_cores();
 int32_t common_cpu_get_num_math();
+
+#if defined(__linux__)
+// Cores among these logical CPUs that are no efficiency cores, each core once, whether it has hyper-threading or not.
+// root is /sys/devices/system/cpu; is_efficiency gives 1, 0 or -1 (unknown). -1: the topology is not known.
+int32_t common_cpu_count_performance_cores(const std::string & root, const std::vector<int> & cpus, const std::function<int(int)> & is_efficiency);
+#endif
 
 //
 // Common params
