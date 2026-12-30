@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-fastdiv.cuh"
@@ -254,6 +256,10 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_CUDA_DISABLE_CONCAT_FLAT=1 keeps the one-block-per-row kernel for non-contiguous sources
 static bool concat_flat_disabled() {
     static const bool disabled = getenv("GGML_CUDA_DISABLE_CONCAT_FLAT") != nullptr;
@@ -315,6 +321,7 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
 
     dst[i] = *(const T *) x;
 }
+// SPDX-SnippetEnd
 
 template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
