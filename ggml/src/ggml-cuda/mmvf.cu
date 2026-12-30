@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "common-arch.cuh"
 #include "common-context.cuh"
@@ -10,6 +12,10 @@
 #include "convert.cuh"
 
 #if defined(GGML_USE_HIP)
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Flash-Next BF16 HC up, K=320. Each wave replays five 32-lane reductions
 // and the reduction of their lane-zero results in the original lane order.
 static __global__ void mmvf_hc_up_gfx1201(const nv_bfloat16 * x, const float * y, float * dst) {
@@ -46,6 +52,7 @@ static __global__ void mmvf_hc_up_gfx1201(const nv_bfloat16 * x, const float * y
         }
     }
 }
+// SPDX-SnippetEnd
 #endif // defined(GGML_USE_HIP)
 
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
