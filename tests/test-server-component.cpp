@@ -871,6 +871,18 @@ static void test_server_slot_sched_save(testing & t) {
     t.assert_true("other conversation, same system prompt", is_saved(600, 900));
     t.assert_true("other conversation, same start of the user message", is_saved(603, 900));
     t.assert_true("less than half is kept", is_saved(400, 900));
+
+    // more than half goes on in the slot: the save does not take the place of another chat
+    auto only_free_room = [&](size_t n_same) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = make_tokens(n_same, 900, 5000);
+        return sched.select({ slot }, task, {}, &cache).only_free_room;
+    };
+    t.assert_true("more than half is kept: only in free room", only_free_room(600));
+    t.assert_true("less than half is kept: like every save", !only_free_room(400));
+    cache.ckpt_keep = 0;
+    t.assert_true("LLAMA_SERVER_CACHE_KEEP_CKPT=0: like every save", !only_free_room(600));
+    cache.ckpt_keep = 2;
     t.assert_true("next turn", !is_saved(1000, 1200));
     t.assert_true("next turn, the generated tokens are not sent back", !is_saved(800, 1200));
 

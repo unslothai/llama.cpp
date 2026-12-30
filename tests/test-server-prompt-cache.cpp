@@ -250,6 +250,19 @@ static void test_slot_of_short_prompt(testing & t) {
     t.assert_equal("the slot of its chat", 0, run(empty, 2));
 }
 
+// an old version of a chat is only saved if no other chat has to go for it, and a refused one costs the other chat nothing
+static void test_free_room(testing & t) {
+    const auto other = make_prompt(1000, 1, { 20, 20, 20, 20 });
+    const auto edited = make_prompt(1000, 100000, { 20, 20, 20, 20 });
+    for (const size_t limit : { 300, 400 }) {
+        auto cache = make_cache(limit, false, false);
+        cache.ckpt_keep = 2;
+        cache.alloc(other, 100, 0);
+        t.assert_equal("room for both chats with all checkpoints", limit == 400, cache.make_idle_room(edited, 100));
+        t.assert_true("the other chat stays with all its checkpoints", cache.states.size() == 1 && cache.states.front().prompt.checkpoints.size() == 4);
+    }
+}
+
 static void test_keep_next(testing & t) {
     // A: a long agent prompt (state 150), H: a short helper prompt (state 100), limit 200: only one fits
     const auto agent  = make_prompt(1000, 1, {});
@@ -372,6 +385,7 @@ int main(int argc, char ** argv) {
     t.test("ckpt_trim", test_ckpt_trim);
     t.test("ckpt_keep", test_ckpt_keep);
     t.test("slot of a short prompt", test_slot_of_short_prompt);
+    t.test("free room", test_free_room);
     t.test("keep_next", test_keep_next);
     t.test("both",      test_both);
     t.test("env",       test_env);

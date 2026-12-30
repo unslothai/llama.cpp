@@ -1667,7 +1667,8 @@ bool server_slot_sched::can_pass_paused(const std::vector<server_slot_info> & sl
 server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache, uint64_t n_release, int32_t n_ctx) const {
     const server_slot_info * ret = nullptr;
 
-    bool update_cache = false;
+    bool update_cache   = false;
+    bool only_free_room = false;
 
     // a free slot whose prompt is short next to the one of `chat`: empty, or a request such as the one for a title
     const auto slot_of_short = [&](const server_slot_info & chat) -> const server_slot_info * {
@@ -1780,7 +1781,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
             // if we are about to lose another conversation or a large portion of the existing context - save it in the prompt cache
             if (is_other || f_keep < 0.5f) {
-                update_cache = true;
+                update_cache   = true;
+                only_free_room = f_keep >= 0.5f;
             }
         }
     }
@@ -1814,9 +1816,13 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // the checks above only tell if the outgoing state is worth saving
     // the cache can still hold a better start for this task, so ask it
-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
+    if (!update_cache || only_free_room) {
+        const bool has_better = prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
+        update_cache   = update_cache || has_better;
+        only_free_room = only_free_room && !has_better && prompt_cache->ckpt_keep > 0;
+    }
 
-    return { ret->id, update_cache };
+    return { ret->id, update_cache, only_free_room };
 }
 
 std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator server_prompt::first_ckpt_to_drop() {
