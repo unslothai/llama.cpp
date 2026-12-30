@@ -69,6 +69,32 @@ static void test_share() {
         const auto s0 = sim_share(0, 500, 2048, 512, 10000, 170.0, async), s1 = sim_share(20, 500, 2048, 512, 10000, 170.0, async);
         assert(s0.n_write == s1.n_write && s0.t_prompt == s1.t_prompt);
     }
+    // four prompts that end after one prompt step (or in a mixed step), then a longer one: only its own time counts
+    for (int tail : { 0, 512 }) {
+        server_write_share share;
+        share.pct = 5;
+        int64_t now = 1000000;
+        auto step = [&](int writers, int pending, int elapsed) {
+            const auto kind = share.next(now, writers, pending, 512);
+            now += elapsed;
+            return kind;
+        };
+        for (int i = 0; i < 4; ++i) {
+            assert(step(1, 0, 10000) == SERVER_STEP_MIXED);
+            assert(step(1, 2048 + tail, 190000) == SERVER_STEP_PROMPT);
+            assert(step(1, tail, 10000) == SERVER_STEP_MIXED);
+            assert(step(0, 0, 50000) == SERVER_STEP_MIXED); // nobody writes
+        }
+        assert(step(1, 0, 10000) == SERVER_STEP_MIXED);
+        assert(step(1, 4096, 190000) == SERVER_STEP_PROMPT);
+        int writes = 0;
+        while (step(1, 2048, 10000) == SERVER_STEP_WRITE) {
+            ++writes;
+        }
+        const char * v = getenv("LLAMA_SERVER_WRITE_ISOLATE");
+        assert(writes == (v && atoi(v) == 0 ? 5 : 1));
+    }
+
     // no writing chat: never anything but the usual step
     server_write_share ws;
     ws.pct = 20;
