@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // KV cache state cases
 //
 #include "test-case.h"
@@ -908,6 +910,10 @@ struct case_skipped_rows : ctx_test {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // [TAG_SWA_KEEP_DRAFT] three sequences with full windows: verified drafts are partly taken back while another sequence reads a prompt in the
 // same batch. The rows of a draft move its window on, the prompt must not take the cells that the rollback needs again
 struct case_swa_draft_beside_prompt : ctx_test {
@@ -1065,6 +1071,7 @@ struct case_swa_draft_beside_prompt : ctx_test {
 private:
     const bool full;
 };
+// SPDX-SnippetEnd
 
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
