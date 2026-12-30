@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "fit.h"
 #include "fit-moe-cache.h"
 #include "fit-loop.h"
@@ -2167,6 +2169,10 @@ static void common_params_fit_impl(
     set_final_placement();
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // a separate GPU has a host buffer type, which the loader prefers over the repacked ones for the weights on the CPU: nothing to measure
 static bool common_fit_may_repack(const llama_model_params * mparams) {
     if (mparams->no_host) {
@@ -2237,6 +2243,7 @@ static void common_fit_skip_repack(
         int64_t(extra.model)/MiB, host_free/MiB, (host_need + shared_used)/MiB);
     mparams->use_extra_bufts = false;
 }
+// SPDX-SnippetEnd
 
 enum common_params_fit_status common_fit_params(
         const std::vector<std::string> & paths_model,
