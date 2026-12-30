@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -950,6 +952,10 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // called by another context with cross_flush_mutex held: this context is not computing a graph
 size_t ggml_backend_cuda_context::peer_flush(int dev) {
     if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
@@ -990,8 +996,13 @@ static bool ggml_cuda_blas_preinit_enabled() {
     }();
     return enabled;
 }
+// SPDX-SnippetEnd
 
 cublasHandle_t ggml_backend_cuda_context::cublas_handle_try() {
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     cublasHandle_t & handle = cublas_handles[device][curr_stream_no];
     if (handle != nullptr) {
         return handle;
@@ -1040,6 +1051,7 @@ cublasHandle_t ggml_backend_cuda_context::cublas_handle_try() {
     }
     CUBLAS_CHECK(cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH));
     CUBLAS_CHECK(cublasSetStream(handle, stream()));
+    // SPDX-SnippetEnd
 
 #if (defined(GGML_USE_HIP) && HIP_VERSION >= 70000000) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2)))
     if (cublas_workspace_sizes[device] == 0) {
