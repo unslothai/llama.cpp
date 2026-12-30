@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -265,6 +267,10 @@ static int ggml_cuda_parse_id(const char * devName) {
 }
 #endif // defined(GGML_USE_HIP)
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Debug only: GGML_CUDA_DEBUG_BALLAST_MIB=N (or N0,N1,... per physical device) allocates and writes N MiB of device memory
 // per device when the backend initializes and keeps it until the process exits, so cudaMemGetInfo, the memory fit and
 // everything else in this process see a card with N MiB less free memory. Unlike a separate process holding memory, this
@@ -342,6 +348,7 @@ static void ggml_cuda_debug_ballast(int device_count) {
         GGML_LOG_WARN("%s: GGML_CUDA_DEBUG_BALLAST_TOUCH_MS: re-writing the ballast every %d ms\n", __func__, touch_ms);
     }
 }
+// SPDX-SnippetEnd
 
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
