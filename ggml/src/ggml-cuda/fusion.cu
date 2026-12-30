@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
@@ -2010,6 +2012,10 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // router MUL_MAT (F32 weight, one token) directly followed by the topk-moe pattern: one launch computes the logits and
 // the top-k (topk-moe.cu, router_topk_moe_cuda). Same arithmetic as the MMVF launch + topk_moe_cuda launch it replaces.
 // GGML_CUDA_ROUTER_TOPK_FUSION=0 keeps the two launches.
@@ -2111,6 +2117,7 @@ static int ggml_cuda_try_fuse_router_topk_moe(ggml_backend_cuda_context * cuda_c
     ggml_cuda_op_router_topk_moe(*cuda_ctx, mm, weights, ids, denom, scale, bias, args);
     return ops.size() - 1;
 }
+// SPDX-SnippetEnd
 
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
