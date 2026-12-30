@@ -3,7 +3,7 @@
 // The prompt cache against the RAM that is left (server-host-ram.h): what goes, what stays, and that nothing changes while there is room.
 // The RAM is a model: what it has less what the cache and the slots really hold. No llama model required.
 // test-server-host-ram off: the same with LLAMA_SERVER_RAM_GUARD=0, the cache then takes the RAM until nothing is left (it must)
-// test-server-host-ram rocm: the same with a ROCm device and without the variable, the check must be on only on Linux
+// test-server-host-ram rocm: the same with a ROCm device and without the variable, the check must be on
 
 #include "testing.h"
 
@@ -387,11 +387,7 @@ static void register_rocm() {
 
 int main(int argc, char ** argv) {
     const bool rocm = argc > 1 && strcmp(argv[1], "rocm") == 0;
-#ifdef __linux__
     guard_on = argc < 2 || rocm;
-#else
-    guard_on = argc < 2;
-#endif
 #ifdef _WIN32
     _putenv_s("LLAMA_SERVER_RAM_GUARD", rocm ? "" : guard_on ? "1" : "0");
 #else

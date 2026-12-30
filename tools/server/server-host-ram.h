@@ -7,8 +7,8 @@
 // Keeps the prompt cache and the context checkpoints from taking the last RAM of the host. Their size limits (--cache-ram,
 // --ctx-checkpoints) are set at launch and know nothing about programs that start later.
 //
-// LLAMA_SERVER_RAM_GUARD=0 turns the check off. With a ROCm device it is on only on Linux: when the kernel takes back pages of a registered model file, the
-// driver stops the GPU until they are back. Not measured with ROCm on Windows, LLAMA_SERVER_RAM_GUARD=1 turns it on there.
+// LLAMA_SERVER_RAM_GUARD=0 turns the check off. It matters most with a ROCm device: when Linux takes back pages of a registered model file, the driver stops
+// the GPU until they are back. ROCm on Windows was measured with a GPU that shares the RAM, not with a separate card.
 // LLAMA_SERVER_RAM_MARGIN_MIB sets the margin (default: 1.5 GiB, at most 1/8 of the RAM)
 
 // bytes that the system can still give, -1 if unknown or without a limit worth a check

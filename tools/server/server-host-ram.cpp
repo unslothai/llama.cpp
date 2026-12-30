@@ -87,15 +87,8 @@ static int64_t server_host_ram_default_margin() {
 
 int64_t server_host_ram_missing(size_t need, int64_t margin_max) {
     static const bool enabled = [] {
-        if (const char * env = getenv("LLAMA_SERVER_RAM_GUARD"); env != nullptr) {
-            return atoi(env) != 0;
-        }
-#if defined(__linux__)
-        return true;
-#else
-        ggml_backend_reg_t rocm = ggml_backend_reg_by_name("ROCm");
-        return rocm == nullptr || ggml_backend_reg_dev_count(rocm) == 0;
-#endif
+        const char * env = getenv("LLAMA_SERVER_RAM_GUARD");
+        return env == nullptr || atoi(env) != 0;
     }();
     if (!enabled) {
         return 0;
