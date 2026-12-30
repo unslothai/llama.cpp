@@ -91,6 +91,7 @@ struct llama_cparams {
 
     enum llama_context_type ctx_type;
     bool draft_head_full = false; // MTP: skip the restricted draft head for this ubatch, see llama_set_draft_head_full()
+    const struct llama_mtp_chain * mtp_chain = nullptr; // MTP: this ubatch drafts all its tokens in one graph, see llama-mtp-chain.h
     enum llama_rope_scaling_type rope_scaling_type;
     enum llama_pooling_type pooling_type;
     bool dflash2_head_full = false; // DFlash2: skip the restricted draft head for this ubatch, see llama_set_dflash2_head_full()

@@ -14,6 +14,7 @@
 #include "llama-prompt-pace.h"
 
 #include "ggml-cpp.h"
+#include "llama-mtp-chain.h"
 #include "ggml-opt.h"
 
 #include <mutex>
@@ -157,6 +158,10 @@ struct llama_context {
 
     // h_nextn device buffer, see llama_set_embeddings_nextn_dev()
     bool set_embeddings_nextn_dev(bool value);
+
+    // see llama_mtp_chain_begin()
+    bool    mtp_chain_begin(int32_t n, const float * noise);
+    int32_t mtp_chain_end(llama_token * ids, llama_token * cand, float * logits);
 
     // see llama_set_draft_head_full()
     void set_draft_head_full(llama_seq_id seq_id, bool value);
@@ -1137,6 +1142,9 @@ private:
     ggml_backend_buffer_ptr buf_h_nextn_dev;
     ggml_tensor *           h_nextn_dev = nullptr;
     bool                    h_nextn_grown = false; // see h_nextn_dev_fit()
+
+    std::unique_ptr<llama_mtp_chain> mtp_chain; // made by the first mtp_chain_begin()
+    bool mtp_chain_tried = false;
 
     std::vector<uint8_t> draft_head_full_seq; // [n_seq_max] seqs drafting with the full head, see llama_set_draft_head_full()
     ggml_backend_dev_t      h_nextn_dev_dev = nullptr;

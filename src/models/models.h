@@ -3410,6 +3410,7 @@ struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
     class llm_graph_input_kpool;
+    class llm_graph_input_mtp_chain;
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
@@ -3559,6 +3560,25 @@ struct llama_model_qwen4exp : public llama_model_base {
     // MTP draft head: one QSA block after the trunk, fed by the trunk's hc-wide residual
     struct graph_mtp : public graph {
         graph_mtp(const llm_graph_params & params);
+    private:
+        // the helpers for one stage of build_chain
+        graph_mtp(const llm_graph_params & params, no_build tag) : graph(params, tag) {}
+
+        // the block for n_tokens tokens: the residual [n_embd, hc, n_tokens], or null when only the caches are written
+        ggml_tensor * build_block(
+              llm_graph_input_attn_kv * inp_attn,
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * tok_embd,
+                    ggml_tensor * h,
+                    ggml_tensor * inp_pos,
+                           bool   kv_only);
+
+        // the normed input of the head, flat: [n_embd*hc, n]
+        ggml_tensor * build_head_input(ggml_tensor * flat);
+
+        // cparams.mtp_chain: every token of the ubatch is a stage that reads the token and the residual of the one before it
+        void build_chain(const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

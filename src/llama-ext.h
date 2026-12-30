@@ -45,6 +45,18 @@ LLAMA_API void llama_set_logits_bsum_seq(llama_context * ctx, llama_seq_id seq_i
 // dist, not initialised as a backend sampler); false for every other sampler or chain
 LLAMA_API bool llama_sampler_chain_draw_raw_ok(const llama_sampler * smpl);
 
+// All drafts of an MTP drafter in one graph (a Qwen4 MTP context without an expert cache, one drafting sequence): the next decode of this
+// context has to be one batch of n tokens of one sequence, all outputs, at consecutive positions. Token 0 is the last token with its
+// hidden state; the ids and states of the others are ignored, each stage reads the token that the stage before chose. noise: n rows of
+// llama_mtp_chain_n_cand() values that are added to the candidates' logits before the highest one is taken, or null.
+// false: not possible here, nothing changed.
+LLAMA_API bool    llama_mtp_chain_begin(llama_context * ctx, int32_t n, const float * noise);
+// after that decode, always: waits for it and copies the chosen ids [n], and candidates and logits [n_cand*n] (unordered). Returns n, or 0
+// when the decode failed
+LLAMA_API int32_t llama_mtp_chain_end(llama_context * ctx, llama_token * ids, llama_token * cand, float * logits);
+LLAMA_API int32_t llama_mtp_chain_n_cand();
+LLAMA_API int32_t llama_mtp_chain_n_max();
+
 //
 // llama architecture queries
 //
