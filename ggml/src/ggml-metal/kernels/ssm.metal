@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 constant bool FC_ssm_conv_silu [[function_constant(FC_SSM_CONV + 1)]];
@@ -66,6 +68,10 @@ kernel void kernel_ssm_conv_f32_f32_4(
     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_METAL_CONV_ROWS: silu(conv) of 4 taps from rows of channels, a thread takes 4 channels of 16 tokens in a row and keeps the
 // last taps in registers. hist holds the 3 tokens before the first
 kernel void kernel_ssm_conv_rows_silu_f32(
@@ -127,6 +133,7 @@ kernel void kernel_ssm_conv_rows_tail_f32(
         dst[tpig*3 + j] = *((device const float *) (x + (args.n_tokens - 3 + j)*args.nb_x) + tpig);
     }
 }
+// SPDX-SnippetEnd
 
 constant short FC_ssm_conv_bs   [[function_constant(FC_SSM_CONV + 0)]];
 

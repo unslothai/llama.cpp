@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-fusion.h"
 
 #include "ggml-metal-common.h"
@@ -897,6 +899,10 @@ static bool ggml_metal_fusion_check_gdn_conv_step(
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // SSM_CONV (4 taps, one sequence, from ggml_metal_conv_rows_min() tokens on) of src + UNARY (silu)
 static bool ggml_metal_fusion_check_conv_rows_conv(
         const ggml_tensor * src, const ggml_tensor * cv, const ggml_tensor * si, const ggml_cgraph * gf, int cv_raw) {
@@ -1018,6 +1024,7 @@ static bool ggml_metal_fusion_check_conv_rows_cont(
 
     return true;
 }
+// SPDX-SnippetEnd
 
 // nodes = add, softplus, mul, sigmoid (beta), gated_delta_net, cpy, rms_norm, mul, sigmoid (z), mul; one token, S_v = 128
 static bool ggml_metal_fusion_check_gdn_delta_step(

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-ops.h"
 
 #include "ggml.h"
@@ -2873,6 +2875,10 @@ int ggml_metal_op_set(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_METAL_CONV_ROWS: CONCAT + CPY + SSM_CONV + SILU, or CONT + SSM_CONV + SILU
 static int ggml_metal_op_conv_rows(ggml_metal_op_t ctx, int idx, int n_fuse) {
     ggml_metal_encoder_t enc = ctx->enc;
@@ -2935,6 +2941,7 @@ static int ggml_metal_op_conv_rows(ggml_metal_op_t ctx, int idx, int n_fuse) {
 
     return n_fuse;
 }
+// SPDX-SnippetEnd
 
 int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
