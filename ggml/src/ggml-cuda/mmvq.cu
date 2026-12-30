@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -938,6 +940,10 @@ static __device__ __forceinline__ void mul_mat_vec_q_impl(
         }
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     if constexpr (c_lanes > 0) {
         // Lane-packed rows: every lane loads, each row is summed with shuffles inside its lane group, no shared memory.
         // The table launch for these shapes leaves the lanes past the row's blocks idle and adds their zero partials,
@@ -1041,6 +1047,7 @@ static __device__ __forceinline__ void mul_mat_vec_q_impl(
         }
         return;
     }
+    // SPDX-SnippetEnd
 
     [[maybe_unused]] float x_biases[ncols_dst]    = { 0.0f };
     [[maybe_unused]] float gate_biases[ncols_dst] = { 0.0f };
@@ -1260,6 +1267,10 @@ static __device__ __forceinline__ void mul_mat_vec_q_impl(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, int c_nwarps = 0, int c_rpb = 0, int c_wpr = 0,
           typename... group_t>
 __launch_bounds__((c_nwarps > 0 ? c_nwarps : calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters))*ggml_cuda_get_physical_warp_size(), 1)
@@ -1293,6 +1304,7 @@ static __global__ void mul_mat_vec_q_lanes(
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
 }
+// SPDX-SnippetEnd
 
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
@@ -1727,6 +1739,10 @@ static bool mul_mat_vec_q_wpr_launch(
     return ampere_ada ? launch(std::integral_constant<int, 2>{}) : launch(std::integral_constant<int, 4>{});
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // NVFP4 rows short enough to leave lanes of the table launch idle: pack 32 / 16 lanes per row so every lane loads.
 // 16 lanes (K = 512..992, e.g. the MoE down projection at an expert width of 512) only drops idle lanes, the sums are bitwise unchanged.
 // 32 lanes (K >= 1024 on the GENERIC table) gives each warp its own row, which changes the summation order.
@@ -1813,6 +1829,7 @@ static bool mul_mat_vec_q_nvfp4_pack_launch(
     }
     return false;
 }
+// SPDX-SnippetEnd
 
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
