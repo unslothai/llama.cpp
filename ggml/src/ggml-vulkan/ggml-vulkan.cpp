@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-fa-hot.h"
 #include "ggml-vulkan-common.h"
 #include <atomic>
@@ -8645,6 +8647,10 @@ static ggml_type ggml_vk_mul_mat_b_type(
     return f16_type;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // rows kept free behind an fp16 copy of src1, before the factors of its rows: more than any tile is wide (see padded_n)
 static constexpr uint64_t GGML_VK_SCALED_ROWS_PAD = 512;
 
@@ -8679,6 +8685,7 @@ static void ggml_vk_scale_rows(ggml_backend_vk_context * ctx, vk_context & subct
     ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_scale_rows_f16, { in, out }, pc, { groups_x, CEIL_DIV(n_groups, groups_x), 1 });
     ggml_vk_sync_buffers(ctx, subctx);
 }
+// SPDX-SnippetEnd
 
 static void ggml_vk_mul_mat_scale(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst,
                                  const vk_subbuffer & activations = {}, uint32_t activation_stride = 0);

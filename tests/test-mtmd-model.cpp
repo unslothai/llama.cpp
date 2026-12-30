@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -5406,6 +5408,10 @@ static void usage(char ** argv) {
     printf("  -v      print one line per input and the warnings, -v -v also prints the info logs\n");
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 //
 // the input of the last FFN product passes the fp16 range, its weights are F16: with a conversion to fp16 it is inf, then NaN
 //
@@ -5447,6 +5453,7 @@ static int check_ffn_range(const std::vector<backend_config> & backends) {
     }
     return n_fail;
 }
+// SPDX-SnippetEnd
 
 int main(int argc, char ** argv) {
     std::string filter;
