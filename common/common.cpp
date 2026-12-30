@@ -4253,6 +4253,8 @@ struct common_state_fill {
         constexpr int MADV_POPULATE_WRITE = 23;
 #endif
         constexpr size_t step = size_t(4) << 20;
+        int64_t t_sum = 0;
+        size_t  n_sum = 0;
         for (size_t off = next.fetch_add(step); off < size; off = next.fetch_add(step)) {
             const size_t  n  = std::min(step, size - off);
             const int64_t t0 = common_state_now_us();
@@ -4260,8 +4262,16 @@ struct common_state_fill {
                 next.store(size);
                 return;
             }
-            if (common_state_is_slow(common_state_now_us() - t0, n)) {
+            // A thread can wait a few ms for its processor, the copy and others need it, too: only a tenth of a second or more tells that the memory is slow
+            t_sum += common_state_now_us() - t0;
+            n_sum += n;
+            if ((t_sum >= 100*1000 || common_state_test_slow()) && common_state_is_slow(t_sum, n_sum)) {
                 common_state_make_room(size - std::min(size, next.load()));
+                t_sum = 0;
+                n_sum = 0;
+            } else if (n_sum >= size_t(32) << 20) {
+                t_sum = 0;
+                n_sum = 0;
             }
         }
     }
