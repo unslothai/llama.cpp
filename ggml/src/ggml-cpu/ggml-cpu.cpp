@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
@@ -170,6 +172,10 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
     GGML_UNUSED(backend);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Waking the thread pool costs more than a small graph of row-wise ops (e.g. the input gathers of a GPU decode step).
 // Each op below computes an output row whole on one thread, so running on the calling thread gives the same bytes.
 // GGML_CPU_SMALL_GRAPH_ELEMS: max total output elements (default 262144), 0 disables.
@@ -238,6 +244,7 @@ static bool ggml_cpu_graph_small(struct ggml_cgraph * cgraph, int64_t max_elems)
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
