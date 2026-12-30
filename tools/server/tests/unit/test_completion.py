@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import http.client
 import pytest
 import requests
@@ -113,6 +115,10 @@ def test_completion_prompt_only():
     assert one.body["tokens_predicted"] == 1
 
 
+# SPDX-SnippetBegin
+# Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("draft", [False, True])
 def test_completion_token_pieces(stream: bool, draft: bool):
@@ -143,6 +149,7 @@ def test_completion_token_pieces(stream: bool, draft: bool):
     assert len(rows) in (len(ids), n_tokens)
     assert bytes(b for r in rows for b in r["bytes"]).decode() == text
     assert len(ids) >= 8
+# SPDX-SnippetEnd
 
 
 def test_completion_stream_vs_non_stream():
