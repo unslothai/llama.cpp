@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -895,6 +897,10 @@ static __global__ void dsv4_hc_pre_scaled_f32(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_CUDA_HC_PRE_FINE=1 (default off): the kernel above with one value per thread. For the few tokens of a step the time of one thread counts, not the
 // number of threads: four values with their gates of hc streams each are 16 exponentials and divisions in a row. Same expressions per value, same bits.
 template <bool scaled, bool do_q8_1>
@@ -961,6 +967,7 @@ static bool dsv4_hc_pre_fine(ggml_backend_cuda_context & ctx, const float * x, c
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 void ggml_cuda_op_dsv4_hc_pre_scaled(
         ggml_backend_cuda_context & ctx,
