@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "ggml-backend-impl.h"
 #include "ggml.h"
@@ -1273,6 +1275,10 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     free(plan.owner);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 //
 // kept plans
 //
@@ -1338,6 +1344,7 @@ static bool ggml_gallocr_made_in_buffers(ggml_gallocr_t galloc) {
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 static bool ggml_gallocr_plan_tensor_is(ggml_gallocr_t galloc, const struct ggml_cgraph * graph, const struct plan_tensor * pt, struct ggml_tensor * t, int buffer_id,
         const struct ggml_tensor ** small) {
@@ -1355,6 +1362,10 @@ static bool ggml_gallocr_plan_tensor_is(ggml_gallocr_t galloc, const struct ggml
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static bool ggml_gallocr_plan_not(ggml_gallocr_t galloc, const char * what, const struct ggml_tensor * t) {
     if (galloc->trace_plans) {
         snprintf(galloc->trace_not, sizeof(galloc->trace_not), "%s %.40s (%s) differs", what, t->name, ggml_op_name(t->op));
@@ -1424,6 +1435,7 @@ static void ggml_gallocr_plan_load(ggml_gallocr_t galloc, struct gallocr_plan * 
     }
     galloc->plan_loaded = p;
 }
+// SPDX-SnippetEnd
 
 // a kept plan that fits, else NULL and plan_base is the last plan of the same graph with too little room (base_small: the first tensor without room)
 static struct gallocr_plan * ggml_gallocr_find_plan(ggml_gallocr_t galloc, const struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids,
@@ -1498,6 +1510,10 @@ bool ggml_gallocr_use_plan(ggml_gallocr_t galloc, struct ggml_cgraph * graph, co
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static int plan_ref_get(ggml_gallocr_t galloc, const struct ggml_tensor * t, bool * ok) {
     if (t == NULL) {
         return 0;
@@ -1537,6 +1553,7 @@ static bool plan_covers(const struct gallocr_plan * p, const struct gallocr_plan
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 // keep the plan that was just made: node_allocs and leaf_allocs hold it, the hash table still has the tensors of the graph
 static void ggml_gallocr_plan_save(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, int grow) {

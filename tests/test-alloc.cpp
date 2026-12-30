@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "ggml-cpp.h"
@@ -763,6 +765,10 @@ static void check_lifetimes(ggml_cgraph * graph) {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 struct plan_run {
     int    reserves = 0;
     size_t buffers  = 0;
@@ -953,6 +959,7 @@ static void test_kept_plans_refuse() {
         }
     }
 }
+// SPDX-SnippetEnd
 
 //
 // host weight prefetch on a mock GPU: buffers in host memory (not marked host), graph_compute needs `workspace` free bytes, like the CUDA pool
@@ -2354,6 +2361,10 @@ static void test_sched_share_buffers_stale_plan() {
 }
 
 static void test_sched_keeps_plans() {
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // read when a scheduler is created
     const char * env_before = getenv("GGML_ALLOC_PLANS");
     const std::string before = env_before ? env_before : "";
@@ -2463,6 +2474,7 @@ static void test_sched_keeps_plans() {
         alloc(3, 8);
     }
     GGML_ASSERT(n_plans == 5);
+    // SPDX-SnippetEnd
 
 #if defined(_WIN32)
     _putenv_s("GGML_ALLOC_PLANS", before.c_str());
@@ -2475,6 +2487,10 @@ static void test_sched_keeps_plans() {
 #endif
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // a plan that was too small for the graph must not stay the base of the next plan once another kept plan fitted: the next reserve can be for another graph
 static void test_kept_plans_base_is_dropped() {
     dummy_backend backend = dummy_backend_init(SIZE_MAX);
@@ -2559,6 +2575,7 @@ static void test_kept_plans_same_sources() {
         GGML_ASSERT(step(what, false));
     }
 }
+// SPDX-SnippetEnd
 
 int main() {
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
