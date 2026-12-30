@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -2231,6 +2233,10 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // size of the model files, all the splits of a split model, 0 if unknown
 static uint64_t common_model_file_bytes(const std::string & path) {
     std::vector<std::string> files = { path };
@@ -2531,6 +2537,7 @@ static enum llama_load_mode common_moe_cache_load_mode(const common_params & par
 }
 
 // fit_deferred: the caller runs common_fit_params() and decides the MoE cache load mode afterwards with common_moe_cache_load_mode() on the fitted params
+// SPDX-SnippetEnd
 static struct llama_model_params common_model_params_to_llama_impl(common_params & params, bool fit_deferred) {
     auto mparams = llama_model_default_params();
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // Note: porting this file to C++ is a work in progress
 
 #ifdef _WIN32
@@ -2330,6 +2332,10 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 //
 // host weight prefetch: the host weight copies of a split use one of `depth` staging slots and are uploaded on a copy queue up to `depth` splits ahead, ordered with events
 //
@@ -2447,6 +2453,7 @@ static void ggml_backend_sched_prefetch_release(ggml_backend_sched_t sched, int 
 }
 
 // make sure that the arena of a backend can hold pf->staging bytes
+// SPDX-SnippetEnd
 static bool ggml_backend_sched_prefetch_ensure(ggml_backend_sched_t sched, int backend_id) {
     struct ggml_backend_sched_prefetch * pf = &sched->pf[backend_id];
     ggml_backend_t backend = sched->backends[backend_id];
@@ -2507,6 +2514,10 @@ static bool ggml_backend_sched_prefetch_ensure(ggml_backend_sched_t sched, int b
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // bind the weight copies of the prefetched splits to their staging slots, must run after splitting the graph and before the graph allocator
 // dry: only measure (no device memory is allocated), the copies get a placeholder address so that the graph allocator skips them
 static void ggml_backend_sched_prefetch_bind(ggml_backend_sched_t sched, bool dry) {
@@ -2817,6 +2828,7 @@ static bool ggml_backend_sched_prefetch_disable(ggml_backend_sched_t sched, int 
     }
     return freed;
 }
+// SPDX-SnippetEnd
 
 // issue the copies of the next prefetched splits of every backend, up to depth - 1 splits ahead of the `consumed` splits queued for compute
 // a copy only waits for computes queued before the last one: with depth = 2, the copy of split k + 1 overlaps the compute of split k

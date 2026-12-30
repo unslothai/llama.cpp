@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "fit.h"
 
 #include "common.h"
@@ -33,6 +35,10 @@ class common_params_fit_exception : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // --moe-cache-mib auto keeps the layer split instead of a MoE cache when the split would hold at least this share of the expert weights in device memory (calibrated in the measurements on the pull request)
 static constexpr double MOE_CACHE_AUTO_MAX_RESIDENT = 0.80;
 
@@ -70,6 +76,7 @@ static bool common_fit_moe_cache_auto_vulkan_allowed() {
     }();
     return allowed;
 }
+// SPDX-SnippetEnd
 
 // RAII: send llama logs below min_level to the debug log
 struct common_fit_log_scope {
@@ -598,6 +605,10 @@ static void common_params_fit_impl(
         }
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // adds the memory of the extra contexts to the memory data d of the placement with model params mp: add_extra_memory takes the
     // placement where it is known (a shared context measured at the placement being tried), else the memory data only
     const auto add_extra_memory_at = [](auto & add, dmds_t & d, const llama_model_params * mp) {
@@ -716,6 +727,7 @@ static void common_params_fit_impl(
     if (fit_moe_cache && !tbo_user.empty()) {
         fit_moe_cache_size(dmds_full, mparams, true);
     }
+    // SPDX-SnippetEnd
 
     int64_t sum_free            = 0;
     int64_t sum_projected_free  = 0;
@@ -1080,6 +1092,10 @@ static void common_params_fit_impl(
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
         dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
             paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, nullptr, log_level, moe_cache_auto ? &moe_cache_min_size : nullptr);
+        // SPDX-SnippetBegin
+        // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+        // SPDX-License-Identifier: AGPL-3.0-only
+        // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
         add_extra_memory(dmds_cpu_moe, mparams);
         mem_cpu_moe       = dmds_cpu_moe[0].mb.total();
         mem_cpu_moe_model = dmds_cpu_moe[0].mb.model;
@@ -1139,6 +1155,7 @@ static void common_params_fit_impl(
                 return;
             }
         }
+        // SPDX-SnippetEnd
         for (size_t id = 0; id < nd; id++) {
             global_surplus_cpu_moe += dmds_cpu_moe[id].free;
             global_surplus_cpu_moe -= int64_t(dmds_cpu_moe[id].mb.total()) + margins[id];

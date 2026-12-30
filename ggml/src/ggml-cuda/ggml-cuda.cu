@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -3408,6 +3410,10 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
 #endif // CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA)
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // maps host memory into the device address space so kernels read it directly (zero-copy), returns the device pointer or nullptr
 // mappings are reference counted: if *registered is set, call ggml_backend_cuda_host_unmap(buffer) when done
 // pageable memory is never read through HMM/ATS, it is an order of magnitude slower
@@ -3524,6 +3530,7 @@ static void ggml_backend_cuda_host_unmap(void * buffer) {
         CUDA_CHECK(cudaSetDevice(cur));
     }
 }
+// SPDX-SnippetEnd
 
 void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
     if (!ggml_cuda_register_host_enabled()) {
@@ -4454,6 +4461,10 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
 // host memory that device can read in stream order: registered by ggml_backend_cuda_host_map, or pinned by someone else (which
 // ggml_cuda_host_map maps without registering it), for that device or for all of them (portable)
@@ -4486,7 +4497,12 @@ static bool ggml_cuda_host_is_mapped(int device, const void * ptr, size_t size, 
     return true;
 }
 #endif
+// SPDX-SnippetEnd
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // device copies of a copy-only instance (the scheduler copy queue): the kernel, except copy engines on compute capability 10.x where they measured faster (GGML_CUDA_COPY_QUEUE_KERNEL=0/1 overrides)
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
 static bool ggml_cuda_copy_queue_kernel(int device) {
@@ -4679,6 +4695,7 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
     return true;
 #endif
 }
+// SPDX-SnippetEnd
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
