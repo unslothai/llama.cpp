@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -1445,6 +1447,10 @@ static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_par
     return {small_k, !small_k && should_halve_iters()};
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // The low-bit K-quants and i-quants: a block holds more weights per byte, so a short K (MoE down and gate / up rows) fits in one or
 // two warps for them too. GGML_CUDA_MMVQ_WPR_LOW=0 keeps them on the table launch.
 static constexpr bool mmvq_wpr_low_type(const ggml_type type) {
@@ -1585,6 +1591,7 @@ static bool mul_mat_vec_q_wpr_launch(
 
     return ampere_ada ? launch(std::integral_constant<int, 2>{}) : launch(std::integral_constant<int, 4>{});
 }
+// SPDX-SnippetEnd
 
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
