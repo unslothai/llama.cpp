@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "sampling.h"
 
 #include "common.h"
@@ -144,6 +146,10 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // llama_set_logits_topk: the k for a chain that may start from the device top-k candidates instead of the full row:
     // no mirostat, top_k in [1, 128], every sampler before top_k a no-op for these params, only -INFINITY logit biases
     static int32_t dev_topk_k(const common_params_sampling & p) {
@@ -247,6 +253,7 @@ struct common_sampler {
         cur_p = { cur.data(), cur.size(), -1, true };
         return true;
     }
+    // SPDX-SnippetEnd
 
     void set_logits(struct llama_context * ctx, int idx) {
         if (set_logits_dev_topk(ctx, idx)) {
