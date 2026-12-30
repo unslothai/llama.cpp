@@ -2,8 +2,9 @@
 // GGML_CUDA_MMQ_PIPE_TMA: the pipelined 8-bit product of the CUDA backend must give the same bits when it loads its rows with raw tensor
 // copies. The switch is read once per process, so the test starts itself twice, without and with it, and compares a checksum of every
 // result. Products that must keep the old path (another width, too few inputs, tokens that are no multiple of 128) are among them. Every
-// graph runs four times, so that a captured CUDA graph is replayed, and once more with other inputs. On an RTX 50 the second process must
-// say that the new path ran, elsewhere that it did not. Needs a CUDA device, else the test does nothing.
+// graph runs four times, so that a captured CUDA graph is replayed, and again with other inputs, with the weight tensor exchanged for one at
+// another address and with the first one put back. All of it with CUDA graphs and without. On an RTX 50 the second process must say that the
+// new path ran, elsewhere that it did not. Needs a CUDA device, else the test does nothing.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -68,6 +69,7 @@ static int child(const char * path) {
         ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
         ggml_context_ptr ctx(ggml_init(ip));
         ggml_tensor * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, c.k, c.rows);
+        ggml_tensor * w2 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_0, c.k, c.rows);
         ggml_tensor * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, c.k, c.cols);
         ggml_tensor * y = ggml_mul_mat(ctx.get(), w, x);
         ggml_cgraph * gf = ggml_new_graph(ctx.get());
@@ -84,17 +86,23 @@ static int child(const char * path) {
         const size_t rs = ggml_row_size(GGML_TYPE_Q8_0, c.k);
         std::vector<uint8_t> q(64*rs), all(ggml_nbytes(w));
         ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), q.data(), 0, 64, c.k, nullptr);
-        for (int64_t r = 0; r < c.rows; ++r) {
-            memcpy(all.data() + r*rs, q.data() + (rng() % 64)*rs, rs);
+        for (ggml_tensor * t : { w, w2 }) {
+            for (int64_t r = 0; r < c.rows; ++r) {
+                memcpy(all.data() + r*rs, q.data() + (rng() % 64)*rs, rs);
+            }
+            ggml_backend_tensor_set(t, all.data(), 0, all.size());
         }
-        ggml_backend_tensor_set(w, all.data(), 0, all.size());
         std::vector<float> fx(c.k*c.cols);
         std::vector<uint8_t> res(ggml_nbytes(y));
-        for (int input = 0; input < 2; ++input) {
-            for (float & v : fx) {
-                v = dist(rng);
+        uint64_t h[4] = {};
+        for (int input = 0; input < 4; ++input) { // 2: the input of 1 with the other weights, 3: with the first ones again
+            if (input < 2) {
+                for (float & v : fx) {
+                    v = dist(rng);
+                }
+                ggml_backend_tensor_set(x, fx.data(), 0, ggml_nbytes(x));
             }
-            ggml_backend_tensor_set(x, fx.data(), 0, ggml_nbytes(x));
+            y->src[0] = input == 2 ? w2 : w;
             for (int run = 0; run < 4; ++run) {
                 if (ggml_backend_graph_compute(backend.get(), gf) != GGML_STATUS_SUCCESS) {
                     out << "failed\n";
@@ -102,9 +110,14 @@ static int child(const char * path) {
                 }
             }
             ggml_backend_tensor_get(y, res.data(), 0, res.size());
+            h[input] = fnv(res);
             char line[160];
-            snprintf(line, sizeof(line), "K %" PRId64 " rows %" PRId64 " tokens %" PRId64 " input %d: %016" PRIx64 "\n", c.k, c.rows, c.cols, input, fnv(res));
+            snprintf(line, sizeof(line), "K %" PRId64 " rows %" PRId64 " tokens %" PRId64 " input %d: %016" PRIx64 "\n", c.k, c.rows, c.cols, input, h[input]);
             out << line;
+        }
+        if (h[2] == h[1] || h[3] != h[1]) {
+            out << "stale weights\n";
+            return 1;
         }
         out << (g_said ? "tma\n" : "-\n");
     }
@@ -138,11 +151,8 @@ static std::vector<std::string> lines_of(const std::string & self, const char * 
     return res;
 }
 
-int main(int argc, char ** argv) {
-    if (argc == 3 && strcmp(argv[1], "--child") == 0) {
-        return child(argv[2]);
-    }
-    const std::vector<std::string> a = lines_of(argv[0], "0"), b = lines_of(argv[0], "1");
+static int compare(const std::string & self) {
+    const std::vector<std::string> a = lines_of(self, "0"), b = lines_of(self, "1");
     if (a.empty() || b.empty() || a.size() != b.size()) {
         fprintf(stderr, "FAIL: a run did not finish\n");
         return 1;
@@ -176,6 +186,21 @@ int main(int argc, char ** argv) {
     if (ran_at != (has ? first_fast : -1)) {
         fprintf(stderr, "FAIL: the new path did not run where it should, or ran where it should not\n");
         return 1;
+    }
+    return bad ? 1 : 0;
+}
+
+int main(int argc, char ** argv) {
+    if (argc == 3 && strcmp(argv[1], "--child") == 0) {
+        return child(argv[2]);
+    }
+    int bad = 0;
+    for (const bool graphs : { true, false }) {
+        if (!graphs) {
+            set_env("GGML_CUDA_DISABLE_GRAPHS", "1");
+        }
+        printf("CUDA graphs %s\n", graphs ? "as set" : "off");
+        bad += compare(argv[0]);
     }
     printf("%s\n", bad ? "FAIL" : "OK");
     return bad ? 1 : 0;
