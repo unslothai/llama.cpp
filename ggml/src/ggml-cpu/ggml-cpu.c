@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #define _CRT_SECURE_NO_DEPRECATE // Disables "unsafe" warnings on Windows
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
@@ -637,6 +639,10 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if defined(GGML_CPU_SHARED_CORES)
 // GGML_CPU_SHARED_CORES=1: threads that wait for each other sleep while other programs use the cores. 2: as if they always did (for tests)
 // off by default: beside a program that works in short bursts, writing gets 4 to 9 % slower
@@ -798,6 +804,7 @@ static __attribute__((noinline)) void ggml_barrier_shared(struct ggml_threadpool
     #endif
 }
 #endif
+// SPDX-SnippetEnd
 
 void ggml_barrier(struct ggml_threadpool * tp) {
 #if defined(GGML_CPU_SHARED_CORES)
