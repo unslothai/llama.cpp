@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-ingraph.h"
 #include "llama-moe-prompt-cpu.h"
@@ -3787,6 +3789,10 @@ struct llama_moe_cache::impl {
         return ggml_backend_supports_op(backend, op);
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // Windows lends the GPUs about half of the RAM. CUDA registers more than that without an error and then fails in later calls
     // ("out of memory" in cudaFreeHost or cudaStreamSynchronize)
     // LLAMA_MOE_CACHE_SHARE_MAX_MIB=N: at most N MiB of host memory are registered for the device lookup, more is left as it is and looked up
@@ -3846,6 +3852,7 @@ struct llama_moe_cache::impl {
         }
         return share_fits(model, backend, need, true);
     }
+    // SPDX-SnippetEnd
 
     // read-only file mappings often cannot be mapped for the device lookup (ROCm: userptr is always writable; CUDA: needs cudaHostRegisterReadOnly), so they are copied
     bool materialize_mapped(const llama_model & model, const group & g, ggml_backend_t backend) {
