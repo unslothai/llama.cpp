@@ -4113,17 +4113,19 @@ static int common_state_populate_threads_small() {
     return n;
 }
 
-// LLAMA_STATE_TEST_STALL=n,us: every n-th huge page takes so much longer, for tests
-static void common_state_test_stall() {
+// LLAMA_STATE_TEST_STALL=n,us: every n-th huge page counts as taking so long and the others as fast, for tests: what the machine really needs does not
+// count then, it can be busy. -1: not set
+static int64_t common_state_test_stall() {
     static const std::pair<int, int> cfg = [] {
         const char * env = getenv("LLAMA_STATE_TEST_STALL");
         const char * sep = env ? strchr(env, ',') : nullptr;
         return sep ? std::make_pair(atoi(env), atoi(sep + 1)) : std::make_pair(0, 0);
     }();
     static std::atomic<int> n{0};
-    if (cfg.first > 0 && ++n % cfg.first == 0) {
-        std::this_thread::sleep_for(std::chrono::microseconds(cfg.second));
+    if (cfg.first <= 0) {
+        return -1;
     }
+    return ++n % cfg.first == 0 ? cfg.second : 0;
 }
 
 // the slow faults of one buffer
@@ -4152,8 +4154,8 @@ static bool common_state_fault_huge(void * ptr, size_t size, size_t n, size_t ca
     for (size_t off = 0; off < n; off += step) {
         const int64_t t0 = common_state_now_us();
         static_cast<volatile char *>(ptr)[off] = 0;
-        common_state_test_stall();
-        const int64_t t = common_state_now_us() - t0;
+        const int64_t t_test = common_state_test_stall();
+        const int64_t t      = t_test >= 0 ? t_test : common_state_now_us() - t0;
         if (t <= 1000) {
             stall.n_row = 0;
         } else if (stall.add(t, cap)) {
