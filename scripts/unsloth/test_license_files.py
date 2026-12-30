@@ -16,7 +16,7 @@ ROOT = HERE.parents[1]
 SYNC = json.loads((HERE / "upstream-sync.json").read_text(encoding="utf-8"))
 PORTED = ("DeepSeek-V4.1", "PolyStrata", "Strata", "chonk.cpp", "glimmer-turbo", "llama-cpp-rdna-boosts", "llama.cpp-LXD-8", "llama.cpp-potto007", "mlx")   # MIT code in the pins
 KEPT = {"exllamav3": "MIT License", "llama.cpp": "The ggml authors", "llamacpp-rocm": "MIT License", "pytorch": "From PyTorch:", "sglang": "Apache License",
-        "vllm": "Apache License"}   # in the repository only
+        "vllm": "Apache License"}
 FILES = ("COPYING", "NOTICE", "AGENTS.md", "CLAUDE.md", "licenses/README.md", "licenses/LICENSE-Unsloth-AGPL-3.0",
          "licenses/LICENSE-transformers", *(f"licenses/LICENSE-{p}" for p in PORTED))
 AGPL = "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"  # https://www.gnu.org/licenses/agpl-3.0.txt

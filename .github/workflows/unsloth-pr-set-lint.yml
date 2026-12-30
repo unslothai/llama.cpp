@@ -258,7 +258,7 @@ jobs:
       - name: Every prebuilt configure turns the llama-server web UI off
         run: python3 scripts/unsloth/check_workflow_no_ui.py --root .
 
-      # The CUDA legs package with Python 3.10 (ubuntu-22.04) and 3.11 (Windows arm64); this job's own 3.12 accepts more syntax.
+      # The CUDA legs package with Python 3.10 (ubuntu-22.04) and 3.11 (Windows arm64); this job's 3.12 accepts more syntax.
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
         with:
           python-version: "3.10"

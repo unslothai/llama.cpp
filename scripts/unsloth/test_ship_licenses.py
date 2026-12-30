@@ -54,7 +54,7 @@ class ShipLicenses(unittest.TestCase):
         self.assertIn("NOTICE is missing", r.stderr)
 
     def test_the_cuda_packager_reads_and_writes_utf8(self):
-        """Windows has another default encoding, so no file may be read or written without a named one: Python warns with the line."""
+        """Windows has another default encoding, so no file may be read or written without a named one."""
         holder = "Copyright \u00a9 2023 J\u00fcrgen \u5f20 Inc.\n"
         self.write("src/licenses/LICENSE-mlx", holder)
         self.write("src/UNSLOTH_BASE_FALLBACK.txt", "older base\n")
