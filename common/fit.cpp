@@ -2631,6 +2631,13 @@ uint32_t common_fit_n_ubatch(
 
     extra_follows = extra_follows && extra != nullptr;
 
+    // above 2048 the backend pools of a MoE ubatch (not in the measured compute buffers) ran out of memory on a fitted RTX 4090;
+    // the context also caps the ubatch, so a larger one would only print a size that is not used
+    n_ubatch_max = std::min<uint32_t>(n_ubatch_max, 2048);
+    if (cparams->n_ctx > 0) {
+        n_ubatch_max = std::min(n_ubatch_max, cparams->n_ctx);
+    }
+
     // memory of the main model's context (KV cache, recurrent state), summed over devices and host
     auto context_bytes = [](const std::vector<llama_device_memory_data> & dmds) {
         size_t ret = 0;
@@ -2705,10 +2712,10 @@ uint32_t common_fit_n_ubatch(
                 }
             }
 
-            // the host compute buffer (pinned with a GPU) grows with the ubatch; weights count unless the loader will mmap them
-            const bool mapped = common_fit_loads_mapped(mparams, devs);
+            // the host compute buffer (pinned with a GPU) grows with the ubatch; the weights in host memory count even when the loader
+            // mmaps them: experts the CPU reads (or uploads) every ubatch must stay resident, and pinned growth would evict their pages
             const llama_memory_breakdown_data & host = dmds.back().mb;
-            const int64_t host_used = int64_t(host.context + host.compute + (mapped ? 0 : host.model) + cpu_extra.total);
+            const int64_t host_used = int64_t(host.context + host.compute + host.model + cpu_extra.total);
 
             // integrated GPU buffers come from host RAM, and some drivers report heap capacity as free
             int64_t uma_used = 0;
