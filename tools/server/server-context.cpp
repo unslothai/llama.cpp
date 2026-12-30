@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -547,6 +549,10 @@ struct server_slot {
         shares_cells = false;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     slot_state           state_before_preempt = SLOT_STATE_IDLE;
     std::vector<uint8_t> preempt_state_tgt;
     std::vector<uint8_t> preempt_state_dft;
@@ -615,6 +621,7 @@ struct server_slot {
     }
 
     // Take the slot out of the next step; the draft is a prediction, so it is dropped with the cells.
+    // SPDX-SnippetEnd
     void preempt_detach() {
         // [TAG_PREEMPT] Accepted tokens waiting for a replay after a checkpoint restore are output already decided: keep them, the cells are at the checkpoint.
         if (!spec_is_replay) {
@@ -626,6 +633,10 @@ struct server_slot {
         i_batch = -1;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     bool preempt_resumed() {
         n_preempt_fail = 0;
 
@@ -843,6 +854,7 @@ struct server_slot {
 
         preempt_detach();
     }
+    // SPDX-SnippetEnd
 
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
@@ -4711,6 +4723,10 @@ private:
 
     bool preempt_unshared = false;  // the sequences do not draw on one pool of cells
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     bool preempt_batch_abandoned = false;
 
     // [TAG_PREEMPT] Set when preempt_last_resort() rewound the residents to their cached tokens: the batch no longer matches them.
@@ -4974,6 +4990,7 @@ private:
     }
 
     // [TAG_PREEMPT] Cells a slot holds once its output limit is reached; -1 if it has no limit.
+    // SPDX-SnippetEnd
     int32_t preempt_n_final(const server_slot & slot) const {
         if (!slot.task || slot.n_remaining() < 0) {
             return -1;
@@ -4987,6 +5004,10 @@ private:
         return ((int32_t) std::min<int64_t>(slot.n_ctx, int64_t(n_cur) + slot.n_remaining() + 1));
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // Cells the residents hold once each reaches its output limit; -1 if one has no limit, or shares cells with a sibling. 64 bits: many slots of a large context overflow 32.
     int64_t preempt_kv_projected() const {
         int64_t res = 0;
@@ -5108,7 +5129,12 @@ private:
 
         return res;
     }
+    // SPDX-SnippetEnd
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     void preempt_normalize_started(server_slot & slot) {
         if (slot.state != SLOT_STATE_STARTED || !slot.task) {
             return;
@@ -5163,6 +5189,7 @@ private:
     }
 
     // [TAG_PREEMPT] The most recently arrived resident, never the oldest, which always runs. Copied if the budget holds it, else dropped.
+    // SPDX-SnippetEnd
     server_slot * preempt_pick_victim_fcfs(bool * recompute) {
         // [TAG_PREEMPT] Beside held prompts the oldest can be the only eligible slot; parked, it is resumed first, so it would ping-pong at the window's end instead of finishing.
         const server_slot * oldest = nullptr;
@@ -5209,6 +5236,10 @@ private:
         return victim;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     static bool preempt_is_family(const server_slot & slot) {
         return slot.task && (slot.task->is_parent() || slot.task->is_child());
     }
@@ -5272,6 +5303,7 @@ private:
 
         return (int32_t) std::min<size_t>(INT32_MAX - 1, budget / preempt_full_state) + 1;
     }
+    // SPDX-SnippetEnd
 
     // [TAG_PREEMPT] A never-started parkable request waits while the older requests in flight already use every swap the budget can hold; released in arrival order.
     bool preempt_concurrency_held(const server_slot & slot) const {
@@ -5484,6 +5516,10 @@ private:
 
     // [TAG_PREEMPT] Sync parks finish here, async ones are counted by update_preempt_copies() when they land. The notice is sent with the save, since the slot is already detached and silent.
     bool preempt_park(server_slot & slot, bool recompute = false) {
+        // SPDX-SnippetBegin
+        // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+        // SPDX-License-Identifier: AGPL-3.0-only
+        // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
         if (!preempt_parkable(slot)) {
             SLT_WRN(slot, "%s", "not parked: this slot cannot be resumed by replaying its prompt\n");
             return false;
@@ -5539,6 +5575,7 @@ private:
                 SLT_WRN(slot, "park freed fewer cells than it was chosen for: %d of %d\n", n_freed, n_expect);
             }
         }
+        // SPDX-SnippetEnd
 
         send_preempt_notice(slot, true);
 
@@ -5732,6 +5769,10 @@ private:
                         }
                     };
 
+                    // SPDX-SnippetBegin
+                    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+                    // SPDX-License-Identifier: AGPL-3.0-only
+                    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
                     // [TAG_PREEMPT] Short alone, a pick is only a first step: if every candidate together cannot make room, it would wait parked beside the head for nothing.
                     auto drop_futile = [&]() {
                         if (pick && !pick_enough && !room_after(n_freed_all)) {
@@ -5785,6 +5826,7 @@ private:
                             best = head;
                         }
                     }
+                    // SPDX-SnippetEnd
                 }
 
                 if (best) {
@@ -5919,6 +5961,10 @@ private:
         }
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // Checks a request must pass before its prompt is processed; true if rejected. An empty prompt is a final response, not an error.
     // They run in the order a slot meets them, so a request failing several gets the error it got before they were moved up front:
     // launch_slot_with_task() first (token ids, samplers), then the batch builder (empty prompt, logits, sizes).
@@ -6022,6 +6068,7 @@ private:
 
     // fill slot.inp_embd with the next rows of the audio stream
     // returns false if the slot has nothing to decode now
+    // SPDX-SnippetEnd
     bool slot_audio_step(server_slot & slot) {
         if (!slot.inp_embd.empty()) {
             return true; // rows from a previous step, not decoded yet
@@ -7435,6 +7482,10 @@ private:
         };
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     bool preempt_last_resort_possible() const {
         return params_base.kv_unified && params_base.preempt_ram_mib != 0 && !preempt_recurrent && !preempt_unshared && slots.size() >= 2 && llama_get_memory(ctx_tgt);
     }
@@ -7528,6 +7579,7 @@ private:
     }
 
     // [TAG_PREEMPT] n_cmpl > 1 slots cannot be parked: when nothing else can be, end only the family holding the most cells, not every slot.
+    // SPDX-SnippetEnd
     bool preempt_fail_largest_family() {
         auto family_of = [](const server_slot & slot) {
             return slot.task->is_parent() ? slot.task->id : slot.task->id_parent;
