@@ -583,6 +583,9 @@ llama_build(test-qsa-view-device.cpp LINK llama ggml)
 # needs a qwen4exp model, see tests/test-qsa-compact-indexer.sh
 llama_build(test-qsa-compact-indexer.cpp)
 
+# needs a discrete AMD card with Vulkan under Linux and fills it, see tests/test-vk-free-wait.cpp
+llama_build(test-vk-free-wait.cpp LINK ggml)
+
 # GGML_CUDA_POOL_CROSS_FLUSH bookkeeping (ggml/src/ggml-cuda/pool-peers.h), header only, no GPU needed
 llama_build_and_test(test-cuda-pool-peers.cpp LABEL "main behavior" LINK Threads::Threads)
 target_include_directories(test-cuda-pool-peers PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)

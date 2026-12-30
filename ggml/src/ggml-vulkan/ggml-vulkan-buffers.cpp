@@ -1,9 +1,12 @@
 #include "ggml-vulkan-common.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 
 static void * portable_aligned_malloc(size_t align, size_t size) {
 #ifdef _WIN32
@@ -48,6 +51,134 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
         }
     }
     return indices;
+}
+
+// On Linux vkFreeMemory returns before the driver has given the memory back. A buffer that changes its size is then on the card twice for a
+// moment: on an RX 9060 XT with 413 MiB free the compute buffer grew by 16 MiB and only 125 MiB were left. So a device-local buffer of 16 MiB or
+// more waits until the driver counts the last big frees, at most GGML_VK_FREE_WAIT_MS (default 40, 0 = never) after them, plus 12 ms for every GiB
+// above 1, never more than 150 ms. After 3 waits in vain in a row only every 64th free waits, until one of them succeeds. A buffer that leaves
+// 1 GiB free as the driver counts now does not wait at all. Same idea as GGML_HIP_FREE_WAIT_MS. Only discrete AMD cards on Linux, whose driver
+// shows its counters in sysfs.
+static constexpr size_t VK_FREE_WAIT_MIN   = 16u << 20;
+static constexpr size_t VK_FREE_WAIT_SPARE = 1u << 30;
+
+static int64_t ggml_vk_free_wait_us(size_t size) {
+    static const int64_t wait_us = [] {
+        const char * e = getenv("GGML_VK_FREE_WAIT_MS");
+        return 1000 * (int64_t) std::min(150, std::max(0, e != nullptr && *e != '\0' ? atoi(e) : 40));
+    }();
+    const int64_t more_mib = (int64_t) (size >> 20) - 1024;
+    return wait_us > 0 && more_mib > 0 ? std::min<int64_t>(150000, wait_us + more_mib*12000/1024) : wait_us;
+}
+
+// what the driver counts as free, 0 = unknown
+static size_t ggml_vk_driver_free(vk_device_struct * device) {
+#if defined(__linux__)
+    std::call_once(device->freed.once, [device] {
+        if (device->vendor_id != VK_VENDOR_ID_AMD || device->uma) {
+            return;
+        }
+        for (const auto & ext : device->physical_device.enumerateDeviceExtensionProperties()) {
+            if (strcmp("VK_EXT_pci_bus_info", ext.extensionName) == 0) {
+                vk::PhysicalDeviceProperties2 props = {};
+                vk::PhysicalDevicePCIBusInfoPropertiesEXT pci = {};
+                props.pNext = &pci;
+                device->physical_device.getProperties2(&props);
+                char id[32] = {};
+                snprintf(id, sizeof(id), "%04x:%02x:%02x.%x", pci.pciDomain, pci.pciBus, pci.pciDevice, pci.pciFunction & 7);
+                device->freed.path = std::string("/sys/bus/pci/devices/") + id + "/mem_info_vram_";
+                return;
+            }
+        }
+    });
+    if (device->freed.path.empty()) {
+        return 0;
+    }
+    const auto read = [device](const char * name) {
+        size_t v = 0;
+        std::ifstream f(device->freed.path + name);
+        return f >> v ? v : (size_t) 0;
+    };
+    const size_t total = read("total");
+    const size_t used  = read("used");
+    return used > 0 && total > used ? total - used : 0;
+#else
+    (void) device;
+    return 0;
+#endif
+}
+
+void ggml_vk_free_memory(vk_device_struct * device, vk::DeviceMemory memory, vk::MemoryPropertyFlags flags, size_t size) {
+    const bool   note  = size >= VK_FREE_WAIT_MIN && (flags & vk::MemoryPropertyFlagBits::eDeviceLocal) && ggml_vk_free_wait_us(0) > 0;
+    const size_t free0 = note ? ggml_vk_driver_free(device) : 0;
+    device->device.freeMemory(memory);
+    if (free0 == 0) {
+        return;
+    }
+    const int64_t t_us = ggml_time_us();
+    vk_freed_memory & f = device->freed;
+    std::lock_guard<std::mutex> lock(f.mutex);
+    const bool more = f.t_us > 0 && t_us - f.t_us < ggml_vk_free_wait_us(f.size) && free0 < f.want; // the free before this one is still on its way
+    f.want = (more ? f.want : free0) + size;
+    f.size = (more ? f.size : 0) + size;
+    f.t_us = t_us;
+}
+
+static void ggml_vk_wait_freed(vk_device_struct * device, size_t size) {
+    vk_freed_memory & f = device->freed;
+    if (size < VK_FREE_WAIT_MIN) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    int64_t t_us  = 0;
+    size_t  freed = 0;
+    bool    back  = false;
+    for (bool first = true; !back; first = false) {
+        size_t want = 0;
+        {
+            std::lock_guard<std::mutex> lock(f.mutex);
+            if (first && f.t_us != 0 && f.skip > 0) {
+                f.skip--;
+                f.t_us = 0;
+            }
+            if (f.t_us == 0) {
+                return; // nothing to wait for, or another thread has seen the memory come back and takes it now
+            }
+            t_us  = f.t_us;
+            freed = f.size;
+            want  = f.want - freed/16; // small allocations since then
+        }
+        const size_t now = ggml_vk_driver_free(device);
+        back = now >= want;
+        if (!back) {
+            const bool enough = now >= size + VK_FREE_WAIT_SPARE;
+            const bool late   = ggml_time_us() - t_us >= ggml_vk_free_wait_us(freed);
+            if (enough || (late && first)) {
+                std::lock_guard<std::mutex> lock(f.mutex);
+                if (f.t_us == t_us) {
+                    // the free stays noted for the next buffer, which finds this one on the card. One that is over cost nothing and is forgotten
+                    f.want -= std::min(f.want, size);
+                    f.t_us  = late ? 0 : t_us;
+                }
+                return;
+            }
+            if (late) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
+    const int64_t t1 = ggml_time_us();
+    GGML_LOG_DEBUG("%s: %.2f MiB freed %.1f ms ago %s after waiting %.2f ms (GGML_VK_FREE_WAIT_MS)\n", __func__, freed/1024.0/1024.0,
+        (t1 - t_us)/1000.0, back ? "are back" : "are not back", (t1 - t0)/1000.0);
+    std::lock_guard<std::mutex> lock(f.mutex);
+    if (f.t_us == t_us) {
+        f.t_us = 0;
+    }
+    f.vain = back ? 0 : f.vain + 1;
+    if (f.vain >= 3) {
+        f.skip = 63;
+    }
 }
 
 static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std::initializer_list<vk::MemoryPropertyFlags> & req_flags_list,
@@ -144,6 +275,9 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         } catch (const vk::SystemError& e) {
         }
     } else {
+        if (req_flags_list.begin()[0] & vk::MemoryPropertyFlagBits::eDeviceLocal) {
+            ggml_vk_wait_freed(device.get(), size);
+        }
         for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
             const auto & req_flags = *it;
 
