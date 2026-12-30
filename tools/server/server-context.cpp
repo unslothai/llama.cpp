@@ -4791,7 +4791,7 @@ private:
             return;
         }
         if (const int64_t missing = server_host_ram_missing(need); missing > 0) {
-            prompt_cache->release_ram(missing);
+            prompt_cache->release_ram(missing, prompt_cache->last_chat(need));
         }
     }
 
@@ -4915,7 +4915,7 @@ private:
     bool ckpt_ram_told = false; // the log line below was written, and there was no room since
 
     // RAM for one more checkpoint. if the system runs short of it, all chats give up their older checkpoints first (ckpt_ram_keep), then the oldest cached prompts go.
-    // the last checkpoints of this chat only need SERVER_HOST_RAM_MARGIN_CHAT, or the place of an older one.
+    // the last checkpoints of this chat only need SERVER_HOST_RAM_MARGIN_CHAT, or the place of an older one, and the newest cached prompt stays with that much left.
     // false: still no room, so there is no new checkpoint and a later rollback reads more of the prompt again
     bool make_checkpoint_room(server_slot & slot) {
         const int64_t missing = server_host_ram_missing(ckpt_size_max);
@@ -4947,7 +4947,7 @@ private:
             common_state_trim(); // the freed checkpoints are kept for reuse otherwise
         }
         if (freed < need) {
-            freed += prompt_cache ? prompt_cache->release_ram(left()) : common_state_trim();
+            freed += prompt_cache ? prompt_cache->release_ram(left(), prompt_cache->last_chat(ckpt_size_max)) : common_state_trim();
         }
         if (ckpt_ram_keep == 0) {
             freed += slot.prompt.drop_old_ckpts(n_keep, left());
