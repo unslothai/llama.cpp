@@ -344,6 +344,20 @@ bool ggml_metal_op_mul_mat_id_tensor_sub(const struct ggml_tensor * op) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || (type == GGML_TYPE_Q6_K && n_entries >= 32*op->src[0]->ne[2]);
 }
 
+// the grouped products with the operands in registers: entries of an expert per tile, 0: not used. It needs the matrix units and OS 26.2
+// GGML_METAL_MM_ID_NAX=1: 64 entries, 2: 32 entries, not set or 0: off
+int ggml_metal_op_mul_mat_id_nax(const struct ggml_tensor * op) {
+    static const int mode = [] { const char * env = getenv("GGML_METAL_MM_ID_NAX"); return env ? atoi(env) : 0; }();
+
+    const enum ggml_type type = op->src[0]->type;
+    const enum ggml_prec prec = ggml_prec_get_src(op, 1);
+
+    const bool ok = mode > 0 && op->src[1]->type == GGML_TYPE_F32 && prec != GGML_PREC_F32 && prec != GGML_PREC_BF16 &&
+        (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) && op->src[0]->ne[1] % 32 == 0;
+
+    return ok ? (mode == 2 ? 32 : 64) : 0;
+}
+
 // GGML_METAL_MM_ID_MAP_CHUNKS=1: a threadgroup of ne02 threads takes the ids of ne02 tokens at a time (default: one threadgroup for all)
 int ggml_metal_op_mul_mat_id_map_chunks(const struct ggml_tensor * op) {
     static const bool enabled = [] { const char * env = getenv("GGML_METAL_MM_ID_MAP_CHUNKS"); return env && atoi(env) != 0; }();

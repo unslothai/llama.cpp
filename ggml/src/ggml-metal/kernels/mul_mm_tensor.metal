@@ -1015,6 +1015,189 @@ kernel void kernel_mul_mm_id_tensor_sub(
     }
 }
 
+#if defined(GGML_METAL_HAS_OS_26_2) || __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ >= 260200
+// scale and minimum of the two halves of sub-block n (32 weights), and four of its weights: the values of mul_mm_tensor_unpack
+static inline void nax_sub_scale(device const block_q4_K * x, short n, thread float * dl, thread float * ml) {
+    const uchar2 sc = get_scale_min_k4_just2(2*(n/2), n & 1, x->scales);
+    dl[0] = dl[1] = float(x->d)    * sc[0];
+    ml[0] = ml[1] = float(x->dmin) * sc[1];
+}
+
+static inline void nax_sub_scale(device const block_q5_K * x, short n, thread float * dl, thread float * ml) {
+    const uchar2 sc = get_scale_min_k4_just2(2*(n/2), n & 1, x->scales);
+    dl[0] = dl[1] = float(x->d)    * sc[0];
+    ml[0] = ml[1] = float(x->dmin) * sc[1];
+}
+
+static inline void nax_sub_scale(device const block_q6_K * x, short n, thread float * dl, thread float * ml) {
+    FOR_UNROLL (short i = 0; i < 2; i++) {
+        dl[i] = float(x->d) * x->scales[2*n + i];
+        ml[i] = dl[i]*32.0f;
+    }
+}
+
+static inline uint nax_sub_bits(device const block_q4_K * x, short n, short i) {
+    const uint q = ((device const uint *) (x->qs + 32*(n/2)))[i];
+    return ((n & 1) ? q >> 4 : q) & 0x0F0F0F0F;
+}
+
+static inline uint nax_sub_bits(device const block_q5_K * x, short n, short i) {
+    const uint q = ((device const uint *) (x->qs + 32*(n/2)))[i];
+    const uint h = ((device const uint *) (x->qh))[i];
+    return (((n & 1) ? q >> 4 : q) & 0x0F0F0F0F) | (((h >> n) & 0x01010101) << 4);
+}
+
+static inline uint nax_sub_bits(device const block_q6_K * x, short n, short i) {
+    const short g = n/4;
+    const short r = n%4;
+    const uint  l = as_type<uint>(uchar4(((device const packed_uchar4 *) (x->ql + 64*g + 32*(r & 1)))[i]));
+    const uint  h = as_type<uint>(uchar4(((device const packed_uchar4 *) (x->qh + 32*g))[i]));
+    return ((r > 1 ? l >> 4 : l) & 0x0F0F0F0F) | (((h >> (2*r)) & 0x03030303) << 4);
+}
+
+// GGML_METAL_MM_ID_NAX: the products of kernel_mul_mm_id_tensor_sub without threadgroup memory. Each simdgroup takes 32 rows of the
+// weights and up to 16*TM entries of the expert, unpacks into registers and multiplies there, so no thread waits for another one
+template<typename block_q, short TM>
+[[kernel, max_total_threads_per_threadgroup(OP_MUL_MM_ID_NAX_SG*32)]]
+void kernel_mul_mm_id_nax(
+        constant ggml_metal_kargs_mul_mm_id & args,
+        device const char * src0,
+        device const char * src1,
+        device const uint32_t * htpe,
+        device const  int32_t * hids,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short TN = 2; // 16 rows of the weights each
+
+    // the grid is sized by a static upper bound, so the tail early exits
+    const int tile = tgpig.y;
+    if (tile >= (int) htpe[0]) {
+        return;
+    }
+
+    const int im  = htpe[1 + 3*tile];     // expert
+    const int idb = htpe[1 + 3*tile + 1]; // first entry of this tile in hids
+
+    const short nr1 = (short) min(htpe[1 + 3*tile + 2], (uint32_t) (16*TM));
+    const short nf  = (nr1 + 15)/16;
+
+    // a simdgroup past the last row repeats the last ones: all of them have to reach the barriers
+    const int n0 = min((int) (tgpig.x*OP_MUL_MM_ID_NAX_SG + sgitg)*(16*TN), args.ne0 - 16*TN);
+
+    const short2 sc = nax_coord(tiisg);
+
+    device const float   * pa[TM][2];
+    device const block_q * pb[TN][2];
+
+    // entries past the end repeat the last one and are not stored
+    FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+        FOR_UNROLL (short i = 0; i < 2; ++i) {
+            const int id = hids[idb + min((short) (mm*16 + sc.y + i*8), (short) (nr1 - 1))];
+
+            pa[mm][i] = (device const float *) (src1
+                + args.nb12*(id / args.ne20)
+                + args.nb11*((id % args.ne20) % args.ne11)) + sc.x;
+        }
+    }
+    FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+        FOR_UNROLL (short i = 0; i < 2; ++i) {
+            pb[nn][i] = (device const block_q *) (src0 + args.nb02*im + args.nb01*(n0 + nn*16 + sc.y + i*8));
+        }
+    }
+
+    vec<float, 8> c[TM][TN];
+    FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+        FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+            c[mm][nn] = 0.0f;
+        }
+    }
+
+    // K is a multiple of 256
+    #pragma clang loop unroll(disable)
+    for (int kb = 0; kb < args.ne00/256; ++kb) {
+        // keep the simdgroups of the threadgroup close together so that they hit the same cache lines
+        threadgroup_barrier(mem_flags::mem_none);
+
+        #pragma clang loop unroll(disable)
+        for (short n = 0; n < 8; ++n) {
+            volatile int compiler_barrier;
+
+            vec<half, 8> b[TN][2];
+
+            FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+                FOR_UNROLL (short i = 0; i < 2; ++i) {
+                    device const block_q * x = pb[nn][i] + kb;
+
+                    float dl[2];
+                    float ml[2];
+                    nax_sub_scale(x, n, dl, ml);
+
+                    FOR_UNROLL (short kk = 0; kk < 2; ++kk) {
+                        const half4 v = half4(dl[kk]*float4(as_type<uchar4>(nax_sub_bits(x, n, kk*4 + sc.x/4))) - ml[kk]);
+                        b[nn][kk][i*4 + 0] = v[0];
+                        b[nn][kk][i*4 + 1] = v[1];
+                        b[nn][kk][i*4 + 2] = v[2];
+                        b[nn][kk][i*4 + 3] = v[3];
+                    }
+                }
+            }
+
+            FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+                if (mm < nf) {
+                    vec<half, 8> a[2];
+
+                    FOR_UNROLL (short i = 0; i < 2; ++i) {
+                        FOR_UNROLL (short kk = 0; kk < 2; ++kk) {
+                            const half4 v = half4(*((device const float4 *) (pa[mm][i] + kb*256 + n*32 + kk*16)));
+                            a[kk][i*4 + 0] = v[0];
+                            a[kk][i*4 + 1] = v[1];
+                            a[kk][i*4 + 2] = v[2];
+                            a[kk][i*4 + 3] = v[3];
+                        }
+                    }
+
+                    FOR_UNROLL (short kk = 0; kk < 2; ++kk) {
+                        nax_mma<float, half, half, true>(c[mm][0], c[mm][1], a[kk], b[0][kk], b[1][kk]);
+                    }
+                }
+            }
+
+            (void) compiler_barrier;
+        }
+    }
+
+    FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+        FOR_UNROLL (short i = 0; i < 2; ++i) {
+            const short r = mm*16 + sc.y + i*8;
+            if (r >= nr1) {
+                continue;
+            }
+
+            const int id = hids[idb + r];
+
+            device float * d = (device float *) dst + n0 + sc.x
+                + (uint64_t) (id % args.ne20)*args.ne0
+                + (uint64_t) (id / args.ne20)*args.ne1*args.ne0;
+
+            FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+                *((device float4 *) (d + nn*16)) = float4(c[mm][nn][i*4 + 0], c[mm][nn][i*4 + 1], c[mm][nn][i*4 + 2], c[mm][nn][i*4 + 3]);
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mm_id_nax<block_q4_K, 4>) mul_mm_id_nax_t;
+
+template [[host_name("kernel_mul_mm_id_nax_q4_K_nr64")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_q4_K, 4>;
+template [[host_name("kernel_mul_mm_id_nax_q5_K_nr64")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_q5_K, 4>;
+template [[host_name("kernel_mul_mm_id_nax_q6_K_nr64")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_q6_K, 4>;
+template [[host_name("kernel_mul_mm_id_nax_q4_K_nr32")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_q4_K, 2>;
+template [[host_name("kernel_mul_mm_id_nax_q5_K_nr32")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_q5_K, 2>;
+template [[host_name("kernel_mul_mm_id_nax_q6_K_nr32")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_q6_K, 2>;
+#endif
+
 typedef decltype(kernel_mul_mm_id_tensor_sub<block_q4_K>) mul_mm_id_tensor_sub_t;
 
 template [[host_name("kernel_mul_mm_id_tensor_sub_q4_K")]] kernel mul_mm_id_tensor_sub_t kernel_mul_mm_id_tensor_sub<block_q4_K>;

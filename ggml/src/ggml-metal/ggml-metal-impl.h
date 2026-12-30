@@ -165,6 +165,7 @@
 #define OP_MUL_MM_NAX_WN 4
 #define OP_MUL_MM_NAX_BK 256      // K step between threadgroup barriers
 #define OP_MUL_MM_NAX_KSPLIT 4096 // K partition of the split-K dispatches
+#define OP_MUL_MM_ID_NAX_SG 4      // simdgroups per threadgroup, 32 rows of the weights each
 
 #define OP_FLASH_ATTN_EXT_VEC_NQPSG 1
 #define OP_FLASH_ATTN_EXT_VEC_NCPSG 32

@@ -84,6 +84,7 @@ bool ggml_metal_mul_mm_id_map0_supported_ne20(int64_t ne20);
 
 // true if the grouped tensor kernel for mat-mul-id op unpacks whole sub-blocks once for tiles of 64 entries
 bool ggml_metal_op_mul_mat_id_tensor_sub(const struct ggml_tensor * op);
+int  ggml_metal_op_mul_mat_id_nax(const struct ggml_tensor * op); // entries per tile, 0: not used
 
 // chunks of tokens that the id map of a grouped mat-mul-id op is built in, 1 = one threadgroup does it all
 int ggml_metal_op_mul_mat_id_map_chunks(const struct ggml_tensor * op);

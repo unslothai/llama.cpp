@@ -4166,7 +4166,16 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
 
             const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op, pipeline.nr1);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
+            if (pipeline.nr0 > 0) {
+                static std::atomic<bool> logged { false };
+                if (!logged.exchange(true)) {
+                    GGML_LOG_INFO("%s: GGML_METAL_MM_ID_NAX engaged\n", __func__);
+                }
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + pipeline.nr0 - 1)/pipeline.nr0, max_tiles, 1, 32, OP_MUL_MM_ID_NAX_SG, 1);
+            } else {
+                ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
+            }
         }
     } else {
         auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
