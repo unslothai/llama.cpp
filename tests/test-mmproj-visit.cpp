@@ -250,7 +250,7 @@ static void test_pool(const projector & p, llama_model * model) {
     const auto ref = encode(p, visit.get(), 640, 480);
     const size_t n_more = mtmd_get_visit_stats(visit.get()).n_more;
     GGML_ASSERT(n_more > 0);
-    g_cap = g_used + n_more + (8u << 20);
+    g_cap = g_used + n_more + (24u << 20); // 20 MiB are always asked for
     g_says_pool = true;
     for (const auto & [size, exact, on_card] : std::vector<std::tuple<size_t, const char *, bool>> { { 0, "1", true }, { 32u << 20, "1", false }, { 32u << 20, "0", true } }) {
         g_pool_size = size;

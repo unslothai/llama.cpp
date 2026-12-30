@@ -225,7 +225,7 @@ static size_t mtmd_graph_temp_size(ggml_cgraph * gf, ggml_backend_dev_t dev, siz
         }
     }
     if (pool_size != nullptr) {
-        size_t sum = 4u << 20; // the pool rounds up
+        size_t sum = 20u << 20; // the pool rounds up, and with the first pictures up to 18 MiB more stay with the text model (T4)
         for (const auto & it : mm_type) {
             sum += it.second;
         }
