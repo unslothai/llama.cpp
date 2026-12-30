@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-kv-cache.h"
@@ -209,6 +211,10 @@ int main() {
         GGML_ASSERT(kv.seq_pos_max(0) == 4);
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // a sequence that is dropped with its data is wiped one run of adjacent cells at a time, a device waits for every call
     {
         std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
@@ -343,6 +349,7 @@ int main() {
         ggml_backend_tensor_get(k, data.data(), 4*row, data.size());
         GGML_ASSERT(std::all_of(data.begin(), data.end(), [](uint8_t x) { return x == 1; }));
     }
+    // SPDX-SnippetEnd
 
     // SWA cells shared by several sequences (e.g. after seq_cp in a unified cache) must be reused once they
     // are masked for all of their sequences, otherwise they stay occupied forever
