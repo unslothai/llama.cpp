@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -243,6 +245,10 @@ void kernel_mul_mm_nax_f16(
             args, src0, src1, dst, tgpig, tiisg, sgitg);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 [[kernel, max_total_threads_per_threadgroup(OP_MUL_MM_NAX_WM*OP_MUL_MM_NAX_WN*32)]]
 void kernel_mul_mm_nax_f16_f32(
         constant ggml_metal_kargs_mul_mm_nax & args,
@@ -411,6 +417,7 @@ kernel void kernel_hc_lo_f16(
         }
     }
 }
+// SPDX-SnippetEnd
 #endif // GGML_METAL_HAS_TENSOR
 
 // each block_q contains 16*nl weights

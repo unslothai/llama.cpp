@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-ops.h"
 
 #include "ggml.h"
@@ -3904,6 +3906,10 @@ static void ggml_metal_op_mul_mat_nax_dispatch(ggml_metal_op_t ctx, const ggml_t
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // f16 copy of a contiguous Q8_0 matrix
 static void ggml_metal_op_hc_dequant(ggml_metal_op_t ctx, const ggml_tensor * w, ggml_metal_buffer_id bid_dst) {
     ggml_metal_encoder_t enc = ctx->enc;
@@ -4022,6 +4028,7 @@ static int ggml_metal_op_hc_branch(ggml_metal_op_t ctx, int idx, int n_fuse) {
 
     return n_fuse;
 }
+// SPDX-SnippetEnd
 
 static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-fusion.h"
 
 #include "ggml-metal-common.h"
@@ -470,6 +472,10 @@ static bool ggml_metal_fusion_check_hc_tail_attn(
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static int32_t ggml_metal_fusion_uses(const ggml_cgraph * gf, const ggml_tensor * t) {
     const size_t pos = ggml_hash_find(&gf->visited_hash_set, t);
     return ggml_bitset_get(gf->visited_hash_set.used, pos) ? gf->use_counts[pos] : 0;
@@ -587,6 +593,7 @@ static bool ggml_metal_fusion_check_hc_branch(
 
     return true;
 }
+// SPDX-SnippetEnd
 
 static bool ggml_metal_fusion_check_norm_mul_sigmul(
         const ggml_metal_fusion       * fusion,
@@ -2520,6 +2527,10 @@ static void ggml_metal_fusion_add_pattern_alloc_deps(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // HC_BRANCH writes the scaled rows, the silu rows and the mixed rows while their sources are still read, and it keeps the weights
 // in the memory of the up product from the down product on: the sources and the down product must live that long
 static bool ggml_metal_fusion_add_hc_branch_deps(
@@ -2563,6 +2574,7 @@ static bool ggml_metal_fusion_add_hc_branch_deps(
 
     return true;
 }
+// SPDX-SnippetEnd
 
 void ggml_metal_fusion_add_alloc_deps(
         void * user_data,
