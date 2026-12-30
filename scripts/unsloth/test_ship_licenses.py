@@ -57,6 +57,7 @@ class ShipLicenses(unittest.TestCase):
         """Windows has another default encoding, so no file may be read or written without a named one: Python warns with the line."""
         holder = "Copyright \u00a9 2023 J\u00fcrgen \u5f20 Inc.\n"
         self.write("src/licenses/LICENSE-mlx", holder)
+        self.write("src/UNSLOTH_BASE_FALLBACK.txt", "older base\n")
         cfg = dict.fromkeys(("tag", "source_repo", "commit", "source_ref_kind", "arch", "profile", "klass", "toolkit_line", "docker_image"), "x")
         cfg |= {"src_dir": str(self.src), "bin_dir": str(self.bin), "line": "cuda13", "rank": "1"}
         code = f"import pathlib, package_bundle as pb; pb.write_metadata(pathlib.Path({str(self.bin)!r}), pb.STRATEGIES['linux'], {cfg!r}, ['75'])"
@@ -64,6 +65,7 @@ class ShipLicenses(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotRegex(r.stderr, r"(read_text|write_text|open)\(")
         self.assertIn(holder, self.out())
+        self.assertIn("base-tag fallback: older base\n", (self.bin / "BUILD_INFO.txt").read_text(encoding="utf-8"))
         self.assertEqual(self.run_it().returncode, 0)
 
     def test_the_cuda_packager_ships_them_too(self):

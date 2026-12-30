@@ -386,7 +386,7 @@ def write_metadata(stage: Path, strategy: PlatformStrategy, cfg: dict, sms: list
     # Written by the resolve step only when it built an older base than the newest aged tag (pick_base.py).
     fallback = Path(cfg["src_dir"]) / "UNSLOTH_BASE_FALLBACK.txt"
     if fallback.is_file():
-        build_info.append(f"base-tag fallback: {fallback.read_text(encoding="utf-8").strip()}")
+        build_info.append(f"base-tag fallback: {fallback.read_text(encoding='utf-8').strip()}")
     if runtime:
         build_info.append(f"cuda runtime: {runtime['text']}")
     (stage / "BUILD_INFO.txt").write_text("\n".join(build_info) + "\n", encoding="utf-8")
