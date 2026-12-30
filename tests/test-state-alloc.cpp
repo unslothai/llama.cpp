@@ -140,7 +140,7 @@ static int test_left_to_the_copy(const std::string & mode) {
     return 0;
 }
 
-// hardly any RAM is free: the cached model files make room for a new buffer, all splits, but not a file that is mapped, and not when enough is free
+// new memory comes slowly and hardly any is free: the cached model files make room for a new buffer, all splits, but not a file that is mapped, and not when enough is free
 static int test_files() {
 #if defined(__linux__)
     const size_t size = size_t(64) << 20;
@@ -170,6 +170,9 @@ static int test_files() {
         common_state_trim();
     };
     setenv("LLAMA_STATE_MEMINFO", "test-state-alloc-files.txt", 1);
+    setenv("LLAMA_STATE_TEST_SLOW", "1", 1);
+    setenv("LLAMA_STATE_BUDDYINFO", "/nonexistent/buddyinfo", 1);
+    setenv("LLAMA_STATE_POPULATE", "0", 1);
     posix_fadvise(fds[0], 0, 0, POSIX_FADV_DONTNEED);
     const bool can_drop = n_cached(fds[0]) == 0; // not on a tmpfs
     { std::ifstream f(names[0], std::ios::binary); std::string all(size, 0); f.read(&all[0], size); }
@@ -178,7 +181,7 @@ static int test_files() {
     printf("files: %zu + %zu pages cached, the system can give them back: %d\n", n0, n1, can_drop);
     if (can_drop && n0 > 0 && n1 > 0) {
         common_state_set_files({ names[0] });
-        save("4000000"); // enough is free
+        save("8000000"); // enough is free
         assert(n_cached(fds[0]) == n0 && n_cached(fds[1]) == n1);
         volatile char * used = static_cast<volatile char *>(mmap(nullptr, size, PROT_READ, MAP_SHARED, fds[1], 0)); // the weights are read from it
         assert(used != MAP_FAILED && used[0] == 'x');

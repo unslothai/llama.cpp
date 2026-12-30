@@ -4078,8 +4078,9 @@ static bool common_state_is_mapped(const struct stat & st) {
     return false;
 }
 
-// Without free RAM the kernel looks for memory while the next request waits: it moves programs to swap, compacts, and searches the memory that is pinned
-// for the GPU, for up to minutes. The cached model file is given back in a few ms for each GiB instead
+// Called when the pages of a buffer come slowly, size: what is still missing. With little free RAM the kernel sometimes looks for memory for seconds while the
+// next request waits: it moves programs to swap, compacts, and searches the memory that is pinned for the GPU. The cached model file is given back in a few ms
+// for each GiB instead. Mostly the kernel does the same by itself and fast, and then the file stays in the cache for the next load
 static void common_state_make_room(size_t size) {
     static const bool is_off = [] {
         const char * env = getenv("LLAMA_STATE_DROP_CACHE");
@@ -4088,9 +4089,10 @@ static void common_state_make_room(size_t size) {
     if (is_off) {
         return;
     }
-    const size_t gib  = size_t(1) << 30;
     size_t mem_free = common_state_meminfo("MemFree:");
-    if (mem_free == SIZE_MAX || mem_free >= size + gib) {
+    const size_t mem_total = common_state_meminfo("MemTotal:");
+    const size_t want = size + std::min(size_t(4) << 30, mem_total/16);
+    if (mem_free == SIZE_MAX || mem_total == SIZE_MAX || mem_free >= want) {
         return;
     }
     auto & files = common_state_get_files();
@@ -4103,7 +4105,7 @@ static void common_state_make_room(size_t size) {
         files.offset = 0;
     }
     const size_t before = mem_free;
-    while (files.i_file < files.paths.size() && mem_free < size + 2*gib) {
+    while (files.i_file < files.paths.size() && mem_free < want) {
         const int fd = open(files.paths[files.i_file].c_str(), O_RDONLY | O_CLOEXEC);
         struct stat st;
         const bool ok = fd >= 0 && fstat(fd, &st) == 0 && files.offset < st.st_size && !common_state_is_mapped(st);
@@ -4124,7 +4126,7 @@ static void common_state_make_room(size_t size) {
         mem_free = common_state_meminfo("MemFree:");
     }
     if (mem_free > before) {
-        LOG_INF("%s: %.0f MiB for a saved state, free RAM %.0f -> %.0f MiB: the cached model file made room\n", __func__,
+        LOG_INF("%s: slow memory, %.0f MiB missing for a saved state, free RAM %.0f -> %.0f MiB: the cached model file made room\n", __func__,
                 size/1024.0/1024.0, before/1024.0/1024.0, mem_free/1024.0/1024.0);
     }
 }
@@ -4204,6 +4206,39 @@ static void common_state_populate(void * ptr, size_t size) {
     populate(head, head + part);
     for (auto & w : workers) {
         w.join();
+    }
+}
+
+// 3 ms for each MiB: small pages take about 0.3 ms, 1 to 3 ms on virtual machines that get their memory from the host first
+static bool common_state_is_slow(int64_t t_us, size_t size) {
+    static const bool is_test = getenv("LLAMA_STATE_TEST_SLOW") != nullptr; // all of it is slow, for tests
+    return is_test || t_us > (int64_t) (3000*(size >> 20));
+}
+
+// the same step by step, so that slow memory is seen before the copy
+static void common_state_populate_watched(char * ptr, size_t size) {
+    if (!common_state_stall_rule()) {
+        common_state_populate(ptr, size);
+        return;
+    }
+#ifndef MADV_POPULATE_WRITE
+    constexpr int MADV_POPULATE_WRITE = 23;
+#endif
+    const int    n_thr = common_state_populate_threads();
+    const size_t step  = n_thr > 1 ? size_t(64) << 20 : size_t(8) << 20;
+    for (size_t off = 0; off < size; off += step) {
+        const size_t  n  = std::min(step, size - off);
+        const int64_t t0 = common_state_now_us();
+        if (n_thr > 0) {
+            common_state_populate(ptr + off, n);
+        } else if (madvise(ptr + off, n, MADV_POPULATE_WRITE) != 0) {
+            for (size_t i = 0; i < n; i += 4096) {
+                static_cast<volatile char *>(ptr)[off + i] = 0;
+            }
+        }
+        if (common_state_is_slow(common_state_now_us() - t0, n)) {
+            common_state_make_room(size - off - n);
+        }
     }
 }
 
@@ -4438,7 +4473,7 @@ static void * common_state_alloc_impl(size_t size) {
             lock.unlock();
             // the rest needs the same watch as a new buffer: without it each of its huge pages may wait for a compaction during the copy
             if (!(huge && common_state_stall_rule() && common_state_thp_defrag_inline() && common_state_fault_huge(ptr + done, cap - done, cap - done))) {
-                common_state_populate(ptr + done, cap - done);
+                common_state_populate_watched(ptr + done, cap - done);
             }
             return ptr;
         }
@@ -4453,7 +4488,6 @@ static void * common_state_alloc_impl(size_t size) {
     for (void * p : release) {
         free(p);
     }
-    common_state_make_room(cap);
     void * ptr = nullptr;
     if (posix_memalign(&ptr, COMMON_STATE_HUGE_ALIGN, cap) != 0) {
         throw std::bad_alloc();
@@ -4465,7 +4499,7 @@ static void * common_state_alloc_impl(size_t size) {
         madvise(ptr, cap, MADV_NOHUGEPAGE); // the kernel would try huge pages all the same, and nobody would see that they are slow
     }
     if (!is_ready) {
-        common_state_populate(ptr, cap);
+        common_state_populate_watched(static_cast<char *>(ptr), cap);
     }
     std::lock_guard<std::mutex> lock(pool.mutex);
     try {
@@ -4616,7 +4650,6 @@ bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit) {
         for (const auto & buf : release) {
             free(buf.first);
         }
-        common_state_make_room(cap);
         void * ptr = nullptr;
         if (posix_memalign(&ptr, COMMON_STATE_HUGE_ALIGN, cap) != 0) {
             return false;
@@ -4633,6 +4666,7 @@ bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit) {
     char * beg = static_cast<char *>(pool.part_ptr) + pool.part_done;
     const size_t left = pool.part_cap - pool.part_done;
     const size_t n    = std::min(left, size_t(8) << 20);
+    const int64_t t0  = common_state_now_us();
     if (pool.part_huge && common_state_thp_defrag_inline()) {
         const bool ok = common_state_fault_huge(beg, left, n);
         pool.part_huge = ok || !common_state_stall_rule(); // the rest has small pages now
@@ -4640,6 +4674,9 @@ bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit) {
     common_state_populate(beg, n);
     for (size_t off = 0; off < n; off += 4096) {
         static_cast<volatile char *>(beg)[off] = 0; // where the kernel does not know the call above
+    }
+    if (common_state_stall_rule() && common_state_is_slow(common_state_now_us() - t0, n)) {
+        common_state_make_room(left - n);
     }
     pool.part_done += n;
     if (pool.part_done == pool.part_cap) {
