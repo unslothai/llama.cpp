@@ -6,46 +6,6 @@
 // the operands are set by hand, which needs the cooperative tensors of OS 26.2
 #ifdef GGML_METAL_HAS_OS_26_2
 
-// register fragments of the matrix units (port of LXD-8/llama.cpp metal-m5 de640a479, MIT): each lane holds rows fm and fm + 8, columns fn .. fn + 3 of a 16x16 fragment
-// the layout follows MLX steel/gemm/nax.h (MIT, Apple Inc.)
-static inline short2 nax_coord(ushort lane) {
-    const short qid = lane >> 2;
-    const short fm  = (qid & 4) | ((lane >> 1) & 3);
-    const short fn  = ((qid & 2) | (lane & 1))*4;
-    return short2(fn, fm);
-}
-
-// C[16x32] += A[16x16] * B, with B given as two 16x16 fragments along N (transposed when TB)
-template<typename CT, typename AT, typename BT, bool TB>
-static inline void nax_mma(
-        thread vec<CT, 8> & c0, thread vec<CT, 8> & c1,
-        thread const vec<AT, 8> & a,
-        thread const vec<BT, 8> & b0, thread const vec<BT, 8> & b1) {
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, TB, true,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-
-    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
-
-    auto ca = op.template get_left_input_cooperative_tensor <AT, BT, CT>();
-    auto cb = op.template get_right_input_cooperative_tensor<AT, BT, CT>();
-    auto cc = op.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(ca)>, remove_addrspace_t<decltype(cb)>, CT>();
-
-    FOR_UNROLL (short i = 0; i < 8; ++i) {
-        ca[i]     = a[i];
-        cb[i]     = b0[i];
-        cb[8 + i] = b1[i];
-        cc[i]     = c0[i];
-        cc[8 + i] = c1[i];
-    }
-
-    op.run(ca, cb, cc);
-
-    FOR_UNROLL (short i = 0; i < 8; ++i) {
-        c0[i] = cc[i];
-        c1[i] = cc[8 + i];
-    }
-}
-
 // GGML_METAL_GDN_BLOCKS: the gated delta net over blocks of tokens, so that the products run on the matrix units
 //
 // a token t of a block decays the state, reads it with its key, corrects it by delta and reads it with its query:
