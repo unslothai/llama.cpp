@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-logits-bsum.h"
 
@@ -2629,6 +2631,10 @@ int32_t llama_context::get_logits_topk_ith(int32_t i, const llama_token ** ids, 
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 int32_t llama_context::get_logits_bsum_ith(int32_t i, float * hi, const float ** bsum) {
     output_reorder();
 
@@ -2673,6 +2679,7 @@ bool llama_context::get_logits_part_ith(int32_t i, int32_t j0, int32_t n, float 
         return false;
     }
 }
+// SPDX-SnippetEnd
 
 void llama_context::logits_dev_fetch(int64_t row0, int64_t n_rows) {
     if (!logits_dev.on || logits.data == nullptr) {
