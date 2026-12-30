@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -2174,6 +2176,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // up to n_max token ids for a restricted draft head, sorted: every control / user-defined token, then the byte-level alphabet
 // and the BPE tokens by merge rank (an earlier merge joined a more frequent pair), or SPM / UGM tokens by score
 static std::vector<llama_token> llama_draft_vocab(const llama_vocab & vocab, int32_t n_max) {
@@ -2228,6 +2234,7 @@ static std::vector<llama_token> llama_draft_vocab(const llama_vocab & vocab, int
     std::sort(ids.begin(), ids.end());
     return ids;
 }
+// SPDX-SnippetEnd
 
 // the MTP draft step of these models projects onto the whole vocabulary (248k rows) at every drafted token; a copy of the rows of
 // the most frequent tokens makes it a fraction of that, and the target still verifies every draft. Made on first use, so a target
@@ -2298,6 +2305,10 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
     if (!plain) {
         return;
     }
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     const std::vector<llama_token> ids = llama_draft_vocab(vocab, n_max);
     const int64_t n_sub = (int64_t) ids.size();
     if (n_sub == 0 || n_sub * 10 > (int64_t) n_vocab * 9) {
@@ -2417,6 +2428,7 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
         draft_head.in[t] = 1;
     }
     pimpl->draft_head_buf = { std::move(ctx), std::move(buf) };
+    // SPDX-SnippetEnd
 }
 
 // tokens outside the subset the restricted head really carries (its membership bitmap, not an id cutoff); builds the head on
