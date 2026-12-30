@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "mtmd-subcontext.h"
 #include "models/models.h"
 #include "mtmd-impl.h"
@@ -855,6 +857,10 @@ static llama_model * mtmd_voxcpm2_res_load(const char * fname, ggml_backend_dev_
     return model;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // LLAMA_MMPROJ_VISIT=1 (default 0): a projector that stays in host memory (--no-mmproj-offload) encodes on the GPU all the same. Each weight goes to
 // the device for the node that reads it, into the compute buffer of the idle text model: the device holds nothing of the projector before and
 // after, and nothing more than without a picture as long as the graph fits in that buffer. A graph that is larger, or a text model that cannot
@@ -886,6 +892,7 @@ static bool mtmd_visit_pin(const char * fname) {
     const uint64_t avail = llama_moe_cache_available_memory();
     return ec || avail == 0 || avail >= size + (4ull << 30);
 }
+// SPDX-SnippetEnd
 
 struct mtmd_context {
     // must outlive the subcontexts below
@@ -1813,6 +1820,10 @@ static bool mtmd_gpu_oom_cpu_fallback_enabled() {
     return env == nullptr || atoi(env) != 0;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static size_t mtmd_visit_free_min() {
     const char * env = getenv("LLAMA_MMPROJ_VISIT_FREE_MIB");
     return (size_t) (env ? std::max(0, atoi(env)) : 384) << 20;
@@ -1933,6 +1944,7 @@ static int32_t mtmd_encode_visit_or_cpu(mtmd_context * ctx, bool can_visit, cons
     }
     return run();
 }
+// SPDX-SnippetEnd
 
 mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         const struct llama_model * text_model,
