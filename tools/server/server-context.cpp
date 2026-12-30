@@ -11698,6 +11698,30 @@ void server_context::set_video_decoder(const mtmd_helper_video_decoder * decoder
 // server_routes
 //
 
+// Plain OAI completions can carry a token sequence, a batch of token sequences,
+// or a batch of strings even when a projector is loaded. Do not admit media objects.
+static bool mtmd_completion_array(const json & prompt, const llama_vocab * vocab) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_SERVER_MTMD_PROMPT_ARRAYS");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    if (!enabled || !prompt.is_array() || prompt.empty()) {
+        return false;
+    }
+
+    if (prompt.front().is_string()) {
+        return std::all_of(prompt.begin(), prompt.end(), [](const json & p) { return p.is_string(); });
+    }
+    // Check before conversion to llama_token so large JSON integers cannot wrap.
+    const uint64_t n_vocab = llama_vocab_n_tokens(vocab);
+    const auto tokens = [n_vocab](const json & p) {
+        return p.is_array() && !p.empty() && std::all_of(p.begin(), p.end(), [n_vocab](const json & id) {
+            return id.is_number_integer() && id.get<uint64_t>() < n_vocab;
+        });
+    };
+    return tokens(prompt) || std::all_of(prompt.begin(), prompt.end(), tokens);
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
@@ -11744,6 +11768,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         if (chat_session.has_template()) {
             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
             inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
+        } else if (res_type == TASK_RESPONSE_TYPE_OAI_CMPL && ctx_server.mctx != nullptr && files.empty() &&
+                   mtmd_completion_array(prompt, ctx_server.vocab)) {
+            if (prompt.front().is_string()) {
+                // Match scalar MTMD tokenization, including the media marker check.
+                for (const auto & text : prompt) {
+                    inputs.push_back(process_mtmd_prompt(ctx_server.mctx, text.get<std::string>(), files, ctx_server.init_opt));
+                }
+            } else {
+                inputs = tokenize_input_prompts(ctx_server.vocab, nullptr, prompt, true, true, ctx_server.init_opt);
+            }
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
