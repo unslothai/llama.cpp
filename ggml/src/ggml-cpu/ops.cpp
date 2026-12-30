@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ops.h"
 
 #include "ggml-cpu.h"
@@ -12259,6 +12261,10 @@ static const struct {
     { "ggml_internal_saxpy", ggml_compute_forward_internal_saxpy },
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // DFlash2 grouped dynamic depthwise convolution:
 //   src[0] hidden  F32 [hidden_size, n_tokens]
 //   src[1] dynamic F32 [2 * kernel_size * n_groups, n_tokens]
@@ -12327,6 +12333,7 @@ static void ggml_compute_forward_internal_dflash2_conv(
         dst_d[idx] = acc;
     }
 }
+// SPDX-SnippetEnd
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
     for (const auto & op : ggml_internal_ops) {

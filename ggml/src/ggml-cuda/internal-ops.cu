@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "internal-ops.cuh"
 
 #include <algorithm>
@@ -653,6 +655,10 @@ struct ggml_cuda_internal_op {
     void (*forward)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #define CUDA_DFLASH2_CONV_BLOCK_SIZE 256
 
 static __global__ void dflash2_conv_f32(
@@ -765,6 +771,7 @@ static void ggml_cuda_internal_dflash2_conv(ggml_backend_cuda_context & ctx, ggm
         (int32_t) hidden_size, (int32_t) block_size, (int32_t) kernel_size,
         (int32_t) group_size, (int32_t) n_groups, (int32_t) n_taps, (int32_t) side);
 }
+// SPDX-SnippetEnd
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
