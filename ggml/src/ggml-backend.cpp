@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // Note: porting this file to C++ is a work in progress
 
 #ifdef _WIN32
@@ -2730,6 +2732,10 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the split and allocation of one graph: the scheduler tables, the graph copy and the split context (input copies) as they were after
 // ggml_backend_sched_alloc_graph; the tensors of the graph itself are not saved, they keep their sources and addresses until the
 // caller changes them
@@ -2889,6 +2895,7 @@ bool ggml_backend_sched_plan_restore(ggml_backend_sched_t sched, ggml_backend_sc
 void ggml_backend_sched_plan_free(ggml_backend_sched_plan_t plan) {
     delete plan;
 }
+// SPDX-SnippetEnd
 
 enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     enum ggml_status err = ggml_backend_sched_graph_compute_async(sched, graph);
