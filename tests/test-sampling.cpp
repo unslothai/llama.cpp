@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "llama.h"
 
@@ -98,6 +100,10 @@ static void test_dist_singleton_rng() {
     llama_sampler_free(control);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // dist on logits with -inf (grammar masking, zero temperature), as hex of every probability and the selected tokens
 static std::string dist_dump() {
     std::string out;
@@ -179,6 +185,7 @@ static void test_dist_fp_traps() {
     printf("%s: OK\n", __func__);
 #endif
 }
+// SPDX-SnippetEnd
 
 static void test_temp(const std::vector<float> & probs, const std::vector<float> & probs_expected, float temp) {
     sampler_tester tester(probs, probs_expected);

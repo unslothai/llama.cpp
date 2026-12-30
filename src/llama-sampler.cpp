@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-sampler.h"
 
 #include "llama-impl.h"
@@ -269,6 +271,10 @@ static void llama_log_softmax(float * array, size_t size) {
 }
 */
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the max logit as the loop `max_l = std::max(max_l, data[i].logit)` over i = 1 .. size - 1 returns it, from 8 independent running maxima
 // (a < b ? b : a) skips a NaN like the loop does, a NaN at data[0] stays the result, and equal non-NaN floats are the same bits except +0 and -0, so a zero result is recomputed with the loop
 static float llama_token_data_max_logit(const llama_token_data * data, size_t size) {
@@ -400,6 +406,7 @@ static bool llama_sampler_expf4_ok() {
     return ok;
 }
 #endif
+// SPDX-SnippetEnd
 
 static void llama_sampler_temp_impl(llama_token_data_array * cur_p, float temp) {
     if (cur_p->size == 0) {
@@ -1326,6 +1333,10 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
         max_l = llama_token_data_max_logit(cur_p->data, cur_p->size);
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     if (!fast_disabled) {
         // the same arithmetic as the two passes below in fewer steps: the running sum of the selection pass is the running sum of the softmax pass (the same double additions in the same order), so the softmax pass keeps it at every DIST_PREFIX_BLOCK-th candidate, the selection searches those (they never decrease) and rescans one block, and the normalization is a loop of its own
         constexpr size_t DIST_PREFIX_BLOCK = 64;
@@ -1399,6 +1410,7 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
         }
         return;
     }
+    // SPDX-SnippetEnd
 
     // apply softmax to obtain the probabilities
     double sum_cum = 0.0f;
