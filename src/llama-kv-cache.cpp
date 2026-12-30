@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
@@ -1568,6 +1570,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     return updated;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 std::vector<uint32_t> llama_kv_cache::draft_window_levels(const llama_kv_cells & cells, const llama_ubatch & ubatch, uint32_t n_tokens) const {
     const uint32_t n_seq = std::min<uint32_t>(seq_to_stream.size(), LLAMA_MAX_SEQ);
     std::vector<uint32_t> n_cells[2]; // of the chats at work, of the idle ones
@@ -1615,6 +1621,7 @@ std::vector<uint32_t> llama_kv_cache::draft_window_levels(const llama_kv_cells &
     }
     return res;
 }
+// SPDX-SnippetEnd
 
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
 
