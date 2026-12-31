@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -473,7 +475,10 @@ struct server_slot {
 
         int n_text = 0;
 
-        for (int i = 0; i < (int) prompt.tokens.size(); i++) {
+        // prompt tokens feed only the penalty and DRY history here (grammar and reasoning budget skip non-generated tokens), so penalize_prompt = false starts that history at the first generated token
+        const int n_accept = task->params.sampling.penalize_prompt ? (int) prompt.tokens.size() : 0;
+
+        for (int i = 0; i < n_accept; i++) {
             const llama_token id = prompt.tokens[i];
 
             if (id != LLAMA_TOKEN_NULL) {

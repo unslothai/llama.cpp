@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-task.h"
 
 #include "build-info.h"
@@ -56,6 +58,7 @@ json task_params::to_json(bool only_metrics) const {
             {"repeat_penalty",            sampling.penalty_repeat},
             {"presence_penalty",          sampling.penalty_present},
             {"frequency_penalty",         sampling.penalty_freq},
+            {"penalize_prompt",           sampling.penalize_prompt},
             {"dry_multiplier",            sampling.dry_multiplier},
             {"dry_base",                  sampling.dry_base},
             {"dry_allowed_length",        sampling.dry_allowed_length},
@@ -108,6 +111,7 @@ json task_params::to_json(bool only_metrics) const {
         {"repeat_penalty",            sampling.penalty_repeat},
         {"presence_penalty",          sampling.penalty_present},
         {"frequency_penalty",         sampling.penalty_freq},
+        {"penalize_prompt",           sampling.penalize_prompt},
         {"dry_multiplier",            sampling.dry_multiplier},
         {"dry_base",                  sampling.dry_base},
         {"dry_allowed_length",        sampling.dry_allowed_length},
