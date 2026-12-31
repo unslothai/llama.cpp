@@ -5584,6 +5584,34 @@ size_t ggml_metal_op_flash_attn_ext_extra_idx(const ggml_tensor * op) {
     return res;
 }
 
+// GGML_METAL_FA_ROWS_CAP=1: slices (chats) that share one K/V cache are padded to the longest list, so room for all of
+// them at once is n_slices times the cache. The room holds one cache instead, and the slices that do not fit next to
+// each other go one group after the other. A value above 1 is the smallest room in rows (1: 16384). Returns the rows the room holds, 0 if there is nothing to split
+static int64_t ggml_metal_op_flash_attn_ext_rows_cap(const ggml_tensor * op) {
+    static const int64_t n_min = [] {
+        const char * env = getenv("GGML_METAL_FA_ROWS_CAP");
+        const int64_t val = env ? atoi(env) : 0;
+        if (val > 0) {
+            GGML_LOG_INFO("ggml_metal: listed cache rows are gathered in groups of chats (GGML_METAL_FA_ROWS_CAP)\n");
+        }
+        return val == 1 ? 16384 : val;
+    }();
+
+    const ggml_tensor * kv_rows = op->src[5];
+
+    if (n_min <= 0 || op->op != GGML_OP_FLASH_ATTN_EXT || !kv_rows || kv_rows->ne[1] < 2 || !op->src[3] || op->src[4] ||
+        op->src[6] || op->src[7] || op->src[1]->ne[3] != 1 || ggml_is_quantized(op->src[1]->type) ||
+        (op->src[3]->ne[3] != 1 && op->src[3]->ne[3] != kv_rows->ne[1]) ||
+        ggml_metal_op_flash_attn_ext_has_hot(op) || ggml_metal_op_flash_attn_ext_use_vec(op)) {
+        return 0;
+    }
+
+    const int64_t n_rows = kv_rows->ne[0];
+    const int64_t cap    = std::max<int64_t>({ op->src[1]->ne[1], n_rows, n_min });
+
+    return cap < n_rows*kv_rows->ne[1] ? cap : 0;
+}
+
 // size of the contiguous buffers holding the K/V rows referenced by the kv_rows lists
 size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
@@ -5600,6 +5628,15 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
     const int64_t n_rows   = kv_rows->ne[0];
     const int64_t n_slices = kv_rows->ne[1];
 
+    if (const int64_t cap = ggml_metal_op_flash_attn_ext_rows_cap(op)) {
+        // a group can take the folded kernels where all slices together do not, so it is room for both
+        return ggml_metal_op_flash_attn_ext_rows_direct_k_off(op) +
+            GGML_PAD(ggml_row_size(op->src[1]->type, ne10)*(size_t) cap*ne12, 16) +
+            GGML_PAD(ggml_row_size(op->src[2]->type, ne20)*(size_t) cap*ne22, 16) +
+            (size_t) (op->src[1]->nb[1] > ggml_row_size(op->src[1]->type, ne10)*ne12 ||
+                      op->src[2]->nb[1] > ggml_row_size(op->src[2]->type, ne20)*ne22 ? cap*(op->src[1]->nb[1] + op->src[2]->nb[1]) : 0);
+    }
+
     if (ggml_metal_op_flash_attn_ext_rows_direct(op)) {
         return ggml_metal_op_flash_attn_ext_rows_direct_k_off(op) + (size_t) n_rows*n_slices*(op->src[1]->nb[1] + op->src[2]->nb[1]);
     }
@@ -5615,9 +5652,8 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
     return k_size + v_size;
 }
 
-int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
-    ggml_tensor * op = ctx->node(idx);
-
+// op_mem: the node that owns the room after the result, op is that node or a group of its slices
+static int ggml_metal_op_flash_attn_ext_impl(ggml_metal_op_t ctx, const ggml_tensor * op, const ggml_tensor * op_mem) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
@@ -5771,8 +5807,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
 
-    ggml_metal_buffer_id bid_pad = bid_dst;
-    bid_pad.offs += ggml_nbytes(op);
+    ggml_metal_buffer_id bid_pad = ggml_metal_get_buffer_id(op_mem);
+    bid_pad.offs += ggml_nbytes(op_mem);
 
     ggml_metal_buffer_id bid_blk = bid_pad;
     bid_blk.offs += ggml_metal_op_flash_attn_ext_extra_pad(op);
@@ -6781,6 +6817,62 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, 32*nwg, 1, 1);
             }
         }
+    }
+
+    return 1;
+}
+
+int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+    const ggml_tensor * op = ctx->node(idx);
+
+    const int64_t cap = ggml_metal_op_flash_attn_ext_rows_cap(op);
+    if (cap == 0) {
+        return ggml_metal_op_flash_attn_ext_impl(ctx, op, op);
+    }
+
+    const ggml_tensor * kv_rows = op->src[5];
+
+    const int64_t n_slices = kv_rows->ne[1];
+    const int64_t n_group  = std::max<int64_t>(1, cap/kv_rows->ne[0]);
+
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("%s: GGML_METAL_FA_ROWS_CAP engaged (%d chats, lists of %d rows, room for %d rows)\n",
+                __func__, (int) n_slices, (int) kv_rows->ne[0], (int) cap);
+    }
+
+    for (int64_t i = 0; i < n_slices; i += n_group) {
+        const int64_t n = std::min(n_group, n_slices - i);
+
+        ggml_tensor q = *op->src[0];
+        ggml_tensor m = *op->src[3];
+        ggml_tensor r = *kv_rows;
+        ggml_tensor d = *op;
+
+        auto take = [&](ggml_tensor & t, int dim) {
+            t.data      = (char *) t.data + i*t.nb[dim];
+            t.ne[dim]   = n;
+            t.view_offs = t.view_src ? t.view_offs + i*t.nb[dim] : 0;
+        };
+
+        take(q, 3);
+        take(d, 3);
+        take(r, 1);
+        if (m.ne[3] != 1) {
+            take(m, 3);
+        }
+
+        d.src[0] = &q;
+        d.src[3] = &m;
+        d.src[5] = &r;
+
+        if (i > 0) {
+            // the groups use the same room
+            ggml_metal_op_concurrency_reset(ctx);
+        }
+
+        ggml_metal_op_flash_attn_ext_impl(ctx, &d, op);
     }
 
     return 1;

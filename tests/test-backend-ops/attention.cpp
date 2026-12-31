@@ -1568,6 +1568,36 @@ struct test_flash_attn_ext_kv_rows_runs : public test_flash_attn_ext_kv_rows {
     }
 };
 
+// chats of very different length in one cache: the lists of all are padded to the longest one
+struct test_flash_attn_ext_kv_rows_uneven : public test_flash_attn_ext_kv_rows {
+    const bool shifted; // the first cells of the long chat are gone and later cells wrapped into the holes
+
+    std::string vars() override {
+        return test_flash_attn_ext_kv_rows::vars() + ",uneven=1," + VARS_TO_STR1(shifted);
+    }
+
+    test_flash_attn_ext_kv_rows_uneven(int64_t hs, int64_t nh, int64_t gqa, int64_t kv, int64_t nb, int64_t n_slices, ggml_type type_KV, bool shifted)
+        : test_flash_attn_ext_kv_rows(hs, nh, gqa, kv, kv, nb, n_slices, type_KV), shifted(shifted) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_kv_rows::initialize_tensors(ctx);
+
+        std::vector<ggml_fp16_t> mask(kv*nb*n_slices, ggml_fp32_to_fp16(-INFINITY));
+        for (int64_t s = 0; s < n_slices; ++s) {
+            // slice 1 has every cell, the others a few
+            const int64_t n = s == 1 ? kv : 40 + 30*s;
+            for (int64_t i = 0; i < kv; ++i) {
+                rows[s*kv + i] = i < n ? int32_t(shifted ? (i + (i/200)*7 + kv/3 + s*11) % kv : (i + s*50) % kv) : -1;
+                for (int64_t j = 0; j < nb && i < n; ++j) {
+                    mask[(s*nb + j)*kv + i] = ggml_fp32_to_fp16((i + j + s) % 13 == 0 ? -INFINITY : 0.0f);
+                }
+            }
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "r"), rows.data(), 0, rows.size()*sizeof(int32_t));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), mask.data(), 0, mask.size()*sizeof(ggml_fp16_t));
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with the sparse hint (n_kv_max) and a top-k like mask, sized for the chunked mask compaction of the
 // CUDA backend (mask->ne[0] >= 4096 cells, 256 cells per chunk up to 64k cells). The compaction lists per query tile (ncols1 =
 // 1 for up to 4 queries, else 8) the cells any query of the tile sees; the list holds min(kv, ncols1*n_kv_max) cells. Every
@@ -3478,6 +3508,14 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
     // 8-row lists shorter than the cache but long enough for the mask opt
+    for (bool shifted : { false, true }) {
+        for (int64_t nb : { 1, 3, 8, 64 }) {
+            for (int64_t n_slices : { 3, 4 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_kv_rows_uneven(256, 2, 8, 4096, nb, n_slices, GGML_TYPE_F16, shifted));
+                test_cases.emplace_back(new test_flash_attn_ext_kv_rows_uneven(128, 2, 8, 2304, nb, n_slices, GGML_TYPE_BF16, shifted));
+            }
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 4608, 8, 4));
     for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
         for (int64_t hs : { 64, 128, 256, 512 }) {
