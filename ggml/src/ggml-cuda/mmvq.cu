@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -968,7 +970,8 @@ static __device__ __forceinline__ void mul_mat_vec_q_impl(
         }
 #pragma unroll
         for (int i = 0; i < rows_per_cuda_block; ++i) {
-            const size_t row_off = (size_t) (kbx_pf + i*stride_row_x) * bs;
+            // a group passes no stride_row_x (it is 0), its rows are in row_offset
+            const size_t row_off = (size_t) (is_group ? row_offset[i] : kbx_pf + i*stride_row_x) * bs;
             for (int off = 128*tid; off < nbytes_pf; off += 128*nthreads_row) {
                 ggml_cuda_prefetch_l2((const char *) vx + row_off + off);
                 if constexpr (has_fusion) {
