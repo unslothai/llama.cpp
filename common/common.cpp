@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -94,6 +96,37 @@ common_time_meas::~common_time_meas() {
 //
 // CPU utils
 //
+
+#if defined(__linux__)
+// The mask of the logical CPUs that share a core with this one, empty if unknown.
+static std::string cpu_thread_siblings(const std::string & root, int cpu) {
+    std::ifstream f(root + "/cpu" + std::to_string(cpu) + "/topology/thread_siblings");
+    std::string line;
+    std::getline(f, line);
+    return line;
+}
+
+int32_t common_cpu_count_performance_cores(const std::string & root, const std::vector<int> & cpus, const std::function<int(int)> & is_efficiency) {
+    std::unordered_set<std::string> cores;
+    for (const int cpu : cpus) {
+        const std::string siblings = cpu_thread_siblings(root, cpu);
+        if (siblings.empty()) {
+            return -1;
+        }
+        if (cores.count(siblings)) {
+            continue; // hyperthreading isn't useful for linear algebra
+        }
+        const int efficiency = is_efficiency(cpu);
+        if (efficiency < 0) {
+            return -1;
+        }
+        if (efficiency == 0) { // efficiency cores harm lockstep threading
+            cores.insert(siblings);
+        }
+    }
+    return (int32_t) cores.size();
+}
+#endif
 
 int32_t common_cpu_get_num_physical_cores() {
 #if defined(_AIX)
@@ -199,6 +232,7 @@ static bool is_running_on_efficiency_core(void) {
     return core_type == intel_atom;
 }
 
+// Without a topology in sysfs: takes every performance core for two logical CPUs with numbers next to each other.
 static int cpu_count_math_cpus(int n_cpu) {
     int result = 0;
     for (int cpu = 0; cpu < n_cpu; ++cpu) {
@@ -225,7 +259,23 @@ static int32_t common_cpu_get_num_math_uncapped() {
     if (is_hybrid_cpu()) {
         cpu_set_t affinity;
         if (!pthread_getaffinity_np(pthread_self(), sizeof(affinity), &affinity)) {
-            int result = cpu_count_math_cpus(n_cpu);
+            // Performance cores without hyper-threading (Core Ultra 200) were counted by halves; LLAMA_CPU_HYBRID_TOPOLOGY=0: as before.
+            const char * env = getenv("LLAMA_CPU_HYBRID_TOPOLOGY");
+            int result = -1;
+            if (env == nullptr || atoi(env) != 0) {
+                std::vector<int> cpus;
+                for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+                    if (CPU_ISSET(cpu, &affinity)) {
+                        cpus.push_back(cpu);
+                    }
+                }
+                result = common_cpu_count_performance_cores("/sys/devices/system/cpu", cpus, [](int cpu) {
+                    return pin_cpu(cpu) ? -1 : (int) is_running_on_efficiency_core();
+                });
+            }
+            if (result < 0) {
+                result = cpu_count_math_cpus(n_cpu);
+            }
             pthread_setaffinity_np(pthread_self(), sizeof(affinity), &affinity);
             if (result > 0) {
                 return result;
