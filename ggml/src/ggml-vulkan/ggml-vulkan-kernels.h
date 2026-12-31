@@ -203,17 +203,46 @@ inline shader_map read(const settings & s, uint64_t key) {
     return ok ? unpack(data) : shader_map();
 }
 
-// remove files from the oldest on, until at most N_FILES and max_bytes are left. Never the file `keep`
+enum class own_file { NO, SHADERS, TMP };
+
+// only the names that file_path() and write() make: ggml-vk-<16 hex digits>.bin, and that with .<process>-<number>.tmp behind it
+inline own_file own_name(const fs::path & path) {
+    const fs::path file = path.filename();
+    const auto & s = file.native(); // char or wchar_t
+    size_t i = 0;
+    const auto text = [&](const char * t) {
+        for (; *t != 0; ++t, ++i) {
+            if (i >= s.size() || s[i] != (fs::path::value_type) *t) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto digits = [&](bool hex) {
+        const size_t beg = i;
+        while (i < s.size() && ((s[i] >= '0' && s[i] <= '9') || (hex && s[i] >= 'a' && s[i] <= 'f'))) {
+            ++i;
+        }
+        return i - beg;
+    };
+    if (!text("ggml-vk-") || digits(true) != 16 || !text(".bin")) {
+        return own_file::NO;
+    }
+    if (i == s.size()) {
+        return own_file::SHADERS;
+    }
+    return text(".") && digits(false) > 0 && text("-") && digits(false) > 0 && text(".tmp") && i == s.size() ? own_file::TMP : own_file::NO;
+}
+
+// remove files from the oldest on, until at most N_FILES and max_bytes are left. Never the file `keep`, and no file that is not ours
 inline void trim(const settings & s, const fs::path & keep) {
     struct entry { fs::file_time_type time; uint64_t size; fs::path path; };
     std::vector<entry> v;
     std::error_code ec;
     const auto now = fs::file_time_type::clock::now();
     for (fs::directory_iterator it(s.dir, ec), end; !ec && it != end; it.increment(ec)) {
-        static const fs::path prefix = "ggml-vk-";
-        const fs::path name = it->path().filename();
-        const fs::path ext  = it->path().extension();
-        if (name.native().compare(0, prefix.native().size(), prefix.native()) != 0) {
+        const own_file own = own_name(it->path());
+        if (own == own_file::NO) {
             continue;
         }
         std::error_code e1, e2;
@@ -222,11 +251,11 @@ inline void trim(const settings & s, const fs::path & keep) {
         if (e1 || e2) {
             continue;
         }
-        if (ext == ".tmp") { // left over by a process that was ended while it wrote
+        if (own == own_file::TMP) { // left over by a process that was ended while it wrote
             if (now - t > std::chrono::hours(1)) {
                 fs::remove(it->path(), e1);
             }
-        } else if (ext == ".bin" && name != keep.filename()) {
+        } else if (it->path().filename() != keep.filename()) {
             v.push_back({ t, n, it->path() });
         }
     }

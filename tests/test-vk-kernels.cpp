@@ -54,6 +54,35 @@ static void sleep_ms(int ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
+// files of the user in the folder of the cache, with names that look like ours. All are old, and the folder has too many files
+static void test_foreign_files(settings s) {
+    std::error_code ec;
+    fs::create_directories(s.dir, ec);
+    const auto old = fs::file_time_type::clock::now() - std::chrono::hours(48);
+    const std::vector<std::string> foreign = { "ggml-vk-notes.tmp", "ggml-vk-backup.bin", "ggml-vk-0123456789abcdef.bin.bak", "ggml-vk-0123456789abcdeg.bin",
+        "ggml-vk-0123456789abcdef0.bin", "ggml-vk-0123456789abcdef.tmp", "ggml-vk-.bin", "ggml-vk-0123456789abcdef.bin.1-x.tmp", "keep.bin" };
+    const std::string left = "ggml-vk-0123456789abcdef.bin.123-4.tmp"; // by a process that was ended
+    for (const auto & name : foreign) {
+        spit(s.dir/name, { 'm', 'i', 'n', 'e' });
+        fs::last_write_time(s.dir/name, old, ec);
+    }
+    spit(s.dir/left, { 'x' });
+    fs::last_write_time(s.dir/left, old, ec);
+    for (uint64_t key = 1; key <= N_FILES + 3; ++key) {
+        CHECK(write(s, key, shaders(2, 100, 1)));
+        sleep_ms(20);
+    }
+    for (const auto & name : foreign) {
+        CHECK(fs::exists(s.dir/name));
+    }
+    CHECK(!fs::exists(s.dir/left));
+    size_t n_own = 0;
+    for (const auto & e : fs::directory_iterator(s.dir, ec)) {
+        n_own += std::find(foreign.begin(), foreign.end(), e.path().filename().string()) == foreign.end();
+    }
+    CHECK(n_own == N_FILES);
+}
+
 static void test_file(settings s) {
     std::error_code ec;
     const uint64_t key = 0x1234;
@@ -415,6 +444,9 @@ int main() {
     fs::remove_all(s.dir, ec);
     s.dir = fs::temp_directory_path() / fs::u8path("vk-kernels-t\xc3\xa4st-");
     s.dir += now;
+    fs::remove_all(s.dir, ec);
+    s.dir += "-f";
+    test_foreign_files(s);
     fs::remove_all(s.dir, ec);
     test_builder();
 #ifdef __linux__
