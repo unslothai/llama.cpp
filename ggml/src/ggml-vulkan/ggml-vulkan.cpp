@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-fa-hot.h"
 #include "ggml-vulkan-common.h"
 #include <atomic>
@@ -2457,14 +2459,19 @@ static bool ggml_vk_moe_vec_shader(const vk_device & device, ggml_type type, siz
     }
 }
 
-static constexpr uint32_t matmul_fp16_vector_width = 8;
-
-void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
-    // dedicated iq4_nl mat-vec shader; GGML_VK_IQ4_NL_MMV=0 restores the generic dequant mat-vec
-    static const bool iq4_nl_mmv = [] {
+// dedicated iq4_nl mat-vec shader; GGML_VK_IQ4_NL_MMV=0 restores the generic dequant mat-vec
+static bool ggml_vk_iq4_nl_mmv_enabled() {
+    static const bool enabled = [] {
         const char * env = getenv("GGML_VK_IQ4_NL_MMV");
         return env == nullptr || atoi(env) != 0;
     }();
+    return enabled;
+}
+
+static constexpr uint32_t matmul_fp16_vector_width = 8;
+
+void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+    static const bool iq4_nl_mmv = ggml_vk_iq4_nl_mmv_enabled();
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
     // some shaders have a minimum subgroup size
@@ -9030,6 +9037,11 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     // using MMVQ is only a win on Intel.
     bool mmvq_q6 = device->vendor_id == VK_VENDOR_ID_INTEL;
     if (src0_type == GGML_TYPE_Q6_K && !mmvq_q6) {
+        return false;
+    }
+
+    // for one or two tokens on AMD the dedicated shader (mul_mat_vec_iq4_nl.comp) is faster, measured on an R9700 (RDNA4) with RADV
+    if (src0_type == GGML_TYPE_IQ4_NL && n <= 2 && device->vendor_id == VK_VENDOR_ID_AMD && ggml_vk_iq4_nl_mmv_enabled()) {
         return false;
     }
 
