@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -4351,6 +4353,8 @@ private:
         auto & cur = *ckpt;
         common_state_trace trace;
         if (data_tgt == nullptr) {
+            // the memory first, while the device still computes: fresh pages for a state of tens of MiB take milliseconds
+            cur.data_tgt.resize(llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
             llama_synchronize(ctx_tgt); // the copy waits for it anyway
         }
         trace.device_ready();
