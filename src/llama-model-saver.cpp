@@ -233,7 +233,9 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_POOLING_TYPE,                  uint32_t(hparams.pooling_type));
     }
     add_kv(LLM_KV_LOGIT_SCALE,                       hparams.f_logit_scale);
-    add_kv(LLM_KV_DECODER_START_TOKEN_ID,            hparams.dec_start_token_id);
+    if (hparams.dec_start_token_id != LLAMA_TOKEN_NULL) { // the loader reads it as unsigned, and it marks encoder-decoder models
+        add_kv(LLM_KV_DECODER_START_TOKEN_ID,        uint32_t(hparams.dec_start_token_id));
+    }
     add_kv(LLM_KV_DECODER_BLOCK_COUNT,               hparams.dec_n_layer);
     add_kv(LLM_KV_ATTN_LOGIT_SOFTCAPPING,            hparams.f_attn_logit_softcapping);
     add_kv(LLM_KV_ROUTER_LOGIT_SOFTCAPPING,          hparams.f_router_logit_softcapping);

@@ -1455,7 +1455,9 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
         info.n_expert = gguf_get_val_u32(gguf_ctx.get(), exp_id);
     }
 
-    info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
+    // files written by llama_model_saver hold -1 for models without a decoder
+    const int64_t dec_id = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str());
+    info.is_enc_dec = dec_id >= 0 && !(gguf_get_kv_type(gguf_ctx.get(), dec_id) == GGUF_TYPE_INT32 && gguf_get_val_i32(gguf_ctx.get(), dec_id) < 0);
 
     return info;
 }
