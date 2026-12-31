@@ -218,6 +218,26 @@ struct llama_moe_cache_locked_files {
         return res;
     }
 
+    // plain host buffers registered for the device lookup: they count against the share of the GPUs, but unlike file pages they are not
+    // part of the available memory
+    static llama_moe_cache_locked_files & plain() {
+        static llama_moe_cache_locked_files res;
+        return res;
+    }
+
+    static llama_moe_cache_locked_files & of(ggml_backend_buffer_t buf) {
+        return llama_moe_cache_is_mapped_file(buf) ? get() : plain();
+    }
+
+    uint64_t total() {
+        std::lock_guard<std::mutex> lock(mutex);
+        uint64_t res = 0;
+        for (const auto & r : ranges) {
+            res += r.second.first;
+        }
+        return res;
+    }
+
     void add(const void * ptr, size_t size) {
         std::lock_guard<std::mutex> lock(mutex);
         auto & r = ranges[ptr];
@@ -236,13 +256,7 @@ struct llama_moe_cache_locked_files {
 };
 
 uint64_t llama_moe_cache_locked_file_bytes(void) {
-    auto & locked = llama_moe_cache_locked_files::get();
-    std::lock_guard<std::mutex> lock(locked.mutex);
-    uint64_t res = 0;
-    for (const auto & r : locked.ranges) {
-        res += r.second.first;
-    }
-    return res;
+    return llama_moe_cache_locked_files::get().total();
 }
 
 uint64_t llama_moe_cache_available_memory_linux(const char * root_c) {
@@ -3744,6 +3758,7 @@ struct llama_moe_cache::impl {
         for (const auto & [unmap, buf] : mapped) {
             unmap(buf);
             llama_moe_cache_locked_files::get().remove(buf);
+            llama_moe_cache_locked_files::plain().remove(buf);
         }
         if (trace != nullptr) {
             fclose(trace);
@@ -3772,6 +3787,66 @@ struct llama_moe_cache::impl {
         return ggml_backend_supports_op(backend, op);
     }
 
+    // Windows lends the GPUs about half of the RAM. CUDA registers more than that without an error and then fails in later calls
+    // ("out of memory" in cudaFreeHost or cudaStreamSynchronize)
+    // LLAMA_MOE_CACHE_SHARE_MAX_MIB=N: at most N MiB of host memory are registered for the device lookup, more is left as it is and looked up
+    // on the host. auto: half of the RAM less 1 GiB for the pinned buffers of the server, shared between the GPUs in use, because every
+    // registered range is mapped into each of them. Off by default (unset or 0)
+    static uint64_t share_limit(const llama_model & model, ggml_backend_t backend) {
+        const char * env = getenv("LLAMA_MOE_CACHE_SHARE_MAX_MIB");
+        if (env == nullptr) {
+            return 0;
+        }
+        if (strcmp(env, "auto") != 0) {
+            return (uint64_t) std::max(0LL, atoll(env)) << 20;
+        }
+        size_t ram_free;
+        size_t ram_total;
+        ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        const size_t n_dev = std::count_if(model.devices.begin(), model.devices.end(), [&](const auto & d) {
+            return ggml_backend_dev_backend_reg(d.dev) == reg;
+        });
+        const uint64_t margin = UINT64_C(1) << 30;
+        return ram_total/2 > margin ? (ram_total/2 - margin)/std::max<size_t>(1, n_dev) : 1;
+    }
+
+    static bool share_fits(const llama_model & model, ggml_backend_t backend, uint64_t need, bool log) {
+        const uint64_t limit = share_limit(model, backend);
+        if (limit == 0) {
+            return true;
+        }
+        const uint64_t locked = llama_moe_cache_locked_file_bytes() + llama_moe_cache_locked_files::plain().total();
+        if (need + locked <= limit) {
+            return true;
+        }
+        if (!log) {
+            return false;
+        }
+        LLAMA_LOG_WARN("%s: %s: %.0f MiB of host experts are more than the %.0f MiB of system memory that can be registered with the GPU (%.0f MiB are in use), "
+            "not registered (LLAMA_MOE_CACHE_SHARE_MAX_MIB)\n",
+            __func__, ggml_backend_name(backend), need/1048576.0, limit/1048576.0, locked/1048576.0);
+        return false;
+    }
+
+    static bool share_fits(const llama_model & model, ggml_backend_t backend, ggml_backend_buffer_t buf) {
+        // buffers of the device's host type are pinned already
+        if (!llama_moe_cache_is_mapped_file(buf) && ggml_backend_buffer_get_type(buf) != ggml_backend_cpu_buffer_type()) {
+            return true;
+        }
+        const uint64_t need = ggml_backend_buffer_get_size(buf);
+        {
+            // registered by another context of the model: one more reference takes nothing
+            auto & locked = llama_moe_cache_locked_files::of(buf);
+            std::lock_guard<std::mutex> lock(locked.mutex);
+            const auto it = locked.ranges.find(ggml_backend_buffer_get_base(buf));
+            if (it != locked.ranges.end() && it->second.first >= need) {
+                return true;
+            }
+        }
+        return share_fits(model, backend, need, true);
+    }
+
     // read-only file mappings often cannot be mapped for the device lookup (ROCm: userptr is always writable; CUDA: needs cudaHostRegisterReadOnly), so they are copied
     bool materialize_mapped(const llama_model & model, const group & g, ggml_backend_t backend) {
         const char * env = getenv("LLAMA_MOE_CACHE_MATERIALIZE");
@@ -3789,7 +3864,7 @@ struct llama_moe_cache::impl {
                 }
             }
         }
-        if (tensors.empty()) {
+        if (tensors.empty() || !share_fits(model, backend, need, false)) {
             return false;
         }
         const uint64_t avail  = map_fit_enabled() ? map_fit_avail() : llama_moe_cache_available_memory();
@@ -3894,13 +3969,11 @@ struct llama_moe_cache::impl {
                         if (it == dev_base.end()) {
                             void * base = ggml_backend_buffer_get_base(t->buffer);
                             bool registered = false;
-                            void * dev_ptr = map_fits(t->buffer) ? host_map(dev, base, ggml_backend_buffer_get_size(t->buffer), &registered) : nullptr;
+                            void * dev_ptr = map_fits(t->buffer) && share_fits(model, backend, t->buffer) ? host_map(dev, base, ggml_backend_buffer_get_size(t->buffer), &registered) : nullptr;
                             if (registered) {
                                 mapped.emplace_back(host_unmap, base);
                                 added.emplace_back(dev, t->buffer);
-                                if (llama_moe_cache_is_mapped_file(t->buffer)) {
-                                    llama_moe_cache_locked_files::get().add(base, ggml_backend_buffer_get_size(t->buffer));
-                                }
+                                llama_moe_cache_locked_files::of(t->buffer).add(base, ggml_backend_buffer_get_size(t->buffer));
                             }
                             it = dev_base.emplace(std::make_pair(dev, t->buffer), (uint8_t *) dev_ptr).first;
                         }
@@ -3915,6 +3988,7 @@ struct llama_moe_cache::impl {
                     for (size_t i = n_mapped; i < mapped.size(); ++i) {
                         mapped[i].first(mapped[i].second);
                         llama_moe_cache_locked_files::get().remove(mapped[i].second);
+                        llama_moe_cache_locked_files::plain().remove(mapped[i].second);
                     }
                     mapped.resize(n_mapped);
                     for (const auto & key : added) {
@@ -5555,6 +5629,7 @@ struct llama_moe_cache::impl {
             for (const auto & [unmap, buf] : mapped) {
                 unmap(buf);
                 llama_moe_cache_locked_files::get().remove(buf);
+                llama_moe_cache_locked_files::plain().remove(buf);
             }
         }
     };
@@ -5587,9 +5662,7 @@ struct llama_moe_cache::impl {
                     host_map(dev, base, ggml_backend_buffer_get_size(t->buffer), &registered);
                     if (registered) {
                         res->mapped.emplace_back(host_unmap, base);
-                        if (llama_moe_cache_is_mapped_file(t->buffer)) {
-                            llama_moe_cache_locked_files::get().add(base, ggml_backend_buffer_get_size(t->buffer));
-                        }
+                        llama_moe_cache_locked_files::of(t->buffer).add(base, ggml_backend_buffer_get_size(t->buffer));
                     }
                 }
             }
