@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // This file doesn't use ggml-base, so that it can be built into its own shared library. Errors are returned to the caller.
 #include "ggml-vulkan-shaderc.h"
 
@@ -129,6 +131,12 @@ shaderc::SpvCompilationResult compile_variant(size_t size, const char * data, bo
 
 void ggml_vk_compile_shader_variant(size_t size, const char * data, bool optimize, const char * epilogue, size_t epilogue_size, size_t n_slots,
                                     void (*receive)(void *, const uint32_t *, size_t, const char *), void * user) {
+    if (size == 0) {
+        const unsigned long long h = ggml_vk_embedded_shader_hash();
+        const uint32_t words[2] = { (uint32_t) h, (uint32_t) (h >> 32) };
+        receive(user, words, 2, nullptr);
+        return;
+    }
     std::string error;
     auto result = compile_variant(size, data, optimize, error, epilogue, epilogue_size, n_slots);
     if (error.empty()) {
