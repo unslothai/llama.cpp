@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mmq-config.cuh"
@@ -748,6 +750,178 @@ void ggml_cuda_mul_mat_q_ext(
         ntj, J_best, fusion_device};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+}
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// Whether the MUL_MAT_ID nodes dst[0 .. n-1] (the same experts, the tokens of n ubatches) can run as one product: it reads each expert once
+// instead of n times and fills its tiles better.
+bool ggml_cuda_mul_mat_q_join_supported(const ggml_tensor * const * dst, const int n, const int cc) {
+    constexpr size_t unit = GGML_CUDA_MM_IDS_JOIN_UNIT*sizeof(float);
+    const ggml_tensor * d0   = dst[0];
+    const ggml_tensor * src0 = d0->src[0];
+    if (n < 2 || n > GGML_CUDA_MM_IDS_JOIN_MAX || src0->type == GGML_TYPE_NVFP4 || src0->ne[3] != 1 || d0->nb[1] % unit != 0 || d0->nb[2] % d0->nb[1] != 0) {
+        return false;
+    }
+    const ggml_prec prec = ggml_prec_get_src(d0, 1);
+    if (!ggml_cuda_mmq_prec_src1_supported(prec) || ggml_cuda_mmq_get_prec_src1(src0->type, prec, cc) != GGML_PREC_Q8) {
+        return false;
+    }
+    uintptr_t dst_min = UINTPTR_MAX, dst_max = 0, src1_min = UINTPTR_MAX, src1_max = 0;
+    for (int m = 0; m < n; ++m) {
+        const ggml_tensor * d    = dst[m];
+        const ggml_tensor * src1 = d->src[1];
+        const ggml_tensor * ids  = d->src[2];
+        if (d->op != GGML_OP_MUL_MAT_ID || d->src[0] != src0 || d->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+                ggml_get_src_scale(d, 0) != nullptr || ggml_get_src_scale(d, 1) != nullptr || ggml_prec_get_src(d, 1) != prec ||
+                ids->ne[0] != d0->src[2]->ne[0] || ids->nb[0] != sizeof(int32_t) || !ggml_is_contiguous(ids) || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+                d->ne[0] != d0->ne[0] || d->ne[1] != ids->ne[0] || d->nb[1] != d0->nb[1] || d->nb[2] != d0->nb[2] || d->ne[3] != 1 ||
+                src1->ne[0] != src0->ne[0] || src1->ne[1] != d0->src[1]->ne[1] || src1->nb[1] != d0->src[1]->nb[1] || src1->nb[2] != d0->src[1]->nb[2] ||
+                src1->ne[3] != 1 || (src1->ne[1] != 1 && src1->ne[1] != ids->ne[0]) || src1->nb[1] % unit != 0 || src1->nb[2] % src1->nb[1] != 0 ||
+                !ggml_cuda_mul_mat_id_takes_mmq(d, cc)) {
+            return false;
+        }
+        dst_min  = std::min(dst_min,  (uintptr_t) d->data);
+        dst_max  = std::max(dst_max,  (uintptr_t) d->data + ggml_nbytes(d));
+        src1_min = std::min(src1_min, (uintptr_t) src1->data);
+        src1_max = std::max(src1_max, (uintptr_t) src1->data + ggml_nbytes(src1));
+    }
+    // the kernels compute the place of a value with int
+    if ((dst_max - dst_min)/sizeof(float) > INT32_MAX || (src1_max - src1_min)/unit > INT32_MAX) {
+        return false;
+    }
+    for (int m = 0; m < n; ++m) {
+        if (((uintptr_t) dst[m]->data - dst_min) % unit != 0 || ((uintptr_t) dst[m]->src[1]->data - src1_min) % unit != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// As ggml_cuda_mul_mat_q_ext for one MUL_MAT_ID, with the rows of all nodes sorted together. The activations and the ids of every node are read
+// before anything is written: the memory of a source may already belong to the dst of a later node.
+// SPDX-SnippetEnd
+void ggml_cuda_mul_mat_q_join(ggml_backend_cuda_context & ctx, ggml_tensor * const * dst, const int n) {
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+    constexpr int unit = GGML_CUDA_MM_IDS_JOIN_UNIT;
+    const ggml_tensor * src0 = dst[0]->src[0];
+    const ggml_tensor * x0   = dst[0]->src[1];
+    cudaStream_t stream = ctx.stream();
+    const int    id     = ggml_cuda_get_device();
+    const int    cc     = ggml_cuda_info().devices[id].cc;
+    const size_t smpbo  = ggml_cuda_info().devices[id].smpbo;
+
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne02 = src0->ne[2];
+    const int64_t s01  = src0->nb[1]/ggml_type_size(src0->type);
+    const int64_t s02  = src0->nb[2]/ggml_type_size(src0->type);
+    const int64_t neu  = dst[0]->src[2]->ne[0];
+    const int64_t ne10_padded = GGML_PAD(ne00, MATRIX_ROW_PADDING);
+
+    // a weight in a compute buffer: clear the padding, as ggml_cuda_mul_mat_q_ext
+    if (ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        const size_t size_data  = ggml_nbytes(src0);
+        const size_t size_alloc = ggml_backend_buffer_get_alloc_size(src0->buffer, src0);
+        if (size_alloc > size_data) {
+            GGML_ASSERT(ggml_is_contiguously_allocated(src0) && !src0->view_src);
+            CUDA_CHECK(cudaMemsetAsync((char *) src0->data + size_data, 0, size_alloc - size_data, stream));
+        }
+    }
+
+    char * dst_min  = (char *) dst[0]->data;
+    char * src1_min = (char *) x0->data;
+    for (int m = 1; m < n; ++m) {
+        dst_min  = std::min(dst_min,  (char *) dst[m]->data);
+        src1_min = std::min(src1_min, (char *) dst[m]->src[1]->data);
+    }
+    ggml_cuda_mm_ids_join_parts parts = {};
+    parts.n = n;
+    for (int m = 0; m < n; ++m) {
+        parts.first[m + 1] = parts.first[m] + (int32_t) dst[m]->src[2]->ne[1];
+        parts.dst  [m]     = (int32_t) (((char *) dst[m]->data - dst_min)/(unit*sizeof(float)));
+        parts.src1 [m]     = (int32_t) (((char *) dst[m]->src[1]->data - src1_min)/(unit*sizeof(float)));
+    }
+    parts.dst_channel  = (int32_t) (dst[0]->nb[1]/(unit*sizeof(float)));
+    parts.dst_col      = (int32_t) (dst[0]->nb[2]/(unit*sizeof(float)));
+    parts.src1_channel = (int32_t) (x0->nb[1]/(unit*sizeof(float)));
+    parts.src1_col     = (int32_t) (x0->nb[2]/(unit*sizeof(float)));
+    parts.nchannels_y  = (int32_t) x0->ne[1];
+
+    const int64_t n_tokens = parts.first[n];
+    const int64_t n_rows   = n_tokens*neu;
+    const bool    fallback = ggml_cuda_mmq_needs_fallback(ne01);
+    // SPDX-SnippetEnd
+
+    int nthreads = 0;
+    const int J = ggml_cuda_mmq_get_J_best(src0->type, (n_rows + ne02 - 1)/ne02, fallback, cc, smpbo, GGML_PREC_Q8, &nthreads);
+    GGML_ASSERT(J > 0);
+    const size_t chunk   = nthreads*sizeof(int);
+    const size_t padding = (J*sizeof(block_q8_1_mmq) + chunk - 1)/chunk*chunk;
+
+    ggml_cuda_pool_alloc<int32_t> ids     (ctx.pool(), n_rows);
+    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_rows);
+    ggml_cuda_pool_alloc<int32_t> ids_dst (ctx.pool(), n_rows + J - 1); // padded for unconditional memory access
+    const int ntj = ggml_cuda_mm_ids_n_tiles(ne02, n_rows, J);
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
+
+    for (int m = 0; m < n; ++m) {
+        CUDA_CHECK(cudaMemcpyAsync(ids.get() + parts.first[m]*neu, dst[m]->src[2]->data, ggml_nbytes(dst[m]->src[2]), cudaMemcpyDeviceToDevice, stream));
+    }
+
+    // gate / up: one row of activations for all experts of a token, quantized once
+    const bool dedup = x0->ne[1] == 1 && neu > 1;
+    // nrows = 0: the rows of the skipped slots are zeroed below, their places are not known here
+    ggml_cuda_launch_mm_ids_helper(ctx.pool(), ids.get(), ids_src1.get(), ids_dst.get(), tile_spec.get(),
+        ne02, n_tokens, neu, x0->ne[1], J, /*si1 =*/ neu, /*sis1 =*/ x0->nb[2]/x0->nb[1], /*write_inverse =*/ dedup,
+        dst_min, /*nrows =*/ 0, dst[0]->nb[1]/sizeof(float), dst[0]->nb[2]/sizeof(float), GGML_TYPE_F32, stream);
+    CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_launch_mm_ids_join(parts, ids_dst.get(), ids_src1.get(), neu, dedup, stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    const char * src0_d = (const char *) src0->data;
+    ggml_cuda_experts_at & at = ctx.experts_at;
+    if (at.w == src0) {
+        GGML_ASSERT(at.n_left >= n && (int64_t) at.place.size() == ne02);
+        ggml_cuda_launch_mm_ids_place(tile_spec.get(), ntj, at.place.data(), ne02, stream);
+        CUDA_CHECK(cudaGetLastError());
+        src0_d = at.base;
+        at.n_left -= n;
+        if (at.n_left == 0) {
+            at.w = nullptr;
+        }
+    }
+
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), n_rows*ne10_padded*sizeof(block_q8_1_mmq)/QK8_1_MMQ + padding);
+    if (dedup) {
+        for (int m = 0; m < n; ++m) {
+            const ggml_tensor * x = dst[m]->src[1];
+            quantize_scatter_mmq_q8_1_cuda(x->data, x->type, ids_src1.get() + parts.first[m]*neu, src1_q8_1.get(), src0->type, ne00,
+                /*stride_token=*/x->nb[2]/sizeof(float), ne10_padded, x->ne[2], n_rows, neu, stream);
+        }
+    } else {
+        quantize_mmq_q8_1_cuda(src1_min, x0->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne00, /*s01 =*/ unit, 0, 0,
+            ne10_padded, n_rows, 1, 1, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_launch_mm_ids_join_zero(parts, ids.get(), (float *) dst_min, dst[0]->ne[0], neu, stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    const int64_t s12 = ne10_padded*sizeof(block_q8_1)/(QK8_1*sizeof(int));
+    const mmq_args args = {
+        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_min, GGML_TYPE_F32,
+        nullptr,
+        ne00, ne01, n_rows, s01, n_rows, /*nrows_dst =*/ unit,
+        ne02, 1, s02, s12, unit,
+        1,    1, 0,   s12, unit,
+        ntj, J, {}};
+    ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, GGML_PREC_Q8);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {

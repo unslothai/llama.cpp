@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-kv-cache-hot.h"
 #include "llama-logits-bsum.h"
@@ -726,6 +728,11 @@ llama_context::llama_context(
         lm_union_ok = getenv("LLAMA_MOE_LAYER_MAJOR_UNION") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_UNION")) != 0;
         if (getenv("LLAMA_MOE_LAYER_MAJOR_POOL_MIB") != nullptr) {
             lm_pool_reserve = (size_t) std::max(0, atoi(getenv("LLAMA_MOE_LAYER_MAJOR_POOL_MIB"))) << 20;
+        }
+        if (lm_join() > 0) {
+            // the activations of a gate or up product, 8 bit, one row per token and expert: 2.25 KiB x 8 per token of Qwen4-35B-A3B,
+            // for 4 ubatches of 1,024 tokens 72 MiB instead of 18
+            lm_pool_reserve += 64u << 20;
         }
         if (getenv("LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX") != nullptr) {
             lm_whole_max = atof(getenv("LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX"));
@@ -5316,6 +5323,33 @@ void llama_context::lm_kept_drop() {
     lm_kept = lm_kept_host = false;
 }
 
+// LLAMA_MOE_PROMPT_JOIN=<n> (default 0 = off): the expert products of the ubatches of a group run as one product per expert tensor, so each expert is
+// read from the device memory once per group and not once per ubatch. n: how many ubatches share a down product (1: all of the group), the gate and
+// up products always take the whole group. -ub, -b, the experts on the device and every value that is computed stay as they are
+int llama_context::lm_join() {
+    static const int n = [] {
+        const char * env = getenv("LLAMA_MOE_PROMPT_JOIN");
+        const int v = env != nullptr ? atoi(env) : 0;
+        return v <= 0 ? 0 : v == 1 ? 1024 : v;
+    }();
+    return n;
+}
+
+void llama_context::lm_join_set(int n) {
+    if (lm_join() == 0) {
+        return;
+    }
+    typedef int64_t (*fn_t)(ggml_backend_t backend, int n_max);
+    for (auto & backend : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        const auto fn = reg != nullptr ? (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_mm_id_join") : nullptr;
+        if (fn != nullptr) {
+            fn(backend.get(), n);
+        }
+    }
+}
+
 int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_outputs_all, int64_t n_tokens_all, int64_t & n_outputs_prev,
         int64_t & n_tokens_prev, bool & more, int & ret) {
     const int64_t n_vocab = model.vocab.n_tokens();
@@ -6161,8 +6195,42 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             lm_layer_pieces = std::max(lm_layer_pieces, (int) n);
         }
         const bool by_member = lm_by_member();
+        // LLAMA_MOE_PROMPT_JOIN: the products of the members with one expert tensor directly after each other, then what follows each of them.
+        // The down products have large outputs (8 rows of n_embd per token), so only a few members at a time
+        auto join_width = [&](size_t s) -> size_t {
+            if (lm_join() == 0 || by_member || early_mix || b - a < 2 || order[s] == nullptr || strstr(order[s]->name, "_exps") == nullptr) {
+                return 1;
+            }
+            return strstr(order[s]->name, "ffn_down_exps") != nullptr ? (size_t) lm_join() : b - a;
+        };
         for (size_t s = 0, s_end; s < n_pieces; s = s_end) {
             s_end = s + 1;
+            if (const size_t width = join_width(s); width > 1) {
+                for (size_t k0 = a; k0 < b; k0 += width) {
+                    const size_t k1 = std::min(b, k0 + width);
+                    for (int rest = 0; rest < 2; ++rest)
+                    for (size_t k = k0; k < k1; ++k) {
+                        const size_t j = next[k];
+                        if (j >= slot[k].size() || slot[k][j] != s) {
+                            continue;
+                        }
+                        ggml_cgraph * gf = group[k].gf;
+                        const int i0 = cuts[k][j];
+                        const int i1 = j + 1 < cuts[k].size() ? cuts[k][j + 1] : ggml_graph_n_nodes(gf);
+                        if (rest == 0) {
+                            if (ggml_graph_node(gf, i0)->op == GGML_OP_MUL_MAT_ID) {
+                                ggml_build_forward_order(g, ggml_graph_node(gf, i0));
+                            }
+                            continue;
+                        }
+                        for (int i = i0; i < i1; ++i) {
+                            ggml_build_forward_order(g, ggml_graph_node(gf, i));
+                        }
+                        next[k]++;
+                    }
+                }
+                continue;
+            }
             while (by_member && s_end < n_pieces && same_layer(s, s_end)) {
                 s_end++;
             }
@@ -6604,7 +6672,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             }
         }
         ggml_backend_sched_set_prefetch_hold(sched.get(), by_member);
+        lm_join_set(b - a);
         ggml_status st = run(g);
+        lm_join_set(0);
         ggml_backend_sched_set_prefetch_hold(sched.get(), false);
         ggml_backend_sched_set_alloc_headroom(sched.get(), SIZE_MAX);
         ggml_backend_sched_set_alloc_limit(sched.get(), false, 0);
