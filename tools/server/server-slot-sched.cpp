@@ -1329,6 +1329,18 @@ size_t server_prompt_cache::release_ram(size_t n_bytes, const server_prompt_cach
     return res;
 }
 
+static bool server_ram_keep_chat() {
+    static const bool res = [] {
+        const char * env = getenv("LLAMA_SERVER_RAM_KEEP_CKPT");
+        return env == nullptr || *env == '\0' || atoi(env) > 0;
+    }();
+    return res;
+}
+
+const server_prompt_cache_state * server_prompt_cache::last_chat(size_t need) const {
+    return !states.empty() && server_ram_keep_chat() && server_host_ram_missing(need, SERVER_HOST_RAM_MARGIN_CHAT) <= 0 ? &states.back() : nullptr;
+}
+
 bool server_prompt_cache::make_ram_room(const server_prompt & prompt, size_t need) {
     const int64_t missing = server_host_ram_missing(need);
     if (missing <= 0) {
@@ -1349,10 +1361,23 @@ bool server_prompt_cache::make_ram_room(const server_prompt & prompt, size_t nee
         held += &state == stay ? 0 : server_prompt_cache_state_held(state);
     }
 
-    const bool fits = (size_t) missing <= held;
+    bool fits = (size_t) missing <= held;
 
     // without room for the new state, give back only what the system is short of already
-    const size_t target = fits ? (size_t) missing : (size_t) missing - std::min((size_t) missing, need);
+    size_t target = fits ? (size_t) missing : (size_t) missing - std::min((size_t) missing, need);
+
+    // a chat that loses its slot only needs SERVER_HOST_RAM_MARGIN_CHAT, like its last checkpoints, next to the room for two of them for the chat that comes
+    if (!fits && !can_stay && server_ram_keep_chat()) {
+        size_t ckpt_max = 0;
+        for (const auto & ckpt : prompt.checkpoints) {
+            ckpt_max = std::max(ckpt_max, ckpt->size());
+        }
+        const int64_t missing_chat = server_host_ram_missing(need + 2*ckpt_max, SERVER_HOST_RAM_MARGIN_CHAT);
+        if (missing_chat <= (int64_t) held) {
+            fits   = true;
+            target = std::max(target, (size_t) missing_chat);
+        }
+    }
     if (target > trimmed) {
         release_ram(target - trimmed, stay);
     }

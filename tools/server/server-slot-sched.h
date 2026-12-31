@@ -440,6 +440,10 @@ struct server_prompt_cache {
     // gives at least n_bytes of RAM back if it can: unused buffers first, then the oldest states but `stay`. returns what it gave back
     size_t release_ram(size_t n_bytes, const server_prompt_cache_state * stay = nullptr);
 
+    // the newest state, if SERVER_HOST_RAM_MARGIN_CHAT is left with `need` bytes more: without it, two chats in turn on one slot are read again each time.
+    // nullptr: no such state or room, or LLAMA_SERVER_RAM_KEEP_CKPT=0
+    const server_prompt_cache_state * last_chat(size_t need) const;
+
     // ready: take these buffers for the state instead of new ones
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, server_prompt_data * ready = nullptr,
             std::vector<uint8_t> data_spec = {});

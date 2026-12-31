@@ -298,6 +298,30 @@ static void test_chat_margin(testing & t) {
     t.assert_equal("a smaller margin stays", (int64_t) 0, server_host_ram_missing(900, SERVER_HOST_RAM_MARGIN_CHAT));
 }
 
+// a chat that leaves its slot may use the RAM down to the smaller margin, and other copies go only as far as it needs
+static void test_chat_leaves(testing & t) {
+    const size_t MiB = 1024*1024;
+    server_prompt_cache cache(0, 0);
+    set_world(cache, (int64_t) (600*MiB), (int64_t) (1536*MiB));
+    t.assert_true("the first chat is kept",  cache.alloc(make_prompt(1000, 10), 30*MiB, 0) != nullptr);
+    t.assert_true("so is the second one",    cache.alloc(make_prompt(2000, 10), 30*MiB, 0) != nullptr);
+    t.assert_equal("copies", (size_t) (guard_on ? 1 : 2), cache.states.size());
+    const llama_tokens next = { 2000, 2001, 2002 };
+    const server_tokens next_tokens(next, false);
+    const std::vector<common_adapter_lora_info> lora;
+    cache.next_tokens = &next_tokens;
+    cache.next_lora   = &lora;
+    t.assert_true("both, if one comes back", cache.alloc(make_prompt(3000, 10), 30*MiB, 0) != nullptr);
+    t.assert_true("the one that comes back stays", has(cache, 2000) && has(cache, 3000));
+    t.assert_true("no room above the smaller margin", (cache.alloc(make_prompt(4000, 10), 80*MiB, 0) == nullptr) == guard_on);
+    t.assert_true("nor for the checkpoints of the next chat", (cache.alloc(make_prompt(6000, 10, { 40*MiB }), 10*MiB, 0) == nullptr) == guard_on);
+    cache.can_stay = true;
+    t.assert_true("a chat that can stay in its slot stays there", (cache.alloc(make_prompt(5000, 10), MiB, 0) == nullptr) == guard_on);
+    t.assert_true("nothing below it", !guard_on || g_world.room() >= SERVER_HOST_RAM_MARGIN_CHAT);
+    cache.states.clear();
+    common_state_trim(); // the next tests count from zero
+}
+
 // the last checkpoint of a chat goes only if the new one fits in its place
 static void test_ckpt_place(testing & t) {
     const auto run = [&](const char * name, int64_t left, size_t size, size_t given, bool shared, bool want, size_t n_want) {
@@ -397,6 +421,7 @@ int main(int argc, char ** argv) {
     t.test("no room",           test_no_room);
     t.test("shared checkpoint", test_shared_checkpoint);
     t.test("margin for a chat", test_chat_margin);
+    t.test("a chat that leaves its slot", test_chat_leaves);
     t.test("place of a checkpoint", test_ckpt_place);
     t.test("refused for RAM", test_refused);
     t.test("pool",              test_pool);
