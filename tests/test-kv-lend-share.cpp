@@ -152,6 +152,135 @@ static bool check(const char * name, const run & r, const run & ref, bool lends,
     return ok;
 }
 
+// Gemma 4 and its assistant: the draft has no KV of its own, it reads the cells of its target, so every growth has to give it the new ones
+static gguf_context_ptr gemma4_meta(bool assistant) {
+    gguf_context_ptr meta(gguf_init_empty());
+    const std::string arch = assistant ? "gemma4-assistant" : "gemma4";
+    auto u32 = [&](const char * key, uint32_t v) { gguf_set_val_u32(meta.get(), (arch + key).c_str(), v); };
+    gguf_set_val_str(meta.get(), "general.architecture", arch.c_str());
+    gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "none");
+    gguf_set_val_f32(meta.get(), (arch + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+    u32(".vocab_size",                       128);
+    u32(".context_length",                   2048);
+    u32(".embedding_length",                 assistant ? 32 : 64);
+    u32(".feed_forward_length",              96);
+    u32(".block_count",                      2);
+    u32(".attention.head_count",             4);
+    u32(".attention.key_length",             16);
+    u32(".attention.value_length",           16);
+    u32(".attention.key_length_swa",         16);
+    u32(".attention.value_length_swa",       16);
+    u32(".attention.sliding_window",         64);
+    u32(".embedding_length_per_layer_input", 0);
+    u32(".rope.dimension_count",             16);
+    u32(".rope.dimension_count_swa",         16);
+    if (assistant) {
+        u32(".embedding_length_out",         64);
+        u32(".nextn_predict_layers",         2);
+        u32(".attention.shared_kv_layers",   2);
+    }
+    const bool swa[2] = { true, false };
+    gguf_set_arr_data(meta.get(), (arch + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_BOOL, swa, 2);
+    return meta;
+}
+
+// the assistant is loaded from a file: it has optional tensors without a shape, which llama_model_init_from_user() cannot make
+static llama_model_ptr gemma4_assistant(const llama_model_params & mp) {
+    gguf_context_ptr meta = gemma4_meta(true);
+    ggml_context_ptr ctx(ggml_init({ 1u << 20, nullptr, false }));
+    auto add = [&](const std::string & name, std::vector<int64_t> ne) {
+        ggml_tensor * t = ggml_new_tensor(ctx.get(), GGML_TYPE_F32, (int) ne.size(), ne.data());
+        ggml_set_name(t, name.c_str());
+        std::mt19937 gen(std::hash<std::string>{}(name));
+        std::normal_distribution<float> dist(0.0f, 0.1f);
+        for (int64_t i = 0; i < ggml_nelements(t); i++) {
+            ((float *) t->data)[i] = dist(gen);
+        }
+        gguf_add_tensor(meta.get(), t);
+    };
+    add("token_embd.weight",             { 32, 128 });
+    add("rope_freqs.weight",             { 8 });
+    add("output_norm.weight",            { 32 });
+    add("nextn.pre_projection.weight",   { 128, 32 });
+    add("nextn.post_projection.weight",  { 32, 64 });
+    for (int il = 0; il < 2; il++) {
+        const std::string blk = "blk." + std::to_string(il) + ".";
+        add(blk + "attn_norm.weight",           { 32 });
+        add(blk + "attn_q.weight",              { 32, 64 });
+        add(blk + "attn_q_norm.weight",         { 16 });
+        add(blk + "attn_output.weight",         { 64, 32 });
+        add(blk + "post_attention_norm.weight", { 32 });
+        add(blk + "layer_output_scale.weight",  { 1 });
+        add(blk + "ffn_norm.weight",            { 32 });
+        add(blk + "ffn_gate.weight",            { 32, 96 });
+        add(blk + "ffn_up.weight",              { 32, 96 });
+        add(blk + "ffn_down.weight",            { 96, 32 });
+        add(blk + "post_ffw_norm.weight",       { 32 });
+    }
+    FILE * file = tmpfile();
+    if (file == nullptr || !gguf_write_to_file_ptr(meta.get(), file, false)) {
+        return nullptr;
+    }
+    rewind(file);
+    llama_model_ptr model(llama_model_load_from_file_ptr(file, mp));
+    fclose(file);
+    return model;
+}
+
+static bool check_view(const char * name) {
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    gguf_context_ptr meta_tgt = gemma4_meta(false);
+    llama_model_ptr model_tgt(llama_model_init_from_user(meta_tgt.get(), set_tensor, nullptr, mp));
+    llama_model_ptr model_dft = gemma4_assistant(mp);
+    if (!model_tgt || !model_dft) {
+        printf("%-34s FAIL: no model\n", name);
+        return false;
+    }
+    std::vector<float> logits[2];
+    int n_grow = 0;
+    for (int lend = 0; lend < 2; lend++) {
+        const int grow0 = g_n_grow;
+        set_env("LLAMA_KV_LEND",            lend ? "256" : "");
+        set_env("LLAMA_KV_LEND_ANY_DEVICE", lend ? "1"   : "");
+        llama_context_params cp = context_params();
+        cp.swa_full = false;
+        llama_context_ptr target(llama_init_from_model(model_tgt.get(), cp));
+        cp.ctx_type  = LLAMA_CONTEXT_TYPE_MTP;
+        cp.ctx_other = target.get();
+        llama_context_ptr draft(target ? llama_init_from_model(model_dft.get(), cp) : nullptr);
+        set_env("LLAMA_KV_LEND",            "");
+        set_env("LLAMA_KV_LEND_ANY_DEVICE", "");
+        if (!draft) {
+            printf("%-34s FAIL: no context\n", name);
+            return false;
+        }
+        llama_batch_ext_ptr batch(llama_batch_ext_init(draft.get()));
+        const std::vector<float> h(64, 0.5f);
+        for (int pos = 0; pos < 1600; pos += 48) { // not a divisor of the lent sizes: with all cells taken there is no slot for a drafted token
+            bool ok = decode(target.get(), 128, pos, 48, &logits[lend]);
+            // one drafted token on the cells of the target
+            llama_batch_ext_clear(batch.get());
+            const llama_pos p = pos + 48;
+            const int idx = llama_batch_ext_add_token(batch.get(), 0, pos % 128);
+            ok = ok && idx >= 0 && llama_batch_ext_set_pos(batch.get(), idx, &p) && llama_batch_ext_set_output_logits(batch.get(), idx, true) &&
+                llama_batch_ext_set_embd_state(batch.get(), idx, { h.data(), 1, h.size() }) &&
+                llama_process(draft.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+            const float * l = ok ? llama_get_logits_ith(draft.get(), idx) : nullptr;
+            if (l == nullptr) {
+                printf("%-34s FAIL: decode at %d, lending %d\n", name, pos, lend);
+                return false;
+            }
+            logits[lend].insert(logits[lend].end(), l, l + 128);
+        }
+        n_grow = g_n_grow - grow0;
+    }
+    const bool same = logits[0] == logits[1];
+    const bool ok   = same && n_grow >= 2;
+    printf("%-34s %s: %d growths, logits %s\n", name, ok ? "OK" : "FAIL", n_grow, same ? "equal" : "DIFFER");
+    return ok;
+}
+
 // what the memory fitting reads: a model without allocations
 static bool check_fit(const char * name, const gguf_context * meta, const char * lend, const char * share, bool shares) {
     llama_model_params mp = llama_model_default_params();
@@ -196,6 +325,7 @@ int main() {
         ok &= check("lending, sharing asked for", run_pair(model.get(), "256", "1"), ref, false, true);
         ok &= check("lending, sharing off",     run_pair(model.get(), "256", "0"), ref, true,  false);
     }
+    ok &= check_view("a draft that reads the target's KV");
     ok &= check_fit("fit: sharing",                    meta.get(), "",    "",  true);
     ok &= check_fit("fit: lending",                    meta.get(), "256", "",  false);
     ok &= check_fit("fit: lending, sharing asked for", meta.get(), "256", "1", true);

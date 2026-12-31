@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -209,6 +211,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     set_tests_properties(test-grammar-ascii PROPERTIES ENVIRONMENT "LLAMA_GRAMMAR_ASCII_MASK=1")
     llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-ubatch-stride.cpp LABEL behavior LINK llama)
     llama_build_and_test(test-ubatch-cut.cpp   LABEL behavior  LINK llama)
     llama_build_and_test(test-ubatch-cut-balance.cpp LABEL behavior LINK llama)
     llama_build_and_test(test-kv-row-pack.cpp  LABEL behavior)

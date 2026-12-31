@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-batch.h"
 #include "llama-ext.h"
 
@@ -91,6 +93,8 @@ bool llama_batch_allocr::init(
         const llama_vocab & vocab,
         bool output_all) {
     clear();
+
+    ubatch_stride = 0;
 
     this->vocab        = &vocab;
     this->n_embd       = batch_inp.n_embd > 0 ? batch_inp.n_embd : batch_inp.n_embd_inp;
@@ -729,6 +733,33 @@ void llama_batch_allocr::split_reset() {
     used.resize(get_n_tokens(), false);
 }
 
+bool llama_batch_allocr::stride_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) const {
+    // one sequence set only: its tokens are used in batch order, so the pieces are [k*stride, (k + 1)*stride)
+    if (ubatch_stride == 0 || seq_set_map.size() != 1 || used.size() <= ubatch_stride) {
+        return false;
+    }
+    uint32_t cur = 0;
+    while (cur < used.size() && used[cur]) {
+        ++cur;
+    }
+    if (cur >= used.size()) {
+        return false;
+    }
+    const uint32_t end = std::min<uint32_t>((uint32_t) used.size(), (cur/ubatch_stride + 1)*ubatch_stride);
+    const uint32_t r   = end - cur;
+    uint32_t m = std::min(n_ubatch, r);
+    if (n_keep_tail > 0) {
+        GGML_ASSERT(n_ubatch > n_keep_tail);
+        // as split_equal at the end of the piece: the last n_keep_tail tokens of the piece are not split
+        if (r > n_ubatch && r - n_ubatch < n_keep_tail) {
+            m = r - n_keep_tail;
+        }
+    }
+    n_ubatch    = m;
+    n_keep_tail = 0;
+    return true;
+}
+
 uint32_t llama_batch_allocr::find_cut(llama_seq_id seq_id, llama_pos pos, bool & passed) const {
     passed = false;
     if (seq_id < 0 || pos < 0 || batch.n_tokens <= 1) {
@@ -789,6 +820,11 @@ bool llama_batch_allocr::cut_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) 
 llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
     {
         uint32_t n_keep_tail = 0;
+        stride_limit(n_ubatch, n_keep_tail);
+    }
+
+    {
+        uint32_t n_keep_tail = 0;
         cut_limit(n_ubatch, n_keep_tail);
     }
 
@@ -826,6 +862,8 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
 }
 
 llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
+    stride_limit(n_ubatch, n_keep_tail);
+
     cut_limit(n_ubatch, n_keep_tail);
 
     if (sequential && has_cpl) {
@@ -999,6 +1037,11 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 }
 
 llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
+    {
+        uint32_t n_keep_tail = 0;
+        stride_limit(n_ubatch, n_keep_tail);
+    }
+
     {
         uint32_t n_keep_tail = 0;
         cut_limit(n_ubatch, n_keep_tail);

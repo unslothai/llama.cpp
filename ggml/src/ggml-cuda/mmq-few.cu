@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -9,7 +11,7 @@
 #include "mma.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
-#include "vecdotq.cuh"
+#include "quantize-unpack.cuh"
 
 #include <type_traits>
 
