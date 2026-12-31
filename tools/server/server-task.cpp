@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-task.h"
 
 #include "build-info.h"
@@ -431,13 +433,9 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
 
 json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     std::string finish_reason = "length";
-    common_chat_msg msg;
-    if (!oaicompat_msg.empty()) {
-        msg = oaicompat_msg;
-    } else {
-        msg.role = "assistant";
-        msg.content = content.text;
-    }
+    // empty if the reply holds nothing but template tokens, e.g. when it is cut right behind them
+    common_chat_msg msg = oaicompat_msg;
+    msg.role = "assistant";
     if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
         finish_reason = msg.tool_calls.empty() ? "stop" : "tool_calls";
     }
@@ -585,13 +583,9 @@ static bool responses_tool_call_incomplete(stop_type stop, size_t call_index, si
 json server_task_result_cmpl_final::to_json_oaicompat_resp() {
     const auto termination = responses_termination_for(stop);
 
-    common_chat_msg msg;
-    if (!oaicompat_msg.empty()) {
-        msg = oaicompat_msg;
-    } else {
-        msg.role = "assistant";
-        msg.content = content.text;
-    }
+    // empty if the reply holds nothing but template tokens, e.g. when it is cut right behind them
+    common_chat_msg msg = oaicompat_msg;
+    msg.role = "assistant";
 
     std::vector<json> output;
 
@@ -845,13 +839,9 @@ json server_task_result_cmpl_final::to_json_anthropic() {
 
     json content_blocks = json::array();
 
-    common_chat_msg msg;
-    if (!oaicompat_msg.empty()) {
-        msg = oaicompat_msg;
-    } else {
-        msg.role = "assistant";
-        msg.content = content.text;
-    }
+    // empty if the reply holds nothing but template tokens, e.g. when it is cut right behind them
+    common_chat_msg msg = oaicompat_msg;
+    msg.role = "assistant";
 
     // thinking block comes first (Anthropic extended thinking format)
     if (!msg.reasoning_content.empty()) {

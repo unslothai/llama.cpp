@@ -1,4 +1,6 @@
 #!/usr/bin/env python
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import pytest
 
 # ensure grandparent path is in sys.path
@@ -340,6 +342,48 @@ def test_completion_without_tool_call_fast(template_name: str, n_predict: int, t
     server.chat_template_file = f'../../../models/templates/{template_name}.jinja'
     server.start()
     do_test_completion_without_tool_call(server, n_predict, tools, tool_choice, stream=stream == CompletionMode.STREAMED)
+
+
+# SPDX-SnippetBegin
+# Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+@pytest.mark.parametrize("tools", [None, [TEST_TOOL]])
+@pytest.mark.parametrize("opening", ["<|channel><channel|>", "<|channel> ability:"])
+def test_gemma4_channel_without_thought(opening: str, tools: list[dict] | None, tmp_path):
+    # Gemma 4 can open a channel that is no thought: closed without a name, or followed by plain text. The answer must not get lost.
+    # The template writes the opening here, so the reply starts with it whatever the model does
+    global server
+    template = Path("../../../models/templates/google-gemma-4-31B-it.jinja").read_text(encoding="utf-8")
+    template += "{%- if add_generation_prompt -%}{{- '" + opening + "' -}}{%- endif -%}\n"
+    path_template = tmp_path / "gemma4-channel.jinja"
+    path_template.write_text(template, encoding="utf-8")
+    server.jinja = True
+    server.chat_template_file = str(path_template)
+    server.start()
+
+    data = {
+        "max_tokens": 32,
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "say hello world"}],
+        "chat_template_kwargs": {"enable_thinking": True},
+        **({"tools": tools} if tools else {}),
+    }
+    res = server.make_request("POST", "/v1/chat/completions", data=data)
+    assert res.status_code == 200, res.body
+    message = res.body["choices"][0]["message"]
+    assert message["content"]
+    assert "channel" not in message["content"]
+    assert not message.get("reasoning_content")
+
+    # the stream sends the same text, and not only at the end
+    chunks = list(server.make_stream_request("POST", "/v1/chat/completions", data={**data, "stream": True}))
+    assert not [c for c in chunks if "error" in c]
+    parts = [c["choices"][0]["delta"].get("content") for c in chunks if c.get("choices")]
+    parts = [p for p in parts if p]
+    assert len(parts) > 1
+    assert "".join(parts) == message["content"]
+# SPDX-SnippetEnd
 
 
 @pytest.mark.slow
