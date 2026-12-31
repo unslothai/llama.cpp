@@ -1139,6 +1139,8 @@ private:
     // placeholders for the target tensors of a shared MTP head measured without a target, see cparams.tok_embd_tgt
     ggml_context_ptr        ctx_tgt_placeholder;
     ggml_backend_buffer_ptr buf_tgt_placeholder;
+    // the draft of an MTP file whose output matrix is not the target's after all: its own one, in the buffer above
+    ggml_tensor * load_shared_output();
 
     ggml_context_ptr        ctx_h_nextn_dev;
     ggml_backend_buffer_ptr buf_h_nextn_dev;

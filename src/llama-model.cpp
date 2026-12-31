@@ -2658,7 +2658,8 @@ const llama_model::llama_draft_head * llama_model::get_draft_head(const ggml_ten
         // an MTP file of Qwen3.5 / 3.6 / 3.8 without an output matrix (or a NemoChonk one loaded without it) drafts with the target's. The
         // graph asks here for every matrix it multiplies with, so take the one with a row per token: any other would end the search
         if (src == nullptr && w != nullptr && output == nullptr && hparams.n_layer_nextn > 0 && w->ne[1] == (int64_t) vocab.n_tokens() &&
-                (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || (arch == LLM_ARCH_NEMOCHONK && llama_draft_head_nemochonk()))) {
+                (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || (arch == LLM_ARCH_NEMOCHONK && llama_draft_head_nemochonk() &&
+                    (strcmp(w->name, "output.weight") == 0 || strcmp(w->name, "output_tgt") == 0)))) {
             src = const_cast<ggml_tensor *>(w);
         }
         if (src == nullptr || src != w) {

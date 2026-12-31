@@ -25,6 +25,7 @@
 #include "llama-moe-prompt-cpu.h"
 #include "llama-lm-floor.h"
 #include "llama-lm-reserve.h"
+#include "llama-same-rows.h"
 #include "llama-swa-rows.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
@@ -41,6 +42,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -233,6 +235,33 @@ static const char * llama_one_pass_env(const char * name, const char * measured)
     return LLAMA_PROMPT_ONE_PASS_MIN != nullptr && (strcmp(LLAMA_PROMPT_ONE_PASS_MIN, "auto") == 0 || atoi(LLAMA_PROMPT_ONE_PASS_MIN) > 0) ? measured : nullptr;
 }
 
+// LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=2: the target's output.weight may have another type than the one of the MTP file. The loader has compared
+// the two files (llama_model_nemochonk::load_arch_tensors); this looks at the target that the draft really borrows from
+static bool llama_same_shared_output_rows(const llama_model & model, const llama_model & tgt) {
+    const int64_t t0 = ggml_time_us();
+    const ggml_tensor * out = tgt.output;
+    const int64_t n_embd  = model.hparams.n_embd;
+    const int64_t n_vocab = model.vocab.n_tokens();
+    if (out == nullptr || out->ne[0] != n_embd || out->ne[1] != n_vocab || out->nb[1] != ggml_row_size(out->type, n_embd)) {
+        return false;
+    }
+    std::ifstream f(model.output_shared_path, std::ios::binary);
+    const llama_same_rows cmp(
+            model.output_shared_type, [&](int64_t i, uint8_t * dst, size_t size) {
+                f.seekg((std::streamoff) (model.output_shared_offs + (size_t) i*size));
+                return (bool) f.read((char *) dst, (std::streamsize) size);
+            },
+            out->type, [&](int64_t i, uint8_t * dst, size_t size) {
+                ggml_backend_tensor_get(out, dst, (size_t) i*size, size);
+                return true;
+            }, n_embd, n_vocab);
+    if (cmp.same) {
+        LLAMA_LOG_INFO("%s: NemoChonk MTP draft reads the target's output.weight (%s, %.2f MiB; %s in the MTP file, the same matrix: cosine of its rows at least %.4f, checked in %.0f ms, LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=2)\n",
+            __func__, ggml_type_name(out->type), ggml_nbytes(out)/1024.0/1024.0, ggml_type_name(model.output_shared_type), cmp.low, (ggml_time_us() - t0)/1000.0);
+    }
+    return cmp.same;
+}
+
 // LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1: the draft computes its logits with the target's output.weight, so that tensor must be
 // the very bytes its own file holds; read both in chunks (the file at its offset, the target from its backend) and compare
 static void llama_check_shared_output(const llama_model & model, const llama_model & tgt) {
@@ -423,6 +452,7 @@ llama_context::llama_context(
     if (!hparams.vocab_only && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE ||
             nemochonk_shared_output) && (model.tok_embd == nullptr || model.output == nullptr)) {
         const llama_model * tgt = params.ctx_other ? llama_get_model(params.ctx_other) : nullptr;
+        bool output_own = false;
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && tgt == nullptr && model.no_alloc()) {
             // memory fitting measures the head without a live target
             // the borrowed tensors get placeholders in an empty buffer on the output device, so they count as zero here
@@ -454,11 +484,16 @@ llama_context::llama_context(
             }
             // a measurement next to an allocation-free target (memory fitting) has no bytes to compare
             if (nemochonk_shared_output && !model.no_alloc() && tgt->output->data != nullptr && tgt->output->buffer != nullptr) {
-                llama_check_shared_output(model, *tgt);
+                const char * env = getenv("LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT");
+                if (env == nullptr || atoi(env) != 2) {
+                    llama_check_shared_output(model, *tgt);
+                } else if (!llama_same_shared_output_rows(model, *tgt)) {
+                    output_own = true;
+                }
             }
             cparams.model_tgt    = tgt;
             cparams.tok_embd_tgt = tgt->tok_embd;
-            cparams.output_tgt   = tgt->output;
+            cparams.output_tgt   = output_own ? load_shared_output() : tgt->output;
         }
     }
 
@@ -3213,6 +3248,33 @@ bool llama_context::h_nextn_dev_alloc() {
             ggml_backend_buffer_name(buf_h_nextn_dev.get()), ggml_backend_buffer_get_size(buf_h_nextn_dev.get())/1024.0/1024.0);
 
     return true;
+}
+
+ggml_tensor * llama_context::load_shared_output() {
+    LLAMA_LOG_WARN("%s: the target's output.weight is not the matrix of the MTP file, the draft reads its own (%.2f MiB, LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT)\n",
+            __func__, model.output_shared_bytes/1024.0/1024.0);
+    ggml_init_params ip = { /*.mem_size =*/ ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
+    ctx_tgt_placeholder.reset(ggml_init(ip));
+    ggml_tensor * out = ggml_new_tensor_2d(ctx_tgt_placeholder.get(), model.output_shared_type, model.hparams.n_embd, model.vocab.n_tokens());
+    ggml_set_name(out, "output.weight");
+    ggml_backend_dev_t dev = model.dev_output();
+    buf_tgt_placeholder.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_tgt_placeholder.get(), dev ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type()));
+    if (!buf_tgt_placeholder) {
+        throw std::runtime_error("no memory for the output.weight of the MTP file");
+    }
+    ggml_backend_buffer_set_usage(buf_tgt_placeholder.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::ifstream f(model.output_shared_path, std::ios::binary);
+    f.seekg((std::streamoff) model.output_shared_offs);
+    std::vector<uint8_t> chunk(64u << 20);
+    for (size_t done = 0; done < ggml_nbytes(out); ) {
+        const size_t n = std::min(chunk.size(), ggml_nbytes(out) - done);
+        if (!f.read((char *) chunk.data(), (std::streamsize) n)) {
+            throw std::runtime_error("cannot read output.weight from " + model.output_shared_path);
+        }
+        ggml_backend_tensor_set(out, chunk.data(), done, n);
+        done += n;
+    }
+    return out;
 }
 
 void llama_context::set_draft_head_full(llama_seq_id seq_id, bool value) {
