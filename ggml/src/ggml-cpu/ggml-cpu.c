@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #define _CRT_SECURE_NO_DEPRECATE // Disables "unsafe" warnings on Windows
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
@@ -3627,12 +3629,12 @@ static void ggml_thread_cpumask_next(const bool * global_mask, bool * local_mask
     }
 }
 
-void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
-    if (!threadpool) return;
-
-    const int n_threads = threadpool->n_threads;
-
-#ifndef GGML_USE_OPENMP
+// On partial startup only [1, n_started) have handles. Keep the allocation
+// width intact: ggml_aligned_free needs the original byte count on macOS.
+static void ggml_threadpool_free_impl(struct ggml_threadpool * threadpool, int n_started) {
+#ifdef GGML_USE_OPENMP
+    UNUSED(n_started);
+#else
     struct ggml_compute_state* workers = threadpool->workers;
 
     ggml_mutex_lock(&threadpool->mutex);
@@ -3643,7 +3645,7 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
     ggml_cond_broadcast(&threadpool->cond);
     ggml_mutex_unlock(&threadpool->mutex);
 
-    for (int j = 1; j < n_threads; j++) {
+    for (int j = 1; j < n_started; j++) {
         int32_t rc = ggml_thread_join(workers[j].thrd, NULL);
         GGML_ASSERT(rc == GGML_EXIT_SUCCESS || rc == GGML_EXIT_ABORTED);
         UNUSED(rc);
@@ -3653,9 +3655,15 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
     ggml_cond_destroy(&threadpool->cond);
 #endif // GGML_USE_OPENMP
 
-    const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
+    const size_t workers_size = sizeof(struct ggml_compute_state) * threadpool->n_threads;
     ggml_aligned_free(threadpool->workers, workers_size);
     ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
+}
+
+void ggml_threadpool_free(struct ggml_threadpool * threadpool) {
+    if (threadpool) {
+        ggml_threadpool_free_impl(threadpool, threadpool->n_threads);
+    }
 }
 
 #ifndef GGML_USE_OPENMP
@@ -4531,6 +4539,23 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
 
 #endif // GGML_USE_OPENMP
 
+// A caller may create a pool before ggml_cpu_init. Read the switch only
+// on the first failure, without adding a lock to successful graph launches.
+static struct ggml_threadpool * ggml_threadpool_start_failed(int n_threads, int rc) {
+    static int recover = -1;
+    ggml_critical_section_start();
+    if (recover < 0) {
+        const char * env = getenv("GGML_CPU_POOL_RECOVER");
+        recover = !env || strcmp(env, "0") != 0;
+    }
+    ggml_critical_section_end();
+    if (!recover) {
+        GGML_ABORT("cannot start CPU pool of %d threads (error %d)", n_threads, rc);
+    }
+    GGML_LOG_ERROR("%s: cannot start CPU pool of %d threads (error %d)\n", __func__, n_threads, rc);
+    return NULL;
+}
+
 static struct ggml_threadpool * ggml_threadpool_new_impl(
     struct ggml_threadpool_params * tpp,
                struct ggml_cgraph * cgraph,
@@ -4538,6 +4563,9 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
 
     struct ggml_threadpool * threadpool =
         ggml_aligned_malloc(sizeof(struct ggml_threadpool));
+    if (!threadpool) {
+        return ggml_threadpool_start_failed(tpp->n_threads, ENOMEM);
+    }
     {
         threadpool->cgraph           = cgraph;
         threadpool->cplan            = cplan;
@@ -4559,6 +4587,10 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
     const size_t workers_size = sizeof(struct ggml_compute_state) * tpp->n_threads;
     struct ggml_compute_state * workers = ggml_aligned_malloc(workers_size);
 
+    if (!workers) {
+        ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
+        return ggml_threadpool_start_failed(tpp->n_threads, ENOMEM);
+    }
     memset(workers, 0, workers_size);
     for (int j = 0; j < tpp->n_threads; j++) {
         workers[j].threadpool = threadpool;
@@ -4587,7 +4619,10 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         ggml_thread_cpumask_next(tpp->cpumask, workers[j].cpumask, tpp->strict_cpu, &cpumask_iter);
 
         int32_t rc = ggml_thread_create(&workers[j].thrd, NULL, ggml_graph_compute_secondary_thread, &workers[j]);
-        GGML_ASSERT(rc == 0);
+        if (rc != 0) {
+            ggml_threadpool_free_impl(threadpool, j);
+            return ggml_threadpool_start_failed(tpp->n_threads, rc);
+        }
     }
 
     ggml_thread_cpumask_next(tpp->cpumask, workers[0].cpumask, tpp->strict_cpu, &cpumask_iter);
@@ -4626,6 +4661,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
         struct ggml_threadpool_params ttp = ggml_threadpool_params_default(n_threads);
         threadpool = ggml_threadpool_new_impl(&ttp, cgraph, cplan);
+        if (!threadpool) {
+            return GGML_STATUS_FAILED;
+        }
     } else {
         // Reset some of the parameters that need resetting
         // No worker threads should be accessing the parameters below at this stage
