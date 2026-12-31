@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // helper functions for ggml-metal that are too difficult to implement in Objective-C
 
 #pragma once
@@ -64,6 +66,20 @@ int64_t ggml_metal_gdn_blocks_min(void);
 // without the CONCAT or CONT that transposes them first. From N tokens on, 1 = from 128, -1 = from 32, the least the kernel takes
 // returns the number of tokens, 0 = off
 int64_t ggml_metal_conv_rows_min(void);
+
+// f16 activations for the tensor mul_mm kernels (GGML_METAL_MM_F16_ACT, read once per process):
+//   unset/0 = off (stock), 1 = convert from 128 src1 rows and 4 GFLOP per product, 2 = convert every eligible product
+// port of LXD-8/llama.cpp metal-m5 c48088c32 + d4019837b (MIT)
+int  ggml_metal_mm_f16_act_mode(void);
+// whether a MUL_MAT converts its f32 activations to f16 before the tensor mul_mm (shape only: the buffer reserve uses it,
+// the dispatch additionally needs 16-byte aligned src1 data)
+bool ggml_metal_op_mul_mat_f16_act_shape(const struct ggml_tensor * op, int mode);
+
+// register-resident NAX mat-mat for large batches (GGML_METAL_MM_NAX, read once per process; needs tensor units and the
+// OS 26.2 cooperative tensor layout): unset/0 = off (stock), 1 = from 1024 src1 rows, N >= 16 = from N src1 rows
+// port of LXD-8/llama.cpp metal-m5 54c5f594e (MIT); the weights are dequantized to f16 into the MUL_MAT extra buffer
+int64_t ggml_metal_mm_nax_min_rows(void);
+bool    ggml_metal_op_mul_mat_nax_shape(const struct ggml_tensor * op, int64_t min_rows);
 
 // n_expert_used values with an instantiated kernel_mul_mm_id_map0 (kernels/mul_mm.metal)
 bool ggml_metal_mul_mm_id_map0_supported_ne20(int64_t ne20);

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-device.h"
 #include "ggml-metal-common.h"
 
@@ -1051,11 +1053,27 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_by_name(ggml_met
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_metal_library_t lib, const ggml_tensor * op) {
+    return ggml_metal_library_get_pipeline_mul_mm_t1(lib, op, op->src[1]->type);
+}
+
+// converts the f32 activations of a tensor mul_mm to contiguous f16 rows (GGML_METAL_MM_F16_ACT)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_cvt(ggml_metal_library_t lib) {
+    const char * name = "kernel_mul_mm_cvt_f32_f16";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
+// tsrc1 is the type the kernel reads src1 as: F16 when the activations were converted beforehand
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_t1(ggml_metal_library_t lib, const ggml_tensor * op, ggml_type tsrc1) {
     char base[256];
     char name[256];
 
     const ggml_type tsrc0 = op->src[0]->type;
-    const ggml_type tsrc1 = op->src[1]->type;
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0 ||
         !ggml_metal_mul_mm_is_aligned(op->src[0]) ||
@@ -1067,7 +1085,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     const bool has_tensor = props_dev->has_tensor;
 
-    const int nrb_small = has_tensor ? ggml_metal_op_mul_mat_tensor_nrb(op) : 0;
+    // converted activations: the narrow tile exists for the whole sub-block kernels only
+    const bool cvt = tsrc1 != op->src[1]->type;
+
+    const int nrb_small = has_tensor && (!cvt || ggml_metal_op_mul_mat_tensor_sub_nrb(op) > 0) ? ggml_metal_op_mul_mat_tensor_nrb(op) : 0;
     const int NRB       = nrb_small > 0 ? nrb_small : SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
 
     const bool prec_bf16 = props_dev->has_bfloat &&
@@ -1100,7 +1121,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     // src1 rows per tile of the kernels that unpack whole sub-blocks, 0 = the generic one
     const int nrb_sub = use_tensor ? ggml_metal_op_mul_mat_tensor_sub_nrb(op) : 0;
     if (nrb_sub > 0) {
-        snprintf(base, 256, "kernel_mul_mm_tensor_sub_%s_nr%d", ggml_type_name(tsrc0), nrb_sub);
+        snprintf(base, 256, "kernel_mul_mm_tensor_sub_%s_nr%d%s", ggml_type_name(tsrc0), nrb_sub, cvt ? "_f16" : "");
     }
 
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",

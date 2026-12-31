@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -10,6 +12,243 @@ constant short   FC_mul_mm_ne13         [[function_constant(FC_MUL_MM + 3)]];
 constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// GGML_METAL_MM_F16_ACT: converts the f32 activations of a mul_mm to contiguous f16 rows, so that the tensor kernels
+// take half operands; values saturate to the half range, as the simdgroup kernels' rounding to half does
+// (port of LXD-8/llama.cpp metal-m5 c48088c32, MIT)
+kernel void kernel_mul_mm_cvt_f32_f16(
+        constant ggml_metal_kargs_mul_mm_cvt & args,
+        device const char * src1,
+        device       half * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tpitg [[thread_index_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int i1 = tgpig.x;
+    const int i2 = tgpig.y;
+    const int i3 = tgpig.z;
+
+    device const float4 * s = (device const float4 *) (src1 + i1*args.nb11 + i2*args.nb12 + i3*args.nb13);
+    device       half4  * d = (device       half4  *) (dst + (((uint64_t) i3*args.ne12 + i2)*args.ne11 + i1)*args.ne10);
+
+    for (int i = tpitg; i < args.ne10/4; i += ntg.x) {
+        d[i] = (half4) clamp(s[i], -65504.0f, 65504.0f);
+    }
+}
+
+#ifdef GGML_METAL_HAS_TENSOR
+#if __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ >= 260200
+// the NAX kernels (nax_mma) need the cooperative tensor layout of OS 26.2+: the host uses them only if this kernel exists
+kernel void kernel_nax_ok() {}
+#endif
+
+// GGML_METAL_MM_NAX (port of LXD-8/llama.cpp metal-m5 54c5f594e, MIT)
+// dequantizes a whole src0 matrix to contiguous f16 rows, one threadgroup per row
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &)>
+kernel void kernel_mul_mm_dq_f16(
+        constant ggml_metal_kargs_mul_mm_dq & args,
+        device const char * src0,
+        device       half * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tpitg [[thread_index_in_threadgroup]],
+        ushort3 ntg  [[threads_per_threadgroup]]) {
+    const int i01 = tgpig.x;
+
+    device const block_q * x = (device const block_q *) (src0 + i01*args.nb01);
+    device       half4x4 * d = (device       half4x4 *) (dst + (uint64_t) i01*args.ne00);
+
+    for (int i = tpitg; i < args.ne00/16; i += ntg.x) {
+        half4x4 t;
+        dequantize_func(x + i/nl, i%nl, t);
+        d[i] = t;
+    }
+}
+
+// the quantized weight types of the NAX mat-mat paths (name, block, nl, dequantize)
+#define NAX_QTYPES(X) \
+    X(q4_0,    block_q4_0,    2,     dequantize_q4_0) \
+    X(q4_1,    block_q4_1,    2,     dequantize_q4_1) \
+    X(q5_0,    block_q5_0,    2,     dequantize_q5_0) \
+    X(q5_1,    block_q5_1,    2,     dequantize_q5_1) \
+    X(q8_0,    block_q8_0,    2,     dequantize_q8_0) \
+    X(q4_K,    block_q4_K,    QK_NL, dequantize_q4_K) \
+    X(q5_K,    block_q5_K,    QK_NL, dequantize_q5_K) \
+    X(q6_K,    block_q6_K,    QK_NL, dequantize_q6_K) \
+    X(q1_0,    block_q1_0,    8,     dequantize_q1_0) \
+    X(q2_0,    block_q2_0,    4,     dequantize_q2_0) \
+    X(mxfp4,   block_mxfp4,   2,     dequantize_mxfp4) \
+    X(q2_K,    block_q2_K,    QK_NL, dequantize_q2_K) \
+    X(q3_K,    block_q3_K,    QK_NL, dequantize_q3_K) \
+    X(iq2_xxs, block_iq2_xxs, QK_NL, dequantize_iq2_xxs) \
+    X(iq2_xs,  block_iq2_xs,  QK_NL, dequantize_iq2_xs) \
+    X(iq2_s,   block_iq2_s,   QK_NL, dequantize_iq2_s) \
+    X(iq3_xxs, block_iq3_xxs, QK_NL, dequantize_iq3_xxs) \
+    X(iq3_s,   block_iq3_s,   QK_NL, dequantize_iq3_s) \
+    X(iq1_s,   block_iq1_s,   QK_NL, dequantize_iq1_s) \
+    X(iq1_m,   block_iq1_m,   QK_NL, dequantize_iq1_m) \
+    X(iq4_nl,  block_iq4_nl,  2,     dequantize_iq4_nl) \
+    X(iq4_xs,  block_iq4_xs,  QK_NL, dequantize_iq4_xs) \
+    X(tq2_0,   block_tq2_0,   QK_NL, dequantize_tq2_0)
+
+typedef decltype(kernel_mul_mm_dq_f16<block_q4_K, QK_NL, dequantize_q4_K>) mul_mm_dq_t;
+
+#define DQ_F16_INSTANCE(name, block_q, nl, deq) \
+template [[host_name("kernel_mul_mm_dq_" #name "_f16")]] kernel mul_mm_dq_t kernel_mul_mm_dq_f16<block_q, nl, deq>;
+
+NAX_QTYPES(DQ_F16_INSTANCE)
+
+// dst[m][n] = sum_k src1[m][k] * src0[n][k] with f16 operands loaded straight into registers, no threadgroup memory
+template<typename T, short BM, short BN, short WM, short WN>
+static inline void kernel_mul_mm_nax_impl(
+        constant ggml_metal_kargs_mul_mm_nax & args,
+        device const T     * src0,
+        device const T     * src1,
+        device       float * dst,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    constexpr short SM = BM/WM;
+    constexpr short SN = BN/WN;
+    constexpr short TM = SM/16;
+    constexpr short TN = SN/16;
+    constexpr short TK = 2;      // 16-wide K fragments per step
+    constexpr short SK = TK*16;
+
+    static_assert(TN % 2 == 0, "src0 fragments are consumed in pairs");
+
+    const int tile_m = (tgpig.y << args.swz) + (tgpig.x & ((1 << args.swz) - 1));
+    const int tile_n = tgpig.x >> args.swz;
+
+    if (tile_m >= args.tiles_m || tile_n >= args.tiles_n) {
+        return;
+    }
+
+    const int m0 = tile_m*BM + SM*(sgitg/WN);
+    const int n0 = tile_n*BN + SN*(sgitg%WN);
+
+    const short2 sc = nax_coord(tiisg);
+
+    // per-lane row pointers, clamped to the last row - rows past the end are computed but never stored
+    device const T * pa[TM][2];
+    device const T * pb[TN][2];
+
+    FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+        FOR_UNROLL (short i = 0; i < 2; ++i) {
+            const int r = min(m0 + mm*16 + sc.y + i*8, args.M - 1);
+            pa[mm][i] = src1 + (uint64_t) r*args.lda + sc.x;
+        }
+    }
+    FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+        FOR_UNROLL (short i = 0; i < 2; ++i) {
+            const int r = min(n0 + nn*16 + sc.y + i*8, args.N - 1);
+            pb[nn][i] = src0 + (uint64_t) r*args.ldb + sc.x;
+        }
+    }
+
+    vec<float, 8> c[TM][TN];
+    FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+        FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+            c[mm][nn] = 0.0f;
+        }
+    }
+
+    const int BK = args.bk;
+
+    #pragma clang loop unroll(disable)
+    for (int k0 = args.k_beg; k0 < args.k_end; k0 += BK) {
+        // keep the simdgroups of the threadgroup close together so that they hit the same cache lines
+        threadgroup_barrier(mem_flags::mem_none);
+
+        const int k1 = min(args.k_end, k0 + BK);
+
+        #pragma clang loop unroll(disable)
+        for (int k = k0; k < k1; k += SK) {
+            volatile int compiler_barrier;
+
+            vec<T, 8> a[TM][TK];
+            vec<T, 8> b[TN][TK];
+
+            FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+                FOR_UNROLL (short kk = 0; kk < TK; ++kk) {
+                    FOR_UNROLL (short i = 0; i < 2; ++i) {
+                        const vec<T, 4> v = *((device const vec<T, 4> *) (pa[mm][i] + k + kk*16));
+                        a[mm][kk][i*4 + 0] = v[0];
+                        a[mm][kk][i*4 + 1] = v[1];
+                        a[mm][kk][i*4 + 2] = v[2];
+                        a[mm][kk][i*4 + 3] = v[3];
+                    }
+                }
+            }
+            FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+                FOR_UNROLL (short kk = 0; kk < TK; ++kk) {
+                    FOR_UNROLL (short i = 0; i < 2; ++i) {
+                        const vec<T, 4> v = *((device const vec<T, 4> *) (pb[nn][i] + k + kk*16));
+                        b[nn][kk][i*4 + 0] = v[0];
+                        b[nn][kk][i*4 + 1] = v[1];
+                        b[nn][kk][i*4 + 2] = v[2];
+                        b[nn][kk][i*4 + 3] = v[3];
+                    }
+                }
+            }
+
+            FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+                FOR_UNROLL (short nn = 0; nn < TN; nn += 2) {
+                    FOR_UNROLL (short kk = 0; kk < TK; ++kk) {
+                        nax_mma<float, T, T, true>(c[mm][nn], c[mm][nn + 1], a[mm][kk], b[nn][kk], b[nn + 1][kk]);
+                    }
+                }
+            }
+
+            (void) compiler_barrier;
+        }
+
+    }
+
+    FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+        FOR_UNROLL (short i = 0; i < 2; ++i) {
+            const int r = m0 + mm*16 + sc.y + i*8;
+            if (r >= args.M) {
+                continue;
+            }
+            device float * d = dst + (uint64_t) r*args.ldd;
+            FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+                const int col = n0 + nn*16 + sc.x;
+                const float4 v = float4(c[mm][nn][i*4 + 0], c[mm][nn][i*4 + 1], c[mm][nn][i*4 + 2], c[mm][nn][i*4 + 3]);
+                if (col + 3 < args.N) {
+                    if (args.accum) {
+                        *((device float4 *) (d + col)) += v;
+                    } else {
+                        *((device float4 *) (d + col)) = v;
+                    }
+                } else {
+                    for (short j = 0; j < 4; ++j) {
+                        if (col + j < args.N) {
+                            d[col + j] = args.accum ? d[col + j] + v[j] : v[j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(OP_MUL_MM_NAX_WM*OP_MUL_MM_NAX_WN*32)]]
+void kernel_mul_mm_nax_f16(
+        constant ggml_metal_kargs_mul_mm_nax & args,
+        device const half  * src0,
+        device const half  * src1,
+        device       float * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mm_nax_impl<half, OP_MUL_MM_NAX_BM, OP_MUL_MM_NAX_BN, OP_MUL_MM_NAX_WM, OP_MUL_MM_NAX_WN>(
+            args, src0, src1, dst, tgpig, tiisg, sgitg);
+}
+#endif // GGML_METAL_HAS_TENSOR
+// SPDX-SnippetEnd
 
 // each block_q contains 16*nl weights
 template<
@@ -250,7 +489,7 @@ static inline void mul_mm_tensor_unpack(device const block_q6_K * x, int sb, thr
     }
 }
 
-template<typename block_q, int NRB>
+template<typename block_q, int NRB, typename T1 = float>
 kernel void kernel_mul_mm_tensor_sub(
         constant ggml_metal_kargs_mul_mm & args,
         device const char * srcA,
@@ -275,8 +514,8 @@ kernel void kernel_mul_mm_tensor_sub(
     const int ra = tgpig.y * NRA;
     const int rb = tgpig.x * NRB;
 
-    device float * ptrB = (device float *)(srcB + args.nb12*i12 + args.nb13*i13);
-    const int strideB = args.nb11 / sizeof(float);
+    device T1 * ptrB = (device T1 *)(srcB + args.nb12*i12 + args.nb13*i13);
+    const int strideB = args.nb11 / sizeof(T1);
 
     auto tA = tensor(sa,   dextents<int32_t, 2>(NK, NRA));
     auto tB = tensor(ptrB, dextents<int32_t, 2>(K, N), array<int, 2>({1, strideB}));
@@ -338,6 +577,17 @@ template [[host_name("kernel_mul_mm_tensor_sub_q5_K_nr128")]] kernel mul_mm_tens
 template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr32")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 32>;
 template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr64")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 64>;
 template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr128")]] kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 128>;
+
+// src1 converted to 16 bit beforehand (GGML_METAL_MM_F16_ACT)
+template [[host_name("kernel_mul_mm_tensor_sub_q4_K_nr32_f16")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q4_K, 32, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q4_K_nr64_f16")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q4_K, 64, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q4_K_nr128_f16")]] kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q4_K, 128, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q5_K_nr32_f16")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q5_K, 32, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q5_K_nr64_f16")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q5_K, 64, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q5_K_nr128_f16")]] kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q5_K, 128, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr32_f16")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 32, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr64_f16")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 64, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr128_f16")]] kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 128, half>;
 
 // src0 is already stored in the operand type, so the A operand can wrap device memory directly
 template<typename SA, typename T1>
