@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "ggml-vulkan.h"
@@ -213,6 +215,7 @@ enum vk_moe_fusion {
     VK_MOE_NONE,
     VK_MOE_GATE_UP,
     VK_MOE_DOWN_SUM,
+    VK_MOE_SUM,         // the sum alone (moe_sum.comp), after a down projection of many tokens
 };
 
 // The node sequences of the fused MoE kernels, as llama-graph builds them. The down projection and expert sum has a
@@ -1026,6 +1029,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_multi_add_rms[MAX_FUSED_ADDS];
 
     vk_pipeline pipeline_add_id_f32;
+    vk_pipeline pipeline_moe_sum;
 
     vk_pipeline pipeline_concat_i8, pipeline_concat_i16, pipeline_concat_i32, pipeline_concat_i64;
     vk_pipeline pipeline_concat_transpose_i8, pipeline_concat_transpose_i16, pipeline_concat_transpose_i32;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
@@ -874,6 +876,22 @@ static bool qsa_allfit_env() {
     return on;
 }
 
+// LLAMA_QSA_PROMPT_GROUP=1, 2, 4, 8, 16 or 32: tokens of a prompt that share one list of cells (default 8). A row tile of the flash
+// attention kernel walks the whole list, so a list for more tokens than the tile holds makes it read cells that only the
+// tokens of other tiles attend to.
+static uint32_t qsa_prompt_group() {
+    static const uint32_t n_group = [] {
+        const char * e = std::getenv("LLAMA_QSA_PROMPT_GROUP");
+        const int n = e ? atoi(e) : 0;
+        if (n < 1 || n > 32 || (n & (n - 1)) != 0) {
+            return 8u;
+        }
+        LLAMA_LOG_INFO("%s: %d prompt tokens share a list of QSA cells (LLAMA_QSA_PROMPT_GROUP)\n", "qwen4exp", n);
+        return (uint32_t) n;
+    }();
+    return n_group;
+}
+
 // LLAMA_QSA_COMPACT_INDEXER=1 enables the compact I32 [2, n_tokens] pool range mask and bounded-scratch
 // chunking for QSA indexer scoring and re-pooling (default off). Read once per process.
 static bool qsa_compact_indexer_enabled() {
@@ -1230,7 +1248,7 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : qsa_prompt_group();
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]

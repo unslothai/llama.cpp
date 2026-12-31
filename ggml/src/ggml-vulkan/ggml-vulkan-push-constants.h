@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 #include "ggml-vulkan-types.h"
 
@@ -652,6 +654,13 @@ struct vk_op_topk_moe_push_constants {
     uint32_t with_norm;
     float output_scale;
     float output_bias;
+};
+
+struct vk_op_moe_sum_push_constants {
+    uint32_t n_vec;
+    uint32_t n_used;
+    uint32_t a_slot;
+    uint32_t a_tok;
 };
 
 struct vk_op_add_id_push_constants {

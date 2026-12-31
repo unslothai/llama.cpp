@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-fa-hot.h"
 #include "ggml-vulkan-common.h"
 #include <atomic>
@@ -4693,6 +4695,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline2(device, device->pipeline_multi_add_rms[i], "multi_add_rms_f32_" + std::to_string(i+1), multi_add_rms_f32_len, multi_add_rms_f32_data, "main", MAX_PARAMETER_COUNT, sizeof(vk_op_multi_add_push_constants), {512, 1, 1}, {i+2}, 1);
         }
     }
+
+    ggml_vk_create_pipeline(device, device->pipeline_moe_sum, "moe_sum_f32", moe_sum_f32_len, moe_sum_f32_data, "main", 3, sizeof(vk_op_moe_sum_push_constants), {64, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_add_id_f32, "add_id_f32", add_id_f32_len, add_id_f32_data, "main", 4, sizeof(vk_op_add_id_push_constants), {1, 1, 1}, {}, 1);
 
@@ -9993,8 +9997,10 @@ static void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx
     const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
 
     // the grouped path marks the rows of each pick in a scratch word per pick and group
+    // (a pair of rows with few picks merges them in shared memory instead)
+    const bool pair = n_group == 2 && (top_k->ne[0] + 3) / 4 * 8 <= (int64_t) vk_top_k_rows_max_top;
     vk_subbuffer r_buf = d_buf;
-    if (n_group > 1) {
+    if (n_group > 1 && !pair) {
         const size_t scratch_size = sizeof(uint32_t) * n_pick * n_groups;
         if (ctx->prealloc_size_x < scratch_size) {
             // The scratch grows with the KV cache, and growing it during a graph waits for the GPU.
@@ -10030,7 +10036,7 @@ static void ggml_vk_top_k_rows(ggml_backend_vk_context * ctx, vk_context& subctx
         std::array<uint32_t, 3>{ (uint32_t)ggml_nrows(dst), CEIL_DIV((uint32_t)dst->ne[0], vk_top_k_rows_wg), 1 };
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { k_buf, s_buf, b_buf, e_buf, d_buf, r_buf }, pc, elements);
 
-    if (n_group > 1) {
+    if (n_group > 1 && !pair) {
         ctx->prealloc_x_need_sync = true;
     }
 }
@@ -10799,20 +10805,23 @@ struct vk_moe_down_sum {
     int n = 0;                          // the number of nodes after node_idx
 };
 
-// Finds the MOE_DOWN_SUM chain at node_idx from the ops and the edges alone.
+// Finds the MOE_DOWN_SUM chain at node_idx from the ops and the edges alone, or the MOE_SUM chain if node_idx is the MUL.
 static bool ggml_vk_moe_down_sum_nodes(const ggml_cgraph * cgraph, int node_idx, vk_moe_down_sum & ds) {
     ds = {};
     const auto node = [&](int k) { return k < cgraph->n_nodes ? cgraph->nodes[k] : nullptr; };
     const ggml_tensor * mm = cgraph->nodes[node_idx];
-    if (mm->op != GGML_OP_MUL_MAT_ID) {
+    const bool sum_only = mm->op == GGML_OP_MUL;
+    if (mm->op != GGML_OP_MUL_MAT_ID && !sum_only) {
         return false;
     }
     ggml_op ops[VK_MAX_FUSED_NODES];
     int n_ops = 0;
-    ops[n_ops++] = GGML_OP_MUL_MAT_ID;
-    int k = node_idx + 1;
-    const ggml_tensor * prev = mm;
-    if (node(k) && node(k)->op == GGML_OP_ADD_ID && node(k)->src[0] == mm && node(k)->src[2] == mm->src[2]) {
+    if (!sum_only) {
+        ops[n_ops++] = GGML_OP_MUL_MAT_ID;
+    }
+    int k = node_idx + n_ops;
+    const ggml_tensor * prev = sum_only ? mm->src[0] : mm;
+    if (!sum_only && node(k) && node(k)->op == GGML_OP_ADD_ID && node(k)->src[0] == mm && node(k)->src[2] == mm->src[2]) {
         ds.add_id = prev = node(k++);
         ops[n_ops++] = GGML_OP_ADD_ID;
     }
@@ -10845,7 +10854,7 @@ static bool ggml_vk_moe_down_sum_nodes(const ggml_cgraph * cgraph, int node_idx,
         ops[n_ops++] = GGML_OP_ADD;
     }
     // The edges of the chain: the inputs of the ADD_ID and the MUL, one per view and two per ADD.
-    const int n_edges = (ds.add_id ? 1 : 0) + 1 + ds.n_used + 2 * (ds.n_used - 1);
+    const int n_edges = (ds.add_id ? 1 : 0) + (sum_only ? 0 : 1) + ds.n_used + 2 * (ds.n_used - 1);
     // Only the last node may be read outside the chain (see ggml_can_fuse_subgraph).
     const int last_idx = node_idx + n_ops - 1;
     if (!ggml_can_fuse_subgraph(cgraph, node_idx, n_ops, ops, &last_idx, 1) ||
@@ -10879,6 +10888,15 @@ static int ggml_vk_moe_gate_up_nodes(const ggml_cgraph * cgraph, int node_idx) {
     return ok ? n : 0;
 }
 
+// GGML_VK_MOE_SUM=1 (default off): the weighted sum of the experts of a large batch in one pass (MOE_SUM)
+static bool ggml_vk_moe_sum_enabled() {
+    static const bool on = [] {
+        const char * env = getenv("GGML_VK_MOE_SUM");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return on;
+}
+
 // Finds the fused MoE kernel that starts at node node_idx, from the ops and the edges of the graph alone, so that
 // graph_optimize gets the same result for every batch. Returns the number of nodes after node_idx that it covers, 0 if
 // there is none, and sets fusion to its kind, and ds for MOE_DOWN_SUM. graph_compute fuses it if ggml_vk_moe_tensors_ok
@@ -10886,6 +10904,10 @@ static int ggml_vk_moe_gate_up_nodes(const ggml_cgraph * cgraph, int node_idx) {
 static int ggml_vk_moe_pattern(const ggml_cgraph * cgraph, int node_idx, vk_moe_fusion & fusion, vk_moe_down_sum & ds) {
     fusion = VK_MOE_NONE;
     const ggml_op op = cgraph->nodes[node_idx]->op;
+    if (op == GGML_OP_MUL && ggml_vk_moe_sum_enabled() && ggml_vk_moe_down_sum_nodes(cgraph, node_idx, ds)) {
+        fusion = VK_MOE_SUM;
+        return ds.n;
+    }
     if (op != GGML_OP_MUL_MAT_ID && op != GGML_OP_MUL_MAT) {
         return 0;
     }
@@ -10900,10 +10922,57 @@ static int ggml_vk_moe_pattern(const ggml_cgraph * cgraph, int node_idx, vk_moe_
     return 0;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// The views of the expert slots, as llama builds them: each one is one slot's [M, n_tok] matrix
+static bool ggml_vk_moe_views_ok(const ggml_cgraph * cgraph, int first_view, const vk_moe_down_sum & ds, int64_t M, int64_t n_tok) {
+    for (int e = 0; e < ds.n_used; ++e) {
+        const ggml_tensor * v = cgraph->nodes[first_view + e];
+        if (v->ne[0] != M ||
+            v->ne[1] != n_tok ||
+            !ggml_is_matrix(v) ||
+            v->nb[1] != ds.mul->nb[2] ||
+            v->view_offs != e * ds.mul->nb[1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The same for MOE_SUM: experts [M, n_used, n_tok] and weights [1, n_used, n_tok]
+static bool ggml_vk_moe_sum_ok(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, const vk_moe_down_sum & ds) {
+    const ggml_tensor * x = ds.mul->src[0];
+    const ggml_tensor * w = ds.mul->src[1];
+    const ggml_tensor * last = cgraph->nodes[node_idx + ds.n];
+    const int64_t M = x->ne[0];
+    const int64_t n_tok = x->ne[2];
+    const uint32_t * wg_max = ctx->device->properties.limits.maxComputeWorkGroupCount;
+    return x->type == GGML_TYPE_F32 &&
+           w->type == GGML_TYPE_F32 &&
+           ds.mul->type == GGML_TYPE_F32 &&
+           last->type == GGML_TYPE_F32 &&
+           M % 4 == 0 &&
+           x->ne[1] == ds.n_used && x->ne[3] == 1 &&
+           x->nb[0] == sizeof(float) && x->nb[1] % 16 == 0 && x->nb[2] % 16 == 0 &&
+           w->ne[0] == 1 && w->ne[1] == ds.n_used && w->ne[2] == n_tok && w->ne[3] == 1 &&
+           ggml_is_contiguous(w) &&
+           ggml_is_contiguous(last) &&
+           get_misalign_bytes(ctx, x) == 0 && get_misalign_bytes(ctx, w) == 0 && get_misalign_bytes(ctx, last) == 0 &&
+           ggml_vk_moe_bindings_fit(ctx, cgraph, node_idx, ds.n) &&
+           (uint64_t) CEIL_DIV(M / 4, (int64_t) 64) <= wg_max[0] && (uint64_t) n_tok <= wg_max[1] &&
+           ggml_vk_moe_views_ok(cgraph, node_idx + 1, ds, M, n_tok);
+}
+// SPDX-SnippetEnd
+
 // Whether the tensors of the fusion that ggml_vk_moe_pattern found at node_idx suit the kernel: the types, the shapes and
 // layouts, the number of tokens, the alignment of the bindings and the device's limits. Only graph_compute checks this.
 static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, int n,
                                    vk_moe_fusion fusion, const vk_moe_down_sum & ds) {
+    if (fusion == VK_MOE_SUM) {
+        return ggml_vk_moe_sum_ok(ctx, cgraph, node_idx, ds);
+    }
     const auto begin = cgraph->nodes + node_idx;
     const auto end = begin + n + 1;
     const ggml_tensor * mm = *begin;
@@ -10966,19 +11035,7 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
         get_misalign_bytes(ctx, w) != 0) {
         return false;
     }
-    // Each view is one expert slot's [M, n_tok] matrix, as llama builds it.
-    const int first_view = node_idx + (ds.add_id ? 3 : 2);
-    for (int e = 0; e < ds.n_used; ++e) {
-        const ggml_tensor * v = cgraph->nodes[first_view + e];
-        if (v->ne[0] != M ||
-            v->ne[1] != n_tok ||
-            !ggml_is_matrix(v) ||
-            v->nb[1] != ds.mul->nb[2] ||
-            v->view_offs != e * ds.mul->nb[1]) {
-            return false;
-        }
-    }
-    return n_tok <= VK_MOE_SUM_MAX_TOKENS;
+    return n_tok <= VK_MOE_SUM_MAX_TOKENS && ggml_vk_moe_views_ok(cgraph, node_idx + (ds.add_id ? 3 : 2), ds, M, n_tok);
 }
 
 // The blocks between the weight matrices of consecutive experts. The weights are contiguous, so this is the size of one
@@ -11045,6 +11102,21 @@ static void ggml_vk_moe_down_sum(ggml_backend_vk_context * ctx, vk_context & sub
         { b_buf, ggml_vk_tensor_subbuffer(ctx, ids), ggml_vk_tensor_subbuffer(ctx, dst), ggml_vk_tensor_subbuffer(ctx, w),
           a_buf, a_buf, bias_buf, b_buf, scale_buf, b_buf },
         pc, { pc.M / c.rows, (uint32_t)ids->ne[1], 1 });
+}
+
+// See ggml_vk_moe_sum_ok.
+static void ggml_vk_moe_sum(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    const ggml_tensor * dst = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+    const ggml_tensor * x = mul->src[0];
+    const vk_op_moe_sum_push_constants pc = {
+        (uint32_t)(x->ne[0] / 4), (uint32_t)x->ne[1], (uint32_t)(x->nb[1] / 16), (uint32_t)(x->nb[2] / 16),
+    };
+    vk_pipeline pipeline = ctx->device->pipeline_moe_sum;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { ggml_vk_tensor_subbuffer(ctx, x), ggml_vk_tensor_subbuffer(ctx, mul->src[1]), ggml_vk_tensor_subbuffer(ctx, dst) },
+        pc, { pc.n_vec, (uint32_t)x->ne[2], 1 });
 }
 
 // See ggml_vk_moe_gate_up_nodes.
@@ -17288,7 +17360,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL:
-        if (ctx->num_additional_fused_ops && !ctx->epilogue) {
+        if (ctx->fused_moe == VK_MOE_SUM) {
+            ggml_vk_moe_sum(ctx, compute_ctx, cgraph, node_idx);
+        } else if (ctx->num_additional_fused_ops && !ctx->epilogue) {
             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_mul(ctx, compute_ctx, src0, src1, node);
@@ -20565,7 +20639,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->num_additional_fused_ops = moe_n;
                 ctx->fused_moe = moe;
                 std::fill_n(op_srcs_fused_elementwise, moe_n + 1, false);
-                fusion_string = moe == VK_MOE_GATE_UP ? "MOE_GATE_UP" : "MOE_DOWN_SUM";
+                fusion_string = moe == VK_MOE_GATE_UP ? "MOE_GATE_UP" : moe == VK_MOE_SUM ? "MOE_SUM" : "MOE_DOWN_SUM";
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_MUL })) {
                 ctx->num_additional_fused_ops = 2;
                 fusion_string = "MUL_MAT_ID_ADD_ID_MUL";
