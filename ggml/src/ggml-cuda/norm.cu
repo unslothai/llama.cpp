@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -99,20 +101,6 @@ static __global__ void __launch_bounds__(block_size, 1) group_norm_f32(const flo
     const float scale = rsqrtf(variance + eps);
     for (int j = start; j < end; j += block_size) {
         dst[j] *= scale;
-    }
-}
-
-// 4 consecutive values of x as float4, x + 4*i is aligned to 4 values
-template <typename T>
-static __device__ __forceinline__ float4 rms_norm_load4(const T * x, const int i) {
-    if constexpr (std::is_same_v<T, nv_bfloat16>) {
-        __align__(8) nv_bfloat162 v[2];
-        ggml_cuda_memcpy_1<sizeof(v)>(v, x + 4*i);
-        const float2 lo = ggml_cuda_cast<float2>(v[0]);
-        const float2 hi = ggml_cuda_cast<float2>(v[1]);
-        return make_float4(lo.x, lo.y, hi.x, hi.y);
-    } else {
-        return ((const float4 *) x)[i];
     }
 }
 

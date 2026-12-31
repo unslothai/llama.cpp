@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama-kv-cache.h"
@@ -28,7 +30,9 @@ public:
                llama_swa_type   swa_type,
         const layer_filter_cb & filter_mla,
         const layer_filter_cb & filter_lid,
-        const  layer_reuse_cb & reuse);
+        const  layer_reuse_cb & reuse,
+                 const char *   mmap_dir = nullptr,
+        const layer_filter_cb & filter_mmap = nullptr);
 
     ~llama_kv_cache_dsa() = default;
 
@@ -64,6 +68,8 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+
+    uint32_t n_layers_in_file() const override;
 
     // state write/load
 
