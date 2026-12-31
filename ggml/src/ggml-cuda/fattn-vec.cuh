@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -24,8 +26,8 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-// ncols1: Q columns per block, ncols2: Q heads per block that share one K/V head.
-template<int D, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows> // D == head size
+// ncols1: Q columns per block, ncols2: Q heads per block that share one K/V head, skip_masked: see fattn-skip.h
+template<int D, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows, bool skip_masked = false> // D == head size
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
         const float2 * Q_ptr,
@@ -329,6 +331,13 @@ static __global__ void flash_attn_ext_vec(
         // 32 consecutive K/V rows for this one query; skip them when all 32 mask cells are -inf.
         if constexpr (!use_logit_softcap && D == 128 && ncols == 1 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
             if (n_head_log2 == 0 && !warp_reduce_any(__half2float(maskh[tid]) != -INFINITY)) {
+                continue;
+            }
+        }
+#else
+        // the 32 cells of a warp
+        if constexpr (skip_masked) {
+            if (!warp_reduce_any(((const uint16_t *) maskh)[tid] != 0xfc00)) {
                 continue;
             }
         }
@@ -651,6 +660,17 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
     const bool need_f16_K = type_K == GGML_TYPE_F16;
     const bool need_f16_V = type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;
+#ifdef GGML_USE_HIP
+    // the kernels without a bias already skip the masked cells
+    if constexpr (fattn_skip_compiled_vec(D, ncols1, ncols2, use_logit_softcap) && ggml_cuda_fattn_skip_types(type_K, type_V)) {
+        if (ggml_flash_attn_ext_bias_is_indexed(dst) && !dst->src[5] && ggml_cuda_fattn_skip_masked(dst, D)) {
+            const fattn_kernel_t kernel_blocks = fattn_kernel;
+            fattn_kernel = ggml_hip_fattn_vec_skip_kernel<type_K>();
+            launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false, WARP_SIZE, false, 0, kernel_blocks);
+            return;
+        }
+    }
+#endif // GGML_USE_HIP
     launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
 }
 

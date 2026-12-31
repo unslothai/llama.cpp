@@ -312,6 +312,25 @@ int main(int argc, char ** argv) {
         { "head 256, ring of 4 slots, 40 queries",    256, 16, 8,  5376,   40, 1024, 10740, 1, 0 },
         { "head 256, all cells of one of 2 chats",    256, 16, 8, 16384, 1024,    0,  6912, 2, 0 },
         { "head 128, 16 query heads per K/V head",    128, 32, 2,  2560,  512, 2048, 11000, 1, 0 },
+        // steps of a few tokens (one word, drafts): GGML_HIP_FA_STEP_SKIP=1 leaves out the tiles that all queries mask, same bits
+        { "step of 1, ring of 4 slots",               128, 24, 8,  5120,    1, 1024, 10300, 1, 1 },
+        { "step of 2, ring of 4 slots",               128, 24, 8,  5120,    2, 1024, 10300, 1, 1 },
+        { "step of 3, ring of 4 slots",               128, 24, 8,  5120,    3, 1024,  9000, 1, 1 },
+        { "step of 3, ring of 4 slots, wrapped",      128, 24, 8,  5120,    3, 1024, 10600, 1, 1 },
+        { "step of 3, window ends at a tile",         128, 24, 8,  5120,    3, 1024, 10237, 1, 1 },
+        { "step of 4, ring of 4 slots, 3 chats",      128, 24, 8,  5120,    4, 1024,  9000, 3, 1 },
+        { "step of 3, ring of 2 slots",               128, 24, 8,  2560,    3, 1024,  7000, 1, 1 },
+        { "step of 3, all cells of a chat, 8K",       128, 24, 8,  8192,    3,    0,  8189, 1, 1 },
+        { "step of 3, one of 2 chats, 8K",            128, 24, 8,  8192,    3,    0,  3581, 2, 1 },
+        { "step of 3, cells not full",                128, 24, 8,  5120,    3, 1024,   700, 1, 1 },
+        { "head 256, step of 1, ring of 4 slots",     256, 16, 8,  5376,    1, 1024, 10900, 1, 0 },
+        { "head 256, step of 2, ring of 4 slots",     256, 16, 8,  5376,    2, 1024, 10900, 1, 0 },
+        { "head 256, step of 3, ring of 4 slots",     256, 16, 8,  5376,    3, 1024,  9000, 1, 0 },
+        { "head 256, step of 3, wrapped",             256, 16, 8,  5376,    3, 1024, 11100, 1, 0 },
+        { "head 256, step of 4, 3 chats",             256, 16, 8,  5376,    4, 1024,  9000, 3, 0 },
+        { "head 256, step of 3, 8 queries per K/V",   256,  8, 1,  5376,    3, 1024,  9000, 1, 0 },
+        { "head 256, step of 3, 4 queries per K/V",   256, 16, 4,  5376,    3, 1024,  9000, 1, 0 },
+        { "head 256, step of 3, all cells, 8K",       256, 16, 8,  8192,    3,    0,  8189, 1, 0 },
     };
 
     FILE * f = out_path.empty() ? nullptr : fopen(out_path.c_str(), "wb");

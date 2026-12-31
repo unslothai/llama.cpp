@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -617,6 +619,8 @@ llama_build_and_test(test-backend-sched.cpp LINK ggml)
 llama_build_and_test(test-router-topk-alloc.cpp LINK ggml)
 llama_build_and_test(test-convert-scratch-alloc.cpp LINK ggml)
 llama_build_and_test(test-fattn-sum.cpp LINK ggml)
+llama_build_and_test(test-fattn-skip.cpp LABEL "main behavior" LINK ggml) # host part of GGML_HIP_FA_STEP_SKIP
+target_include_directories(test-fattn-skip PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-qsa-bit-mask.cpp LINK ggml)
 llama_build_and_test(test-qsa-step.cpp LINK ggml)
 if (NOT WIN32) # internal symbols of the library, setenv
