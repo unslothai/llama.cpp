@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -1278,6 +1280,15 @@ test_status_t test_case::eval(ggml_backend_t backend1,
     initialize_tensors(ctx.get());
     if (ctx_weights) {
         initialize_tensors(ctx_weights.get());
+    }
+
+    // some tests set only their own inputs. A sentinel would then keep what was in the memory before, and a NaN there fails the test
+    std::vector<float> sentinel_data(sentinel_size);
+    for (int i = 0; i < sentinel_size; i++) {
+        sentinel_data[i] = (float) (i + 1);
+    }
+    for (ggml_tensor * sentinel : sentinels) {
+        ggml_backend_tensor_set(sentinel, sentinel_data.data(), 0, ggml_nbytes(sentinel));
     }
 
     // compare
