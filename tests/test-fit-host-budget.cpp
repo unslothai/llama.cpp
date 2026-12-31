@@ -201,6 +201,21 @@ int main() {
         fs::remove_all(root, ec);
     }
 
+    // Mac Studio with 256 GiB, DeepSeek-V4.1-Flash UD-Q8_K_XL: 268.9 GiB of MXFP4 experts are repacked for the CPU when they do not go
+    // to Metal, 283.4 GiB of weights in all. The copies are private memory although the file is mapped
+    {
+        const int64_t free256 = 248*GiB; // 8 GiB for macOS
+        const int64_t need    = 2*GiB;
+        check(common_fit_host_fits(free256, need, 0), "before: the host check counted neither the copies nor Metal, the load ran out of memory");
+        check(!common_fit_repack_fits(free256, need, 230*GiB,  65*GiB), "wired limit 245 GiB: Metal and the copies do not fit, keep the file mapping");
+        check(!common_fit_repack_fits(free256, need, 180*GiB, 114*GiB), "default wired limit: the split does not matter, keep the file mapping");
+        check(!common_fit_repack_fits(free256, need, 0, 269*GiB), "CPU only: the copies alone do not fit");
+        check(common_fit_repack_fits(504*GiB, need, 180*GiB, 114*GiB), "512 GiB: repack as before");
+        check(common_fit_repack_fits(free256, need, 0, 40*GiB), "ample RAM: repack as before");
+        check(common_fit_repack_fits(free256, need, 247*GiB, 0), "nothing to repack: nothing to decide");
+        check(common_fit_repack_fits(-1, need, 230*GiB, 65*GiB), "unknown host memory: repack as before");
+    }
+
     if (n_fail) {
         printf("%d check(s) failed\n", n_fail);
         return 1;

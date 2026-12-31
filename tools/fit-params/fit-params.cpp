@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama.h"
 
 #include "arg.h"
@@ -68,6 +70,9 @@ int llama_fit_params(int argc, char ** argv) {
         printf("%s", any_tbo ? "\"" : "");
         if (params.moe_cache_auto || cparams.moe_cache_size > 0) {
             printf(" --moe-cache-mib %zu", cparams.moe_cache_size/(1024*1024));
+        }
+        if (!mparams.use_extra_bufts && !params.no_extra_bufts) {
+            printf(" --no-repack");
         }
         printf("\n");
     } else {
