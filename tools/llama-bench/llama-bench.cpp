@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -1740,7 +1742,7 @@ struct csv_printer : public printer {
 
 static std::string escape_json(const std::string & value) {
     std::string escaped;
-    for (auto c : value) {
+    for (unsigned char c : value) {
         if (c == '"') {
             escaped += "\\\"";
         } else if (c == '\\') {
@@ -2329,6 +2331,7 @@ int llama_bench(int argc, char ** argv) {
                 margins.data(),
                 inst.fit_min_ctx,
                 nullptr,
+                false,
                 params.verbose ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
        }
 
