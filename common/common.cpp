@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -4096,16 +4098,74 @@ static bool common_state_advise_huge(size_t size) {
     return free_huge >= 2*size + (size_t(1) << 30);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// LLAMA_STATE_HUGE_STALL=0: one fault over 1 ms is enough to go back to 4 KiB pages
+static bool common_state_stall_rule() {
+    static const bool res = [] {
+        const char * env = getenv("LLAMA_STATE_HUGE_STALL");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return res;
+}
+
+// the same for a buffer that gets no huge pages: where /proc/buddyinfo cannot be read, small pages in the copy cost several times the copy.
+// LLAMA_STATE_POPULATE counts here too, LLAMA_STATE_HUGE_STALL=0: the copy makes them there, as before
+static int common_state_populate_threads_small() {
+    static const int n = getenv("LLAMA_STATE_POPULATE") || !common_state_stall_rule() ? common_state_populate_threads() :
+        std::max(1, std::min(4, (int) std::thread::hardware_concurrency() / 2));
+    return n;
+}
+
+// LLAMA_STATE_TEST_STALL=n,us: every n-th huge page counts as taking so long and the others as fast, for tests: what the machine really needs does not
+// count then, it can be busy. -1: not set
+static int64_t common_state_test_stall() {
+    static const std::pair<int, int> cfg = [] {
+        const char * env = getenv("LLAMA_STATE_TEST_STALL");
+        const char * sep = env ? strchr(env, ',') : nullptr;
+        return sep ? std::make_pair(atoi(env), atoi(sep + 1)) : std::make_pair(0, 0);
+    }();
+    static std::atomic<int> n{0};
+    if (cfg.first <= 0) {
+        return -1;
+    }
+    return ++n % cfg.first == 0 ? cfg.second : 0;
+}
+
+// the slow faults of one buffer
+struct common_state_stall {
+    int64_t t_us  = 0;
+    int     n_row = 0; // one after the other
+
+    // true: go back to 4 KiB pages. These cost a buffer about 0.2 ms more for each 2 MiB, so a few slow faults of a large buffer are cheaper than that:
+    // the thread was not running, or one page had to be freed. Several in a row or more time than the small pages would take: the kernel is
+    // reclaiming or compacting for each page
+    bool add(int64_t t, size_t cap) {
+        t_us += t;
+        n_row++;
+        const int64_t t_max = std::max<int64_t>(4000, 200 * (int64_t) (cap / COMMON_STATE_HUGE_ALIGN));
+        return !common_state_stall_rule() || n_row >= 3 || t_us > t_max;
+    }
+};
+// SPDX-SnippetEnd
+
 // fault a MADV_HUGEPAGE buffer in now, one huge page at a time (each fault zeroes 2 MiB, well under a millisecond);
-// a slower fault means the kernel is reclaiming or compacting inline, so the rest of the buffer and the next fresh
-// buffers for 30 s keep 4 KiB pages: the stall is one fault, which is short only where 2 MiB blocks are free (common_state_advise_huge)
-// n: how much of it now, the rest is only told about a slow fault. true: these pages are all there
-static bool common_state_fault_huge(void * ptr, size_t size, size_t n) {
+// a slower fault means the kernel is reclaiming or compacting inline. When that costs more than small pages (common_state_stall), the rest of the
+// buffer and the next fresh buffers for 30 s keep 4 KiB pages: the stall is one fault, which is short only where 2 MiB blocks are free
+// (common_state_advise_huge)
+// n: how much of it now, the rest is only told about a slow fault. cap: the whole buffer. true: these pages are all there
+static bool common_state_fault_huge(void * ptr, size_t size, size_t n, size_t cap, common_state_stall & stall) {
     const size_t step = COMMON_STATE_HUGE_ALIGN;
     for (size_t off = 0; off < n; off += step) {
         const int64_t t0 = common_state_now_us();
         static_cast<volatile char *>(ptr)[off] = 0;
-        if (common_state_now_us() - t0 > 1000) {
+        const int64_t t_test = common_state_test_stall();
+        const int64_t t      = t_test >= 0 ? t_test : common_state_now_us() - t0;
+        if (t <= 1000) {
+            stall.n_row = 0;
+        } else if (stall.add(t, cap)) {
             if (off + step < size) {
                 madvise(static_cast<char *>(ptr) + off + step, size - off - step, MADV_NOHUGEPAGE);
             }
@@ -4118,11 +4178,10 @@ static bool common_state_fault_huge(void * ptr, size_t size, size_t n) {
 
 // make the pages that are still missing: 4 KiB faults during the copy cost several times the copy. The kernel makes them here in one call per
 // thread; where it does not know this call (before 5.14) or memory is short, the copy faults them in as before
-static void common_state_populate(void * ptr, size_t size) {
+static void common_state_populate(void * ptr, size_t size, int n_max) {
 #ifndef MADV_POPULATE_WRITE
     constexpr int MADV_POPULATE_WRITE = 23;
 #endif
-    const int n_max = common_state_populate_threads();
     if (n_max == 0) {
         return;
     }
@@ -4192,6 +4251,7 @@ struct common_state_pool {
     size_t part_cap  = 0;
     size_t part_done = 0;
     bool   part_huge = false;
+    common_state_stall part_stall;
 
     bool exact = false; // see common_state_set_limit
 
@@ -4375,10 +4435,11 @@ static void * common_state_alloc_impl(size_t size) {
             char * ptr = static_cast<char *>(std::exchange(pool.part_ptr, nullptr));
             const size_t done = pool.part_done;
             const size_t cap  = pool.part_cap;
+            const bool   huge = pool.part_huge;
             pool.capacity[ptr] = cap;
             pool.bytes += cap;
             lock.unlock();
-            common_state_populate(ptr + done, cap - done);
+            common_state_populate(ptr + done, cap - done, huge ? common_state_populate_threads() : common_state_populate_threads_small());
             return ptr;
         }
     }
@@ -4397,13 +4458,19 @@ static void * common_state_alloc_impl(size_t size) {
         throw std::bad_alloc();
     }
     bool is_ready = false;
+    int  n_thr    = common_state_populate_threads_small();
     if (common_state_advise_huge(cap) && madvise(ptr, cap, MADV_HUGEPAGE) == 0) {
-        is_ready = common_state_thp_defrag_inline() && common_state_fault_huge(ptr, cap, cap);
+        if (common_state_thp_defrag_inline()) {
+            common_state_stall stall;
+            is_ready = common_state_fault_huge(ptr, cap, cap, cap, stall);
+        } else {
+            n_thr = common_state_populate_threads();
+        }
     } else if (common_state_thp_defrag_always() && common_state_populate_threads() > 0) {
         madvise(ptr, cap, MADV_NOHUGEPAGE);
     }
     if (!is_ready) {
-        common_state_populate(ptr, cap);
+        common_state_populate(ptr, cap, n_thr);
     }
     std::lock_guard<std::mutex> lock(pool.mutex);
     try {
@@ -4548,15 +4615,16 @@ bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit) {
         pool.part_ptr  = ptr;
         pool.part_cap  = cap;
         pool.part_done = 0;
+        pool.part_stall = {};
     }
 
     char * beg = static_cast<char *>(pool.part_ptr) + pool.part_done;
     const size_t left = pool.part_cap - pool.part_done;
     const size_t n    = std::min(left, size_t(8) << 20);
     if (pool.part_huge && common_state_thp_defrag_inline()) {
-        common_state_fault_huge(beg, left, n);
+        pool.part_huge = common_state_fault_huge(beg, left, n, pool.part_cap, pool.part_stall);
     }
-    common_state_populate(beg, n);
+    common_state_populate(beg, n, common_state_populate_threads());
     for (size_t off = 0; off < n; off += 4096) {
         static_cast<volatile char *>(beg)[off] = 0; // where the kernel does not know the call above
     }
