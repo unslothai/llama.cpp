@@ -5457,8 +5457,29 @@ private:
         }
     }
 
+    // gap > 0: leaves out a checkpoint that is at most this many tokens behind the last one kept (or the start of the prompt), so that going back to an
+    // earlier message reads at most this many tokens more. The last two and the one at the last user message always stay
+    static std::vector<const common_prompt_checkpoint *> slot_checkpoints_to_save(const server_slot & slot, int32_t gap) {
+        std::vector<const common_prompt_checkpoint *> all;
+        for (const auto & ckpt : slot.prompt.checkpoints) {
+            if (!slot.prompt.forks.is_fork(ckpt->n_tokens)) { // the file is as large as without them
+                all.push_back(ckpt.get());
+            }
+        }
+        std::vector<const common_prompt_checkpoint *> res;
+        int64_t n_last = 0;
+        for (size_t i = 0; i < all.size(); ++i) {
+            const int64_t n = all[i]->n_tokens;
+            if (gap <= 0 || i + 2 >= all.size() || n == slot.prompt.last_user_pos || n - n_last > gap) {
+                res.push_back(all[i]);
+                n_last = n;
+            }
+        }
+        return res;
+    }
+
     // returns false if the appendix could not be written completely
-    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, int32_t gap, size_t & n_written) const {
         n_written = 0;
         if (slot.prompt.checkpoints.empty()) {
             return true;
@@ -5470,15 +5491,12 @@ private:
         }
         const uint32_t magic   = SLOT_CKPT_MAGIC;
         const uint32_t version = SLOT_CKPT_VERSION;
-        const auto     is_fork = [&](const auto & c) { return slot.prompt.forks.is_fork(c->n_tokens); }; // the file is as large as without them
-        const uint32_t count   = (uint32_t) (slot.prompt.checkpoints.size() - std::count_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(), is_fork));
+        const auto     ckpts   = slot_checkpoints_to_save(slot, gap);
+        const uint32_t count   = (uint32_t) ckpts.size();
         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
-        for (const auto & ckpt : slot.prompt.checkpoints) {
-            if (is_fork(ckpt)) {
-                continue;
-            }
+        for (const auto * ckpt : ckpts) {
             const auto & cur = *ckpt;
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
@@ -5937,7 +5955,7 @@ private:
                     }
 
                     size_t nwrite_ckpt = 0;
-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
+                    if (!save_slot_checkpoints(filepath, *slot, task.slot_action.ckpt_gap, nwrite_ckpt)) {
                         send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
                         break;
                     }
@@ -13569,6 +13587,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const ser
         task.slot_action.id_slot  = id_slot;
         task.slot_action.filename = filename;
         task.slot_action.filepath = filepath;
+        task.slot_action.ckpt_gap = json_value(request_data, "checkpoint_gap", 0);
         rd.post_task(std::move(task));
     }
 
