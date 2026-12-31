@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 llama_add_compile_flags()
 
 #
@@ -30,6 +32,7 @@ set(LLAMA_CORE_SOURCES
     llama-lookahead.cpp
     llama-memory.cpp
     llama-moe-cache.cpp
+    llama-moe-prompt-cpu.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp
