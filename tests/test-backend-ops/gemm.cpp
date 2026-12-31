@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -1438,6 +1440,15 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // FP8 views with an odd byte offset must use the cuBLAS fallback instead of MMVF.
     for (int n : {1, 2}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 2, n, 64, {1, 1}, {1, 1}, {0, 1, 2, 3}, 66, 1, false, 0, 0, 1));
+    }
+    // The restricted MTP draft head read in place: a one-token product over two row ranges of a larger output head. The Qwen
+    // ranges are rows 0 to 98270 and 248044 to 248076 of 248320; here 0 to 394 and 992 to 1024 of 1040, at the widths in use.
+    for (ggml_type type_a : {GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
+        for (int64_t k : {2048, 2560, 4096, 5120}) {
+            const size_t row = ggml_row_size(type_a, k);
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 395, 1, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 1040, 0, 0, true));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  33, 1, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 1040, 0, 992*row, true));
+        }
     }
     // Native FP8 cuBLASLt requires 16-byte alignment, including each batch pointer.
     for (size_t offset_a : {1, 2, 4, 16}) {
