@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #import "ggml-metal-context.h"
 
 #import "ggml-impl.h"
@@ -321,6 +323,32 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
     ggml_backend_buffer_t buffer = t->view_src ? t->view_src->buffer : t->buffer;
 
     return ggml_metal_buffer_get_id(buffer->context, t);
+}
+
+enum ggml_status ggml_metal_ext_submit(ggml_metal_t ctx, ggml_ext_metal_encode_fn encode, void * user_data) {
+    if (ctx->has_error || !encode) {
+        return GGML_STATUS_FAILED;
+    }
+    if (ctx->abort_callback && ctx->abort_callback(ctx->abort_callback_data)) {
+        return GGML_STATUS_ABORTED;
+    }
+    @autoreleasepool {
+        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+        id<MTLCommandBuffer> command = [queue commandBuffer];
+        if (!command) {
+            return GGML_STATUS_FAILED;
+        }
+        enum ggml_status status = encode(command, user_data);
+        if (status != GGML_STATUS_SUCCESS) {
+            return status;
+        }
+        // released by ggml_metal_synchronize
+        [command retain];
+        [ctx->cmd_bufs_ext addObject:command];
+        [command commit];
+        ctx->cmd_buf_last = command;
+        return GGML_STATUS_SUCCESS;
+    }
 }
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {

@@ -41,6 +41,21 @@ struct vk_compiled_shader {
 
 vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, bool optimize, const std::string & epilogue = {}, size_t n_slots = 0);
 std::string ggml_vk_shader_recipe(const vk_device & device, size_t size, const char * data);
+// The same, compiled once per process and text, and taken from the file of an earlier start if there is one.
+const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data, bool optimize, const std::string & epilogue = {}, size_t n_slots = 0);
+void ggml_vk_build_pipeline(vk_device & device, vk_pipeline & pipeline);
+
+// kernels: the SPIR-V of earlier starts, and threads that build kernels before a step needs them (ggml-vulkan-kernels.h)
+void ggml_vk_kernels_begin(); // a context begins
+void ggml_vk_kernels_end();
+bool ggml_vk_shader_file_find(const std::string & text, std::vector<uint32_t> & spirv);
+void ggml_vk_shader_file_add(const std::string & text, const std::vector<uint32_t> & spirv);
+bool ggml_vk_prepare_enabled(const vk_device & device);
+void ggml_vk_prepare(int group, int rank, std::function<void()> job);
+void ggml_vk_prepare_hurry(int group);
+// Builds what the other batch widths of mat-vec `dst` need. epilogue: its generated code, empty without one.
+void ggml_vk_prepare_mat_vec(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, const vk_pipeline & anchor, const vk_pipeline & pipeline,
+                             const std::string & epilogue = {}, size_t n_slots = 0, uint32_t push_constant_size = 0, uint32_t parameter_count = 0);
 void ggml_vk_destroy_pipeline(vk::Device& device, vk_pipeline& pipeline);
 vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, uint32_t n_kv_heads, ggml_type k_type, ggml_type v_type, bool f32acc, uint32_t qk_ratio, bool kv_rows, bool allow_flip = true);
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc, bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type, uint32_t bias_bins, uint32_t gqa_tok, bool use_fp8);
@@ -131,7 +146,7 @@ struct vk_matmul_fp8_args {
 };
 
 vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type type);
-void ggml_vk_matmul(ggml_backend_vk_context * ctx, vk_context& subctx, vk_pipeline& pipeline, vk_subbuffer&& a, vk_subbuffer&& b, vk_subbuffer&& d, vk_subbuffer&& split_k_buffer, uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d, uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d, uint32_t split_k, uint32_t stream_k_groups, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3, uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes, ggml_type dst_type = GGML_TYPE_F32, const vk_matmul_scale & scale = {}, const vk_matmul_fp8_args & fp8 = {});
+void ggml_vk_matmul(ggml_backend_vk_context * ctx, vk_context& subctx, vk_pipeline& pipeline, vk_subbuffer&& a, vk_subbuffer&& b, vk_subbuffer&& d, vk_subbuffer&& split_k_buffer, uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d, uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d, uint32_t split_k, uint32_t stream_k_groups, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3, uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes, ggml_type dst_type = GGML_TYPE_F32, const vk_matmul_scale & scale = {}, const vk_matmul_fp8_args & fp8 = {}, uint32_t b_scale_offset = 0);
 bool ggml_vk_dim01_contiguous(const ggml_tensor * tensor);
 vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * src, const ggml_tensor * dst, ggml_type to);
 vk_pipeline ggml_vk_get_quantize_pipeline(ggml_backend_vk_context * ctx, ggml_type type, ggml_type src_type = GGML_TYPE_F32);
@@ -155,14 +170,15 @@ enum vk_mul_mat_path {
 };
 vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const ggml_tensor * dst);
 bool ggml_vk_mat_vec_folds_weight_scale(const ggml_tensor * scale, bool swap_inputs = false);
-vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, bool & quantize_y);
+// n_cols: the kernel for this number of columns instead of the number that dst has
+vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, bool & quantize_y, uint32_t n_cols = 0);
 void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
 
 // flash-attn
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst);
 
 // operators
-void ggml_vk_cpy_to_contiguous(ggml_backend_vk_context * ctx, vk_context& subctx, vk_pipeline pipeline, const ggml_tensor * tensor, const vk_subbuffer & in, const vk_subbuffer & out);
+void ggml_vk_cpy_to_contiguous(ggml_backend_vk_context * ctx, vk_context& subctx, vk_pipeline pipeline, const ggml_tensor * tensor, const vk_subbuffer & in, const vk_subbuffer & out, uint32_t in_misalign_elems = 0);
 bool ggml_vk_can_use_fwht(const ggml_backend_vk_context * ctx, const ggml_tensor * src1, const ggml_tensor * dst);
 void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src, ggml_tensor * dst);
 void ggml_vk_get_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
@@ -222,7 +238,7 @@ void ggml_vk_soft_max_back(ggml_backend_vk_context * ctx, vk_context& subctx, co
 void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cgraph * cgraph, int node_idx);
 void ggml_vk_rope(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx, bool backprop);
 void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst);
-void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst);
+void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst, uint32_t k);
 void ggml_vk_topk_qsa(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx);
 void ggml_vk_sum(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst);
 void ggml_vk_sum_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst);
@@ -272,6 +288,8 @@ const std::initializer_list<ggml_op> & ggml_vk_topk_moe_norm_pattern(const ggml_
 bool ggml_vk_can_fuse_topk_moe_sigmoid_norm_bias(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i);
 bool ggml_vk_can_fuse_topk_moe_sqrt_softplus_norm_bias(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i);
 bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx);
+bool ggml_vk_situ_keeps(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx);
+bool ggml_vk_qk_rms_keeps(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, bool plan);
 bool ggml_vk_can_fuse_hc_post_sigmoid_gate(const struct ggml_cgraph * cgraph, int node_idx);
 void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params);
 

@@ -752,6 +752,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
     std::unique_ptr<mtmd_graph> builder;
 
     switch (ctx->model.proj_type) {
+        case PROJECTOR_TYPE_INKLING:
+            {
+                builder = std::make_unique<mtmd_graph_inkling>(ctx, img);
+            } break;
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_IDEFICS3:
         case PROJECTOR_TYPE_COHERE2V:
@@ -903,6 +907,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
         case PROJECTOR_TYPE_DEEPSEEK41V:
             {
                 builder = std::make_unique<mtmd_graph_deepseek4v>(ctx, img);
+            } break;
+        case PROJECTOR_TYPE_KIMIK3:
+            {
+                builder = std::make_unique<mtmd_graph_kimik3>(ctx, img);
             } break;
         case PROJECTOR_TYPE_COGVLM:
             {

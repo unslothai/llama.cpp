@@ -153,6 +153,7 @@ struct test_generic_op : public test_case {
         case GGML_OP_RWKV_WKV7:
             return 5e-3;
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_BANDED:
         {
             // Scale error with kv length to account for accumulating floating point error
             const int64_t kv = sources[1].ne[1];
@@ -176,7 +177,7 @@ struct test_generic_op : public test_case {
             }
 
             // FLASH_ATTN_EXT: src[3] is the KQ mask
-            if (op == GGML_OP_FLASH_ATTN_EXT && i == 3) {
+            if ((op == GGML_OP_FLASH_ATTN_EXT || op == GGML_OP_FLASH_ATTN_EXT_BANDED) && i == 3) {
                 init_tensor_kq_mask(t);
                 continue;
             }
@@ -362,13 +363,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
 }
 
 static bool test_case_selected(const test_mode mode, const char * op_names_filter, const char * params_filter, const char * test_file_path) {
-    ggml_init_params params = {
-        /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
-        /* .mem_base = */ NULL,
-        /* .no_alloc = */ true,
-    };
-
     for (auto & tc : make_test_cases(mode, params_filter, test_file_path)) {
+        ggml_init_params params = {
+            /* .mem_size = */ ggml_tensor_overhead()*tc->max_tensors() + ggml_graph_overhead(),
+            /* .mem_base = */ NULL,
+            /* .no_alloc = */ true,
+        };
         ggml_context_ptr ctx(ggml_init(params));
         GGML_ASSERT(ctx);
         ggml_context_ptr ctx_weights(tc->use_weight_context() ? ggml_init(params) : nullptr);

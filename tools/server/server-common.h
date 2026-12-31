@@ -223,6 +223,9 @@ public:
 
     size_t n_media() const { return map_idx_to_media.size(); }
 
+    // tokens of the media chunk that starts at idx, 0 if none starts there
+    size_t chunk_n_tokens_at(size_t idx) const;
+
     // find next media chunk after idx
     // returns a pair of pointer to the chunk (nullptr if not found) and its start index in tokens
     std::pair<const mtmd::input_chunk_ptr *, size_t> find_next_media_chunk(size_t idx) const;
@@ -267,6 +270,24 @@ public:
     std::string detokenize(const llama_context * ctx, bool special) const;
 
     size_t get_common_prefix(const server_tokens & b) const;
+
+    // A model does not always write its reply in the tokens that the tokenizer makes of the same text. The places where these tokens and those of `cached` are
+    // the same text in other tokens, up to the first real difference. piece: the text of a token, empty for one that only equals itself (control tokens)
+    struct respelled {
+        size_t pos;     // the first token, in `cached` ...
+        size_t pos_old; // ... and here
+        size_t n_new;   // tokens in `cached` ...
+        size_t n_old;   // ... and here
+    };
+    struct spelling {
+        size_t n_match = 0; // tokens of these that are the same text as `cached`
+        std::vector<respelled> places;
+
+        // where a token goes when the places take the tokens of `cached`
+        size_t moved(size_t idx) const;
+    };
+    spelling match_spelling(const server_tokens & cached, const std::function<std::string(llama_token)> & piece) const;
+    void     take_spelling (const server_tokens & cached, const spelling & match);
 
     // hash of the text tokens and the media ids
     prompt_hash get_hash() const;
@@ -608,6 +629,12 @@ struct server_metrics {
     uint64_t n_kv_preempted        = 0; // Requests paused because the KV cache was full
     uint64_t n_kv_preempted_tokens = 0; // Tokens whose KV cells were freed by it and must be recomputed
 
+    uint64_t n_preempt = 0;
+    uint64_t n_resume  = 0;
+
+    // [TAG_PREEMPT] parks that dropped their cells: those resumes re-prefill, and a re-prefill is not bit-for-bit the state that left
+    uint64_t n_preempt_recompute = 0;
+
     uint64_t n_draft_tokens      = 0; // Total draft tokens generated
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
@@ -899,6 +926,31 @@ static inline server_state server_state_from_str(const std::string & str) {
 
 // the model name reported by the server: the first alias, else the model's repo or path
 std::string server_get_model_name(const common_params & params);
+
+// host memory for --cache-ram auto, in bytes, -1 if unknown
+struct server_host_memory {
+    int64_t total = -1; // physical RAM, or the cgroup limit when it is lower
+    int64_t avail = -1; // RAM available to new allocations, or the cgroup headroom when it is lower
+};
+
+// page_cache_bytes: file-backed memory (mmap-ed weights) that counts as available but has to stay resident, it is taken off the system figure only, the cgroup headroom already charges the pages this cgroup faulted in; ignored on Windows and macOS, where resident mapped pages are not counted as available
+server_host_memory server_get_host_memory(int64_t page_cache_bytes = 0);
+
+// smallest headroom (limit - usage) of the memory cgroup in proc_cgroup (the text of /proc/self/cgroup) and its ancestors, -1 if no limit; limit_out gets the smallest limit
+// the hierarchy that holds the memory controller is used: v1 when a v1 line lists it, else v2
+// its mount point and mount root come from mountinfo (the text of /proc/self/mountinfo), root (v2) or root/memory (v1) when it has no such mount
+int64_t server_cgroup_headroom(const std::string & proc_cgroup, const std::string & mountinfo, const std::string & root, int64_t & limit_out);
+
+// true if the loader memory-maps the model file for this load_mode (mmap-mlock pages are locked, so they do not count)
+bool server_model_uses_mmap(const llama_model * model, llama_load_mode load_mode);
+
+struct server_prompt_cache;
+
+// --cache-ram auto on a reload after sleep: init() does not run again, so drop the old cache (load_model makes a new one when the limit is not 0) and make idle-slot caching follow the new limit
+void server_cache_ram_auto_reload(std::unique_ptr<server_prompt_cache> & cache, bool & cache_idle_slots, bool cache_idle_slots_requested, int32_t cache_ram_mib);
+
+// --cache-ram auto: min(8192, (avail - max(2 GiB, total/8)) / 4) MiB, 0 below 256 MiB, 8192 if avail or total is unknown
+int32_t server_cache_ram_auto_mib(int64_t avail_bytes, int64_t total_bytes);
 
 // the role of this process and, when it is a child of a router, its side of the protocol
 struct server_role {

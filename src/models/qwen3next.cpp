@@ -160,6 +160,8 @@ llama_model_qwen3next::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    build_rs_pending_first(inp->get_recr(), inpL);
+
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
@@ -652,7 +654,7 @@ llama_model_qwen3next::graph_mtp::graph_mtp(const llm_graph_params & params)
     if (ubatch.token) {
         ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
 
-        tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
+        tok_embd = build_get_rows_scaled(tok_embd_w, inp->tokens);
     } else {
         tok_embd = inp->embd;
     }

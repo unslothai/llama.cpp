@@ -56,6 +56,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/vec.cpp
         ggml-cpu/ops.h
         ggml-cpu/ops.cpp
+        ggml-cpu/expert-pool.cpp
         )
 
     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)
@@ -721,6 +722,15 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
     target_sources(${GGML_CPU_NAME} PRIVATE ${GGML_CPU_SOURCES})
     target_compile_options(${GGML_CPU_NAME} PRIVATE ${ARCH_FLAGS})
     target_compile_definitions(${GGML_CPU_NAME} PRIVATE ${ARCH_DEFINITIONS})
+
+    # clang keeps values in XMM16-31 over the call that finds a thread local variable of a shared library (wrong results, crashes)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND GGML_SYSTEM_ARCH STREQUAL "x86" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+        get_target_property(GGML_CPU_TYPE ${GGML_CPU_NAME} TYPE)
+        if (NOT GGML_CPU_TYPE STREQUAL "STATIC_LIBRARY")
+            target_sources(${GGML_CPU_NAME} PRIVATE ggml-cpu/arch/x86/tls-guard.c)
+            target_link_options(${GGML_CPU_NAME} PRIVATE "LINKER:--wrap=__tls_get_addr")
+        endif()
+    endif()
 
     if (EMSCRIPTEN)
         set_target_properties(${GGML_CPU_NAME} PROPERTIES COMPILE_FLAGS "-msimd128")

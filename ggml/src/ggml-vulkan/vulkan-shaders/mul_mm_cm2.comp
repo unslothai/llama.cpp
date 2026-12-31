@@ -68,6 +68,11 @@ layout (constant_id = 6) const uint subgroup_size = 32;
 layout (constant_id = 15) const bool stream_k = false;
 #endif
 
+// B is an fp16 copy whose rows can have been multiplied by powers of two (scale_rows_f16.comp): the sums are multiplied by the inverse
+#if !defined(ACC_F16) && !defined(MUL_MAT_ID) && defined(DATA_B_F16)
+#define B_SCALED
+#endif
+
 layout (push_constant) uniform parameter
 {
     uint M;
@@ -130,8 +135,15 @@ layout (push_constant) uniform parameter
     uint stride_scale;
     uint a_index_size;
 #endif
+#ifdef B_SCALED
+    uint b_scale_offset;
+#endif
 #endif
 } p;
+
+#ifdef B_SCALED
+layout (binding = 1) readonly buffer BRowScale {float data_b_scale[];};
+#endif
 
 
 #if defined(DATA_B_F8_E4M3)
@@ -366,6 +378,16 @@ D_TYPE scaleElemOp(const in uint32_t r, const in uint32_t c, const in D_TYPE ele
 #endif
 #else
 #define APPLY_SCALES(mat)
+#endif
+
+#ifdef B_SCALED
+float perElemOpRowScale(const in uint32_t r, const in uint32_t c, const in float elem, const in uint32_t scale_base)
+{
+    return elem * data_b_scale[scale_base + c];
+}
+#define APPLY_B_SCALE(mat) if (p.b_scale_offset != 0) { coopMatPerElementNV(mat, mat, perElemOpRowScale, p.b_scale_offset + batch_idx * p.N + ic * BN); }
+#else
+#define APPLY_B_SCALE(mat)
 #endif
 
 #if defined(DATA_D_BF16) && !defined(MUL_MAT_ID)
@@ -664,6 +686,7 @@ void main() {
 #endif
 
             coopmat<float, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator> mat_d = coopmat<float, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator>(sum);
+            APPLY_B_SCALE(mat_d);
             APPLY_SCALES(mat_d);
 
 #if defined(DATA_D_BF16)
@@ -712,6 +735,7 @@ void main() {
 #endif
 
             coopmat<float, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator> mat_d = coopmat<float, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator>(sum);
+            APPLY_B_SCALE(mat_d);
             APPLY_SCALES(mat_d);
 
 #if defined(DATA_D_BF16)
@@ -761,6 +785,7 @@ void main() {
 #endif
 
             coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> mat_d = coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(sum);
+            APPLY_B_SCALE(mat_d);
             APPLY_SCALES(mat_d);
 
             if (stream_k) {
@@ -852,6 +877,7 @@ void main() {
             // Convert to f32 for the output store.
             coopmat<float, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator> mat_d;
             mat_d = coopmat<float, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator>(sum);
+            APPLY_B_SCALE(mat_d);
             APPLY_SCALES(mat_d);
 
             // Call callback to store each element, remapping row through shared memory
@@ -897,6 +923,7 @@ void main() {
             // Convert to f32 for the output store.
             coopmat<float, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator> mat_d;
             mat_d = coopmat<float, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator>(sum);
+            APPLY_B_SCALE(mat_d);
             APPLY_SCALES(mat_d);
 
             // Call callback to store each element, remapping row through shared memory
@@ -950,6 +977,7 @@ void main() {
         // Convert to f32 for the output store.
         coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> mat_d;
         mat_d = coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(sum);
+        APPLY_B_SCALE(mat_d);
         APPLY_SCALES(mat_d);
 
 #ifdef MUL_MAT_ID

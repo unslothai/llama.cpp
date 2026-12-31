@@ -29,8 +29,19 @@ struct vk_mat_mat_push_constants {
     uint32_t broadcast3_mp;
     uint32_t div_Ls0;
     uint32_t div_Ls1;
-    uint32_t stride_scale = 0;
+    // Native FP8: strides of the weight scale. The variants with f32 accumulation and an fp16 B: where the factors of the
+    // rows of B are, in floats from the start of B, 0 = none (see scale_rows_f16.comp)
+    union { uint32_t stride_scale = 0; uint32_t b_scale_offset; };
     uint32_t a_index_size = 0;
+};
+
+struct vk_scale_rows_push_constants {
+    uint32_t ne0; uint32_t ne1; uint32_t ne2;
+    uint32_t nb0; uint32_t nb1; uint32_t nb2; uint32_t nb3;
+    uint32_t rows_per_scale;
+    uint32_t groups_per_batch;
+    uint32_t n_groups;
+    uint32_t scale_offset;
 };
 
 struct vk_mat_mat_stream_k_fixup_push_constants {
@@ -247,6 +258,16 @@ struct vk_op_push_constants {
     float param2;
     float param3;
     float param4;
+};
+
+struct vk_shexp_gate_add_push_constants {
+    uint32_t ncols;
+    uint32_t n_tokens;
+    uint32_t off_gate_w;
+    uint32_t off_x;
+    uint32_t off_shexp;
+    uint32_t off_moe;
+    uint32_t off_dst;
 };
 
 struct vk_op_sleep_push_constants {
@@ -644,6 +665,13 @@ struct vk_op_topk_moe_push_constants {
     float output_bias;
 };
 
+struct vk_op_moe_sum_push_constants {
+    uint32_t n_vec;
+    uint32_t n_used;
+    uint32_t a_slot;
+    uint32_t a_tok;
+};
+
 struct vk_op_add_id_push_constants {
     uint32_t ne0;
     uint32_t ne1;
@@ -739,6 +767,7 @@ struct vk_op_topk_push_constants {
     uint32_t nrows;
     uint32_t first_pass;
     uint32_t last_pass;
+    uint32_t k1_mode;
 };
 
 struct vk_op_topk_radix_push_constants {
@@ -1099,6 +1128,39 @@ struct vk_quantize_q8_1_push_constants {
     uint32_t ne;
     uint32_t num_blocks;
 };
+
+struct vk_op_flash_attn_hot_push_constants {
+    uint32_t n_kv;
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t k_num;
+    uint32_t ratio;
+    uint32_t n_map;
+    uint32_t nem1;
+    uint32_t nem2;
+    uint32_t nem3;
+    uint32_t nbq1;
+    uint32_t nbq2;
+    uint32_t nbq3;
+    uint32_t nbk1;
+    uint32_t nbk2;
+    uint32_t nbk3;
+    uint32_t nbv1;
+    uint32_t nbv2;
+    uint32_t nbv3;
+    uint32_t hk1;
+    uint32_t hk2;
+    uint32_t hv0;
+    uint32_t hv1;
+    uint32_t hv2;
+    uint32_t n_head_log2;
+    float    scale;
+    float    softcap;
+    float    m0;
+    float    m1;
+    uint32_t o_lm;
+};
+static_assert(sizeof(vk_op_flash_attn_hot_push_constants) <= 128, "sizeof(vk_op_flash_attn_hot_push_constants) must be <= 128");
 
 struct vk_op_flash_attn_split_k_reduce_push_constants {
     uint32_t D;

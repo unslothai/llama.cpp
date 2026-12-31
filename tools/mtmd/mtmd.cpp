@@ -23,13 +23,16 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <filesystem>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -333,7 +336,28 @@ struct mtmd_image_tokens {
 
     bool can_batch_with(const mtmd_image_tokens & other) {
         // a canvas chunk holds a whole image group, its layout is not given by nx/ny alone
-        return nx == other.nx && ny == other.ny && pos == other.pos && pos != MTMD_POS_TYPE_CANVAS;
+        if (nx != other.nx || ny != other.ny || pos != other.pos || pos == MTMD_POS_TYPE_CANVAS) {
+            return false;
+        }
+
+        // A flat token count (e.g. Gemma 4) loses the aspect ratio. The vision
+        // graph and its position inputs use the first preprocessed grid throughout.
+        static const bool check_shape = [] {
+            const char * env = std::getenv("MTMD_BATCH_CHECK_SHAPE");
+            return !env || std::strcmp(env, "0") != 0;
+        }();
+        if (!check_shape) {
+            return true;
+        }
+        const auto & a = batch_f32.entries;
+        const auto & b = other.batch_f32.entries;
+        if (a.empty() || b.empty()) {
+            return false;
+        }
+        const auto same_grid = [&](const auto & img) {
+            return img.nx() == a.front().nx() && img.ny() == a.front().ny();
+        };
+        return std::all_of(a.begin(), a.end(), same_grid) && std::all_of(b.begin(), b.end(), same_grid);
     }
 
     mtmd_image_tokens clone() {
@@ -620,6 +644,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* text_ctx          */ nullptr,
     };
     return params;
 }
@@ -830,10 +855,47 @@ static llama_model * mtmd_voxcpm2_res_load(const char * fname, ggml_backend_dev_
     return model;
 }
 
+// LLAMA_MMPROJ_VISIT=1 (default 0): a projector that stays in host memory (--no-mmproj-offload) encodes on the GPU all the same. Each weight goes to
+// the device for the node that reads it, into the compute buffer of the idle text model: the device holds nothing of the projector before and
+// after, and nothing more than without a picture as long as the graph fits in that buffer. A graph that is larger, or a text model that cannot
+// share, takes free memory for the time of the encode. LLAMA_MMPROJ_VISIT_FREE_MIB (default 384) stay free next to it and to the pool of the backend,
+// about 100 of them are for the BLAS library and the kernels; else the CPU encodes as before
+static ggml_backend_dev_t mtmd_visit_device(ggml_backend_dev_t device, const llama_context * text_ctx) {
+    const char * env = getenv("LLAMA_MMPROJ_VISIT");
+    if (env == nullptr || atoi(env) == 0) {
+        return nullptr;
+    }
+    // the GPU of the text model: with a text model on the CPU only, the GPU is not ours to use
+    ggml_backend_dev_t dev = device == nullptr && text_ctx != nullptr ? llama_compute_visit_device(text_ctx) : mtmd_select_device(true, device);
+    // a device that shares the memory of the host has nothing to gain here
+    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_buft_is_host(ggml_backend_dev_buffer_type(dev))) {
+        return nullptr;
+    }
+    return dev;
+}
+
+// pinned memory is copied to the device faster, but the system cannot swap it out. LLAMA_MMPROJ_VISIT_PIN: 1 = pinned, 0 = normal memory (same
+// output), unset: pinned if 4 GiB of RAM stay available next to the projector, or if the system does not tell
+static bool mtmd_visit_pin(const char * fname) {
+    const char * env = getenv("LLAMA_MMPROJ_VISIT_PIN");
+    if (env != nullptr) {
+        return atoi(env) != 0;
+    }
+    std::error_code ec;
+    const uint64_t size  = std::filesystem::file_size(std::filesystem::u8path(fname), ec);
+    const uint64_t avail = llama_moe_cache_available_memory();
+    return ec || avail == 0 || avail >= size + (4ull << 30);
+}
+
 struct mtmd_context {
     // must outlive the subcontexts below
     mtmd_models models;
     std::unique_ptr<mtmd_backends> backends; // shared by the subcontexts
+
+    // LLAMA_MMPROJ_VISIT: the device that encodes although the weights are in host memory, nullptr if off, see mtmd_visit_encode()
+    ggml_backend_dev_t visit_dev      = nullptr;
+    llama_context    * visit_text_ctx = nullptr;
+    mtmd_visit_stats   visit_stats;
 
     // held by every public function that runs a graph, the internals never lock
     std::mutex compute_mutex;
@@ -959,7 +1021,26 @@ struct mtmd_context {
         ggml_backend_buffer_type_t buft = device
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
-        models = mtmd_model_load(mmproj_fname, model_params, buft);
+        if (!ctx_params.use_gpu && !no_alloc && ctx_params.cb_eval == nullptr) {
+            visit_dev      = mtmd_visit_device(ctx_params.device, ctx_params.text_ctx);
+            visit_text_ctx = ctx_params.text_ctx;
+            model_params.small_apart = visit_dev != nullptr;
+        }
+        ggml_backend_buffer_type_t buft_pinned = visit_dev && mtmd_visit_pin(mmproj_fname) ? ggml_backend_dev_host_buffer_type(visit_dev) : nullptr;
+        if (buft_pinned != nullptr && ggml_backend_buft_is_host(buft_pinned)) {
+            try {
+                models = mtmd_model_load(mmproj_fname, model_params, buft_pinned);
+                visit_stats.pinned = true;
+            } catch (const mtmd_buffer_alloc_error & e) {
+                LOG_WRN("%s: %s; the projector loads into plain host memory instead\n", __func__, e.what());
+                models = mtmd_model_load(mmproj_fname, model_params, buft);
+            }
+        } else {
+            models = mtmd_model_load(mmproj_fname, model_params, buft);
+        }
+        if (models.gen_a) {
+            visit_dev = nullptr; // the audio generation steps keep state on the backends
+        }
 
         // soprano and pocket-tts without voice cloning have no encoder
         if (!models.v && !models.a && !models.gen_a) {
@@ -975,12 +1056,13 @@ struct mtmd_context {
 
         // no_alloc only measures memory, nothing is computed
         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
-                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data);
+                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data,
+                                                   no_alloc || !can_share_compute() ? nullptr : ctx_params.text_ctx);
 
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
         mtmd_subctx_params sctx_params {
             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
-            /* warmup            */ ctx_params.warmup,
+            /* warmup            */ ctx_params.warmup || visit_dev != nullptr, // a visit needs what the warmup finds out
         };
         if (models.v) {
             ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
@@ -1009,9 +1091,16 @@ struct mtmd_context {
         for (size_t i = 0; i < backends->ptrs.size(); ++i) {
             const size_t size = ggml_backend_sched_get_buffer_size(backends->sched.get(), backends->ptrs[i]);
             if (size > 1) {
-                LOG_INF("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
-                        ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0);
+                LOG_INF("%s: %10s compute buffer size = %8.2f MiB%s\n", __func__,
+                        ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0,
+                        backends->text_ctx ? " (the one of the text model, LLAMA_SHARE_ENCODER_BUFFERS=1)" : "");
             }
+        }
+
+        if (visit_dev) {
+            // Studio looks for this line and for the warning of mtmd_visit_encode
+            LOG_INF("%s: LLAMA_MMPROJ_VISIT: encodes on %s, the projector stays in %s host memory\n", __func__, ggml_backend_dev_name(visit_dev),
+                visit_stats.pinned ? "pinned" : "pageable");
         }
 
         // if both vision and audio mmproj are present, we need to validate their n_embd
@@ -1076,6 +1165,12 @@ struct mtmd_context {
         projector_type proj = ctx_v->model.proj_type;
 
         switch (proj) {
+            case PROJECTOR_TYPE_INKLING:
+                {
+                    // renderer opens each image part with <|content_image|>; block framing comes from the template
+                    img_beg = "<|content_image|>";
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_inkling>(models.v.get());
+                } break;
             case PROJECTOR_TYPE_MLP:
             case PROJECTOR_TYPE_MLP_NORM:
             case PROJECTOR_TYPE_LDP:
@@ -1310,6 +1405,7 @@ struct mtmd_context {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_KIMIK25:
+            case PROJECTOR_TYPE_KIMIK3:
                 {
                     // GLM-5.2-V reuses the Kimi-K2.5 vision encoder and projector, but marks
                     // images with its own tokens, so decide based on the text model vocab
@@ -1463,6 +1559,11 @@ struct mtmd_context {
         GGML_ASSERT(image_preproc != nullptr);
     }
 
+    // the audio generation steps run between the decodes of a reply and keep contexts of their own
+    bool can_share_compute() const {
+        return !models.gen_a;
+    }
+
     void init_audio(bool warmup) {
         GGML_ASSERT(ctx_a != nullptr);
         audio_preproc.reset();
@@ -1474,6 +1575,13 @@ struct mtmd_context {
 
         // set preprocessor
         switch (proj) {
+            case PROJECTOR_TYPE_INKLING:
+                {
+                    // <|content_audio_input|> ... <|audio_end|>, matching the renderer's audio framing
+                    aud_beg = "<|content_audio_input|>";
+                    aud_end = "<|audio_end|>";
+                    audio_preproc = std::make_unique<mtmd_audio_preprocessor_inkling>(models.a.get());
+                } break;
             case PROJECTOR_TYPE_QWEN2A:
             case PROJECTOR_TYPE_QWEN25O:
                 {
@@ -1630,7 +1738,7 @@ struct mtmd_context {
         // initialize audio preprocessor
         if (audio_preproc) {
             audio_preproc->mel_config.n_threads = n_threads;
-            audio_preproc->mel_config.sched     = backends->sched.get();
+            audio_preproc->mel_config.sched     = backends->log_mel_sched();
             audio_preproc->initialize();
             // only the preprocessors that use the log-mel graph fill n_fft_bins
             if (audio_preproc->mel_config.n_fft_bins > 0 && warmup) {
@@ -1706,11 +1814,158 @@ private:
     }
 };
 
+// MTMD_GPU_OOM_CPU_FALLBACK=0: a projector whose weights do not fit on the GPU fails to load, as before
+static bool mtmd_gpu_oom_cpu_fallback_enabled() {
+    const char * env = getenv("MTMD_GPU_OOM_CPU_FALLBACK");
+    return env == nullptr || atoi(env) != 0;
+}
+
+static size_t mtmd_visit_free_min() {
+    const char * env = getenv("LLAMA_MMPROJ_VISIT_FREE_MIB");
+    return (size_t) (env ? std::max(0, atoi(env)) : 384) << 20;
+}
+
+// run encodes with the backends of ctx, which are the ones of the device for this call: false if it did not work there, then the CPU does it
+static bool mtmd_visit_encode(mtmd_context * ctx, const std::function<int32_t()> & run) {
+    ggml_backend_dev_t dev   = ctx->visit_dev;
+    llama_context    * text  = ctx->visit_text_ctx;
+    mtmd_visit_stats & stats = ctx->visit_stats;
+    const int64_t t_start = ggml_time_us();
+    size_t need = 0; // the largest compute buffer of this visit,
+    size_t temp = 0; // what the backend needs next to it,
+    size_t lent = 0; // and what other idle contexts gave for it
+    size_t used = 0;
+    bool   shrunk = false;
+    bool   room   = true;
+    int32_t ret = 1;
+
+    const auto dev_free = [dev]() {
+        size_t n_free = 0, n_total = 0;
+        ggml_backend_dev_memory(dev, &n_free, &n_total);
+        return n_free;
+    };
+
+    ggml_backend_sched_t parent = text ? llama_compute_visit_begin(text, dev) : nullptr;
+    // destroyed last, after the scheduler of the visit
+    struct visit_end {
+        llama_context * text;
+        ~visit_end() {
+            if (text != nullptr) {
+                llama_compute_visit_end(text);
+            }
+        }
+    } end { parent ? text : nullptr };
+    const size_t size   = parent ? ggml_backend_sched_get_compute_buffer_size(parent, ggml_backend_sched_get_backend(parent, 0)) : 0;
+    const size_t free_0 = dev_free();
+    size_t n_free = free_0;
+    size_t n_init = 0; // what the backend of the visit itself takes, gone before make_room() asks for the first time
+
+    try {
+        mtmd_backends visit(*ctx->backends, dev, parent);
+        visit.make_room = [&](size_t n_bytes, size_t n_temp) {
+            if (need == 0) {
+                const size_t now = dev_free();
+                n_init = free_0 > now ? free_0 - now : 0;
+            }
+            const mtmd_backends & cur = *ctx->backends; // they hold the scheduler of the visit now
+            size_t have = ggml_backend_sched_get_compute_buffer_size(cur.sched.get(), cur.backend);
+            // some drivers give freed memory back a few ms late
+            const auto fits = [&](int n_wait) {
+                const size_t want = (n_bytes > have ? n_bytes : 0) + n_temp + mtmd_visit_free_min();
+                for (int i = 0; (n_free = dev_free()) < want && i < n_wait; i++) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                return n_free >= want;
+            };
+            need = std::max(need, n_bytes);
+            temp = std::max(temp, n_temp);
+            if (n_bytes > have && have > 0 && parent != nullptr) {
+                llama_compute_visit_shrink(text); // it grows: the old buffer goes first
+                have   = 0;
+                shrunk = true;
+            }
+            room = n_bytes > 0 && fits(0);
+            if (!room && n_bytes > 0 && text != nullptr) {
+                const size_t n = llama_compute_visit_lend_idle(text);
+                lent += n;
+                room = n > 0 && fits(50);
+            }
+            if (!room && n_bytes > 0 && parent != nullptr && have > n_bytes) {
+                llama_compute_visit_shrink(text);
+                have   = 0;
+                shrunk = true;
+                room   = fits(0);
+            }
+            return room;
+        };
+        struct swap_guard {
+            mtmd_backends & a;
+            mtmd_backends & b;
+            swap_guard(mtmd_backends & a, mtmd_backends & b) : a(a), b(b) { a.swap_backends(b); }
+            ~swap_guard() {
+                ggml_backend_sched_synchronize(a.sched.get());
+                a.swap_backends(b);
+            }
+        } guard(*ctx->backends, visit);
+        ret = run();
+        // what is gone since the start is the pool of the backend and what the buffer grew
+        const size_t have = ggml_backend_sched_get_compute_buffer_size(ctx->backends->sched.get(), ctx->backends->backend);
+        used = (size_t) std::max<int64_t>(0, (int64_t) (free_0 + lent + size) - (int64_t) (dev_free() + have + n_init));
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        ret = 1;
+    }
+
+    const double t_ms = (ggml_time_us() - t_start)/1000.0;
+    const size_t more = need > size ? need - size : 0;
+    if (ret != 0) {
+        char why[256];
+        snprintf(why, sizeof(why), "%s: needs %.2f + %.2f MiB of %s, %.2f MiB of the text model, %.2f MiB free", room ? "the device failed" : "no room",
+            need/1048576.0, temp/1048576.0, ggml_backend_dev_name(dev), size/1048576.0, n_free/1048576.0);
+        if (stats.n_cpu++ == 0) {
+            LOG_WRN("%s: encoding on the CPU, %s (said once, each picture tries the device again)\n", __func__, why);
+        } else {
+            LOG_DBG("%s: encoding on the CPU, %s\n", __func__, why);
+        }
+        return false;
+    }
+    stats.n_gpu++;
+    stats.n_need = need;
+    stats.n_more = more;
+    LOG_INF("%s: encoded on %s in %.1f ms with the weights in host memory: %.2f MiB, %.2f MiB of them from the text model, %.2f MiB lent by idle contexts, %.2f MiB free; pool %.2f MiB, expected %.2f MiB, backend %.2f MiB%s\n",
+        __func__, ggml_backend_dev_name(dev), t_ms, need/1048576.0, (need - more)/1048576.0, lent/1048576.0, n_free/1048576.0, used/1048576.0, temp/1048576.0, n_init/1048576.0,
+        shrunk ? ", the buffer of the text model was freed for it" : "");
+    return true;
+}
+
+// every public function that encodes media goes through here, with compute_mutex held
+static int32_t mtmd_encode_visit_or_cpu(mtmd_context * ctx, bool can_visit, const std::function<int32_t()> & run) {
+    if (ctx->visit_dev != nullptr && can_visit && mtmd_visit_encode(ctx, run)) {
+        return 0;
+    }
+    return run();
+}
+
 mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         const struct llama_model * text_model,
         const struct mtmd_context_params ctx_params) {
     try {
         return new mtmd_context(mmproj_fname, text_model, ctx_params);
+    } catch (const mtmd_buffer_alloc_error & e) {
+        if (!ctx_params.use_gpu || !mtmd_gpu_oom_cpu_fallback_enabled()) {
+            LOG_ERR("%s: error: %s\n", __func__, e.what());
+            return nullptr;
+        }
+        // the GPU context was destroyed with the exception, so its buffers are free again
+        LOG_WRN("%s: %s; loading the projector on the CPU instead (MTMD_GPU_OOM_CPU_FALLBACK=0 to fail)\n", __func__, e.what());
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        return nullptr;
+    }
+    try {
+        mtmd_context_params cpu_params = ctx_params;
+        cpu_params.use_gpu = false;
+        return new mtmd_context(mmproj_fname, text_model, cpu_params);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return nullptr;
@@ -2223,23 +2478,35 @@ struct mtmd_tokenizer {
                 }
 
                 size_t n_tokens = 0;
-                for (auto & e : preproc_out.entries) {
-                    n_tokens += ctx->ctx_v->model.n_output_tokens(&e, is_video);
-                    if (ctx->ctx_v->model.n_temporal_merge() == 2) {
-                        // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
-                        break;
+                if (ctx->proj_type_v() == PROJECTOR_TYPE_INKLING) {
+                    GGML_ASSERT(preproc_out.entries.size() % 2 == 0);
+                    n_tokens = preproc_out.entries.size() / 2;
+                } else {
+                    for (auto & e : preproc_out.entries) {
+                        n_tokens += ctx->ctx_v->model.n_output_tokens(&e, is_video);
+                        if (ctx->ctx_v->model.n_temporal_merge() == 2) {
+                            // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
+                            break;
+                        }
                     }
                 }
 
                 mtmd_image_tokens_ptr image_tokens(new mtmd_image_tokens);
 
                 // [QWEN_VIDEO] improve this in the future
-                image_tokens->n_temporal_merge = ctx->ctx_v->model.n_temporal_merge();
+                // Inkling's pair is internal to each patch; it must not merge consecutive user bitmaps as video frames.
+                image_tokens->n_temporal_merge = ctx->proj_type_v() == PROJECTOR_TYPE_INKLING
+                    ? 2
+                    : ctx->ctx_v->model.n_temporal_merge();
 
                 if (mtmd_decode_use_mrope(ctx)) {
                     // for Qwen2VL, we need this information for M-RoPE decoding positions
                     image_tokens->nx = ctx->ctx_v->model.n_output_tokens_x(&preproc_out.entries[0], is_video);
                     image_tokens->ny = ctx->ctx_v->model.n_output_tokens_y(&preproc_out.entries[0], is_video);
+                } else if (ctx->proj_type_v() == PROJECTOR_TYPE_INKLING) {
+                    // n_tokens() multiplies 1x1 by the number of temporal groups.
+                    image_tokens->nx = 1;
+                    image_tokens->ny = 1;
                 } else {
                     // other models, we only need the total number of tokens
                     image_tokens->nx = n_tokens;
@@ -2950,11 +3217,20 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
     return 1;
 }
 
+// whether there is something to encode, see mtmd_encode_chunk_impl
+static bool mtmd_chunk_can_visit(const mtmd_input_chunk * chunk) {
+    if (chunk->is_placeholder()) {
+        return false;
+    }
+    return chunk->type == MTMD_INPUT_CHUNK_TYPE_IMAGE ||
+        (chunk->type == MTMD_INPUT_CHUNK_TYPE_AUDIO && chunk->tokens_audio && (!chunk->tokens_audio->track || chunk->tokens_audio->track->embd.empty()));
+}
+
 int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     // this is the non-batching version
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
     try {
-        return mtmd_encode_chunk_impl(ctx, chunk, ctx->output);
+        return mtmd_encode_visit_or_cpu(ctx, mtmd_chunk_can_visit(chunk), [&]() { return mtmd_encode_chunk_impl(ctx, chunk, ctx->output); });
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return 1;
@@ -2965,7 +3241,7 @@ int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) 
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
     try {
         ctx->output.release_buffer();
-        return mtmd_encode_impl(ctx, image_tokens, ctx->output);
+        return mtmd_encode_visit_or_cpu(ctx, true, [&]() { return mtmd_encode_impl(ctx, image_tokens, ctx->output); });
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return 1;
@@ -5034,7 +5310,8 @@ int32_t mtmd_batch_encode(mtmd_batch * batch) {
     std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
     batch->encoded = false;
     try {
-        const int32_t ret = mtmd_batch_encode_impl(batch);
+        const bool can_visit = !batch->entries.empty() && std::all_of(batch->entries.begin(), batch->entries.end(), mtmd_chunk_can_visit);
+        const int32_t ret = mtmd_encode_visit_or_cpu(batch->ctx, can_visit, [&]() { return mtmd_batch_encode_impl(batch); });
         batch->encoded = ret == 0;
         return ret;
     } catch (const std::exception & e) {
@@ -5850,6 +6127,14 @@ int32_t mtmd_get_n_reallocs_unexpected(const mtmd_context * ctx) {
     return ctx->backends->n_reallocs_unexpected;
 }
 
+bool mtmd_shares_text_compute(const mtmd_context * ctx) {
+    return ctx->backends->text_ctx != nullptr;
+}
+
+mtmd_visit_stats mtmd_get_visit_stats(const mtmd_context * ctx) {
+    return ctx->visit_stats;
+}
+
 size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx) {
     size_t res = 0;
     for (const auto & [dev, size] : ctx->backends->get_mem_compute()) {
@@ -5884,6 +6169,9 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
         }
         mtmd_memory_usage res;
         res.backend_mem_usage = std::move(total_mem);
+        if (ctx->can_share_compute()) {
+            res.backend_mem_shareable = ctx->backends->get_mem_compute();
+        }
         res.image_max_tokens  = ctx->ctx_v ? ctx->ctx_v->model.image_max_tokens() : -1;
         res.use_non_causal    = ctx->ctx_v ? mtmd_decode_use_non_causal(ctx.get(), nullptr) : false;
         return res;

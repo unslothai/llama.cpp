@@ -149,6 +149,58 @@ static void test_all(const std::string & title, std::function<void(const TestCas
 
     test({
         SUCCESS,
+        "min 100",
+        R"""({
+            "type": "integer",
+            "minimum": 100
+        })""",
+        R"""(
+            root ::= ([1] ([0-9]{2,15}) | [2-9] [0-9]{2,15})
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "min 115",
+        R"""({
+            "type": "integer",
+            "minimum": 115
+        })""",
+        R"""(
+            root ::= ([1] ([0] [0-9]{2,14} | [1] ([0-4] [0-9]{1,13} | [5-9] [0-9]{0,13}) | [2-9] [0-9]{1,14}) | [2-9] [0-9]{2,15})
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "min 1010",
+        R"""({
+            "type": "integer",
+            "minimum": 1010
+        })""",
+        R"""(
+            root ::= ([1] ([0] ([0] [0-9]{2,13} | [1] ([0-9]{1,13}) | [2-9] [0-9]{1,13}) | [1-9] [0-9]{2,14}) | [2-9] [0-9]{3,15})
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "max -100",
+        R"""({
+            "type": "integer",
+            "maximum": -100
+        })""",
+        R"""(
+            root ::= ("-" ([1] ([0-9]{2,15}) | [2-9] [0-9]{2,15}))
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
         "max 30",
         R"""({
             "type": "integer",
@@ -194,7 +246,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "maximum": -5
         })""",
         R"""(
-            root ::= ("-" ([0-4] [0-9]{1,15} | [5-9] [0-9]{0,15}))
+            root ::= ("-" ([1-4] [0-9]{1,15} | [5-9] [0-9]{0,15}))
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -554,6 +606,159 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         )"""
     });
 
+    // "items": false allows no items, pydantic and zod emit it for empty and tuple arrays
+    test({
+        SUCCESS,
+        "array with false items",
+        R"""({
+            "type": "array",
+            "items": false
+        })""",
+        R"""(
+            root ::= "[" space "]"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "false items after prefixItems",
+        R"""({
+            "type": "array",
+            "prefixItems": [{ "type": "string" }],
+            "items": false
+        })""",
+        R"""(
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= "[" space string space "]"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "false items cut to maxItems",
+        R"""({
+            "type": "array",
+            "prefixItems": [{ "type": "string" }, { "type": "number" }],
+            "items": false,
+            "maxItems": 1
+        })""",
+        R"""(
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= "[" space string space "]"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+        )"""
+    });
+
+    test({
+        FAILURE,
+        "false items below minItems",
+        R"""({
+            "type": "array",
+            "items": false,
+            "minItems": 1
+        })""",
+        ""
+    });
+
+    test({
+        FAILURE,
+        "required false property",
+        R"""({
+            "type": "object",
+            "properties": { "a": false },
+            "required": ["a"]
+        })""",
+        ""
+    });
+
+    test({
+        SUCCESS,
+        "true items",
+        R"""({
+            "type": "array",
+            "items": true
+        })""",
+        R"""(
+            array ::= "[" space ( value ("," space value)* )? space "]"
+            boolean ::= ("true" | "false")
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            decimal-part ::= [0-9]{1,16}
+            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            null ::= "null"
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            object ::= "{" space ( string ":" space value ("," space string ":" space value)* )? space "}"
+            root ::= "[" space ( value ("," space value)* )? space "]"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+            value ::= object | array | string | number | boolean | null
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "false items in a tool parameter",
+        R"""({
+            "type": "object",
+            "properties": {
+                "items": { "type": "array", "items": false }
+            },
+            "required": ["items"],
+            "additionalProperties": false
+        })""",
+        R"""(
+            items ::= "[" space "]"
+            items-kv ::= "\"items\"" space ":" space items
+            root ::= "{" space items-kv space "}"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "false property",
+        R"""({
+            "type": "object",
+            "properties": {
+                "a": { "type": "string" },
+                "b": false
+            },
+            "required": ["a"],
+            "additionalProperties": false
+        })""",
+        R"""(
+            a-kv ::= "\"a\"" space ":" space string
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= "{" space a-kv space "}"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "false anyOf alternative",
+        R"""({
+            "anyOf": [false, { "type": "string" }]
+        })""",
+        R"""(
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= string
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+        )"""
+    });
+
+    test({
+        FAILURE,
+        "false schema",
+        R"""(false)""",
+        ""
+    });
+
     // items {} constrains nothing, the same as no items at all
     test({
         SUCCESS,
@@ -774,6 +979,45 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         })""",
         R"""(
             root ::= "\"" ("\"") "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp quantifier after an escaped char",
+        R"""({
+            "type": "string",
+            "pattern": "^www\\.?example$"
+        })""",
+        R"""(
+            root ::= "\"" ("www" "."? "example") "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp quantifier after a quote",
+        R"""({
+            "type": "string",
+            "pattern": "^a\"+$"
+        })""",
+        R"""(
+            root ::= "\"" ("a" "\""+) "\""
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "regexp quantifier after a non-ASCII char",
+        R"""({
+            "type": "string",
+            "pattern": "^aé+$"
+        })""",
+        R"""(
+            root ::= "\"" ("a" "é"+) "\""
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });

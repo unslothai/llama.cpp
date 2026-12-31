@@ -225,7 +225,11 @@ size_t ggml_vk_codegen_max_tensors(const vk_device & device, size_t anchor_push_
 
 // Returns the anchor's pipeline with the epilogue spliced in. It is compiled the first time and
 // cached after that.
-vk_pipeline ggml_vk_codegen_epilogue_pipeline(vk_device & device, const vk_pipeline & anchor, vk_epilogue & ep);
+vk_pipeline ggml_vk_codegen_epilogue_pipeline(ggml_backend_vk_context * ctx, const vk_pipeline & anchor, vk_epilogue & ep);
+
+// Returns the anchor's pipeline with this generated code, null if it does not compile. The anchor itself need not be compiled.
+vk_pipeline ggml_vk_codegen_build_variant(vk_device & device, const vk_pipeline & anchor, const std::string & epilogue, size_t n_slots,
+                                          uint32_t push_constant_size, uint32_t parameter_count);
 
 // Debugging aid, enabled with GGML_VK_CODEGEN_RECOMPILE: recompiles the anchor's shader at runtime
 // without changes, to compare the runtime compiler with the build. Returns nullptr when disabled.

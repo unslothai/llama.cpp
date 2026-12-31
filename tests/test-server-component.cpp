@@ -94,6 +94,62 @@ static void test_server_tokens_common_prefix(testing & t) {
     t.assert_equal("a is prefix",  (size_t) 4, a.get_common_prefix(server_tokens(llama_tokens{1, 2, 3, 4, 5, 6}, false)));
 }
 
+static void test_server_tokens_take_spelling(testing & t) {
+    // 1 "a", 2 "b", 3 "ab", 4 "c", 5 "bc", 6 "abc", 7 and 8: control tokens
+    const auto piece = [](llama_token id) -> std::string {
+        static const std::vector<std::string> pieces = { "", "a", "b", "ab", "c", "bc", "abc", "", "" };
+        return pieces.at(id);
+    };
+    const auto check = [&](const std::string & name, const llama_tokens & cached, const llama_tokens & prompt, const llama_tokens & expected, size_t n_changed) {
+        server_tokens b(prompt, false);
+        const server_tokens a(cached, false);
+        const auto match = b.match_spelling(a, piece);
+        b.take_spelling(a, match);
+        t.assert_true(name, b.get_tokens() == expected);
+        t.assert_equal(name + ": places", n_changed, match.places.size());
+    };
+    check("same",                     { 7, 1, 2, 8 },    { 7, 1, 2, 8, 4 },    { 7, 1, 2, 8, 4 },    0);
+    check("split in the cache",       { 7, 1, 2, 8 },    { 7, 3, 8, 4 },       { 7, 1, 2, 8, 4 },    1);
+    check("joined in the cache",      { 7, 3, 8 },       { 7, 1, 2, 8, 4 },    { 7, 3, 8, 4 },       1);
+    check("other border",             { 7, 3, 4, 8 },    { 7, 1, 5, 8, 7 },    { 7, 3, 4, 8, 7 },    1);
+    check("two places",               { 1, 2, 4, 1, 2 }, { 3, 4, 3, 8 },       { 1, 2, 4, 1, 2, 8 }, 2);
+    check("the reply was cut there",  { 7, 1, 2 },       { 7, 6, 8 },          { 7, 6, 8 },          0);
+    check("other text",               { 7, 1, 2, 8 },    { 7, 5, 8 },          { 7, 5, 8 },          0);
+    check("same, then other text",    { 7, 1, 2, 4, 8 }, { 7, 3, 1, 8 },       { 7, 1, 2, 1, 8 },    1);
+    check("a control token stays",    { 7, 8, 1 },       { 7, 7, 1 },          { 7, 7, 1 },          0);
+    check("empty cache",              {},                { 1, 2 },             { 1, 2 },             0);
+
+    const server_tokens b(llama_tokens{ 7, 3, 4, 3, 8, 4 }, false);
+    const auto match = b.match_spelling(server_tokens(llama_tokens{ 7, 1, 2, 4, 1, 2 }, false), piece);
+    const std::vector<size_t> to = { 0, 1, 3, 4, 6, 7 };
+    bool moved = true;
+    for (size_t i = 0; i < to.size(); ++i) {
+        moved = moved && match.moved(i) == to[i];
+    }
+    t.assert_true("where the tokens go", moved);
+    t.assert_equal("tokens with the same text", (size_t) 4, match.n_match);
+
+    // a chat of 200,000 tokens, other tokens for the same text at every 100th place
+    llama_tokens cached;
+    llama_tokens prompt;
+    for (int i = 0; prompt.size() < 200000; ++i) {
+        const bool other = i % 100 == 50;
+        cached.insert(cached.end(), { 7, 1, 4 });
+        prompt.insert(prompt.end(), { 7, 1, 4 });
+        cached.insert(cached.end(), other ? std::initializer_list<llama_token>{ 1, 2 } : std::initializer_list<llama_token>{ 3 });
+        prompt.push_back(3);
+    }
+    const server_tokens a(cached, false);
+    server_tokens c(prompt, false);
+    const int64_t t_start = ggml_time_us();
+    const auto large = c.match_spelling(a, piece);
+    c.take_spelling(a, large);
+    const double t_ms = (ggml_time_us() - t_start) / 1000.0;
+    printf("take_spelling: %zu places in %zu tokens, %.2f ms\n", large.places.size(), prompt.size(), t_ms);
+    t.assert_true("a long chat", c.get_tokens() == cached && large.places.size() == 500);
+    t.assert_true("fast", t_ms < 100);
+}
+
 static void test_server_tokens_serialize(testing & t) {
     // same packing as slot save/restore in server-context.cpp
     auto pack = [](const std::vector<char> & data) {
@@ -569,6 +625,7 @@ static void test_server_tokens(testing & t) {
     t.test("pos",           test_server_tokens_pos);
     t.test("keep_first",    test_server_tokens_keep_first);
     t.test("common_prefix", test_server_tokens_common_prefix);
+    t.test("take_spelling", test_server_tokens_take_spelling);
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
     t.test("get_hash", test_server_tokens_get_hash);
@@ -577,6 +634,191 @@ static void test_server_tokens(testing & t) {
 //
 // server_slot_sched
 //
+
+// Random chats with checkpoints where their prompts part, next to the same chats without: the list without the extra ones and with the given up ones is
+// always the one that there would be, a prompt goes back at most 512 tokens further, and the checkpoints never take more than their peak without forks.
+static void test_server_ckpt_forks(testing & t) {
+    std::mt19937 rng(42);
+    const auto rnd = [&](int a, int b) { return (int64_t) std::uniform_int_distribution<int>(a, b)(rng); };
+
+    int64_t n_forks = 0, n_given_up = 0, loss_max = 0;
+    bool same = true, near = true, room = true, peaks = true;
+
+    for (int run = 0; run < 300; ++run) {
+        struct chat {
+            server_ckpt_forks::ckpt_list ckpts;
+            server_ckpt_forks            forks;
+            int64_t                      last_user_pos = -1;
+        };
+        // the slots, then the copies in the prompt cache
+        const size_t n_slots = rnd(1, 3);
+        std::vector<chat> with(n_slots), without(n_slots);
+        server_ckpt_budget budget, budget_ref;
+        const int64_t min_step = rnd(0, 1) ? 8192 : rnd(200, 2000);
+        const int32_t n_max    = rnd(0, 1) ? 32 : rnd(1, 12);
+        const int     n_vary   = rnd(0, 1) ? 100 : 0; // a sliding window that is not full yet: a checkpoint can be larger than the one it stands in for
+
+        const auto views = [&](std::vector<chat> & chats, size_t last) {
+            std::vector<server_ckpt_budget::view> res;
+            for (size_t i = chats.size(); i-- > 0; ) {
+                if (i != last) {
+                    res.push_back({ &chats[i].ckpts, &chats[i].forks, chats[i].last_user_pos });
+                }
+            }
+            res.push_back({ &chats[last].ckpts, &chats[last].forks, chats[last].last_user_pos });
+            return res;
+        };
+        const auto check = [&](size_t s) {
+            const auto use = budget.note(views(with, s), 0);
+            const auto ref = budget_ref.note(views(without, s), 0);
+            room  = room && use.now <= budget.peak + 2*n_vary && use.before == ref.now;
+            peaks = peaks && budget.peak == budget_ref.peak;
+            for (size_t i = 0; i < with.size(); ++i) {
+                const auto a = with[i].forks.get_before(with[i].ckpts);
+                same = same && a.size() == without[i].ckpts.size();
+                auto it = without[i].ckpts.begin();
+                for (size_t k = 0; same && k < a.size(); ++k, ++it) {
+                    same = a[k].n_tokens == (*it)->n_tokens && a[k].size == (size_t) (*it)->size();
+                }
+                for (const auto & c : without[i].ckpts) {
+                    int64_t n_back = -1;
+                    for (const auto & o : with[i].ckpts) {
+                        n_back = o->n_tokens <= c->n_tokens ? std::max(n_back, o->n_tokens) : n_back;
+                    }
+                    near     = near && n_back >= 0 && c->n_tokens - n_back <= server_ckpt_forks::n_loss_max;
+                    loss_max = std::max(loss_max, c->n_tokens - n_back);
+                }
+            }
+        };
+
+        std::vector<int64_t> n_chat(n_slots, 0);
+        for (int task = 0; task < 60; ++task) {
+            const size_t s = rnd(0, (int) n_slots - 1);
+            chat & a = with[s];
+            chat & b = without[s];
+
+            const auto make = [&](int64_t n) {
+                auto c = std::make_shared<common_prompt_checkpoint>();
+                c->n_tokens = n;
+                c->id_task  = task;
+                c->data_tgt.resize(1000 + rnd(-n_vary, n_vary));
+                for (chat * x : { &a, &b }) {
+                    x->forks.set_before(n);
+                    x->forks.make_room(x->ckpts, n, task, -1, min_step, n_max, [](const auto &, bool) {});
+                }
+                budget.settle(views(with, s), 0, c->size(), c->size(), true);
+                a.ckpts.push_back(c);
+                b.ckpts.push_back(c);
+                check(s);
+            };
+
+            if (rnd(0, 9) < 3 && n_chat[s] > 200) {
+                // the prompt parts from the last one: the old one is kept in the prompt cache or not
+                if (rnd(0, 1)) {
+                    with.push_back(with[s]);
+                    without.push_back(without[s]);
+                    if (with.size() > n_slots + 3) {
+                        with.erase(with.begin() + n_slots);
+                        without.erase(without.begin() + n_slots);
+                    }
+                }
+                const int64_t n_cut = rnd(100, (int) n_chat[s] - 1);
+                for (chat * x : { &with[s], &without[s] }) {
+                    x->ckpts.remove_if([&](const auto & c) { return c->n_tokens > n_cut; });
+                    x->forks.keep_first(x->ckpts, n_cut);
+                    x->last_user_pos = -1;
+                }
+                check(s);
+                n_chat[s] = n_cut;
+                if (!with[s].forks.is_fork(n_cut) && std::none_of(with[s].ckpts.begin(), with[s].ckpts.end(), [&](const auto & c) { return c->n_tokens == n_cut; })) {
+                    with[s].ckpts.remove_if([&](const auto & c) { return with[s].forks.is_fork(c->n_tokens); });
+                    auto c = std::make_shared<common_prompt_checkpoint>();
+                    c->n_tokens = n_cut;
+                    c->id_task  = task;
+                    c->data_tgt.resize(1000);
+                    if (budget.settle(views(with, s), 0, c->size(), 0, false)) {
+                        with[s].forks.n_fork[0] = n_cut;
+                        with[s].ckpts.push_back(c);
+                        n_forks++;
+                    }
+                    check(s);
+                }
+                continue;
+            }
+
+            const int64_t n_user = n_chat[s] + rnd(30, 600);
+            const int64_t n_end  = n_user + rnd(30, 1500);
+            a.last_user_pos = b.last_user_pos = n_user;
+            make(n_user);
+            make(n_end);
+            n_chat[s] = n_end + 4;
+        }
+        for (const auto & x : with) {
+            n_given_up += x.forks.given_up.size();
+        }
+    }
+
+    t.assert_true("the same list as without forks", same);
+    t.assert_true("a prompt goes back at most 512 tokens further", near);
+    t.assert_true("no more bytes than their peak without forks", room);
+    t.assert_true("the same peak", peaks);
+    t.assert_true("there were forks", n_forks > 500 && n_given_up > 100);
+    t.assert_true("some tokens further back", loss_max > 0);
+}
+
+// A long chat in small steps: wherever a prompt parts from it, a checkpoint is near. "near" is the way back to the end of the chat, and the spacing.
+static void test_server_ckpt_spread(testing & t) {
+    std::mt19937 rng(7);
+    const auto rnd = [&](int a, int b) { return (int64_t) std::uniform_int_distribution<int>(a, b)(rng); };
+
+    // the checkpoints of a chat of n_total tokens
+    const auto chat = [&](int64_t n_total, int32_t n_max, int64_t min_step, int step_max) {
+        server_ckpt_forks::ckpt_list ckpts;
+        server_ckpt_forks forks;
+        int64_t n = 0;
+        for (int task = 0; n < n_total; ++task) {
+            n += rnd(step_max / 10, step_max);
+            forks.make_room(ckpts, n, task, -1, min_step, n_max, [](const auto &, bool) {});
+            auto c = std::make_shared<common_prompt_checkpoint>();
+            c->n_tokens = n;
+            c->id_task  = task;
+            ckpts.push_back(c);
+        }
+        return ckpts;
+    };
+    // tokens evaluated again before n
+    const auto loss = [](const server_ckpt_forks::ckpt_list & ckpts, int64_t n) {
+        int64_t res = n;
+        for (const auto & c : ckpts) {
+            res = c->n_tokens <= n ? std::min(res, n - c->n_tokens) : res;
+        }
+        return res;
+    };
+
+    bool room = true, spread = true, few = true, few_last = true, step = true;
+    for (int run = 0; run < 50; ++run) {
+        const auto all = chat(250000, 32, 8192, 3000);
+        const int64_t n_end = all.back()->n_tokens;
+        for (int64_t n_back = 0; n_back < n_end - 3000; n_back += 500) {
+            spread = spread && loss(all, n_end - n_back) <= std::max<int64_t>(8192, n_back / 3) + 3000; // a quarter of the way from the older side of the gap
+        }
+        for (const int32_t n_max : { 1, 2, 3, 5, 10 }) {
+            const auto part = chat(100000, n_max, 8192, 3000);
+            const int64_t n_last = part.back()->n_tokens;
+            room = room && (int32_t) part.size() <= n_max;
+            // the last two requests, whatever else goes
+            few_last = few_last && (n_max < 2 || n_last - (*std::next(part.rbegin()))->n_tokens <= 3000);
+            few      = few      && (n_max < 5 || loss(part, n_last - 10000) < 50000);
+        }
+        // no minimum: the last n_max of a short chat are all there
+        step = step && chat(20000, 1000, 0, 100).size() > 100;
+    }
+    t.assert_true("never more than the maximum", room);
+    t.assert_true("one is near wherever a prompt parts", spread);
+    t.assert_true("full: the last two stay", few_last);
+    t.assert_true("full: one is left between the start and the end", few);
+    t.assert_true("no minimum spacing", step);
+}
 
 static void test_server_slot_sched_donor(testing & t) {
     const int n_min = 64;
@@ -740,6 +982,18 @@ static void test_server_slot_sched_save(testing & t) {
     t.assert_true("other conversation, same system prompt", is_saved(600, 900));
     t.assert_true("other conversation, same start of the user message", is_saved(603, 900));
     t.assert_true("less than half is kept", is_saved(400, 900));
+
+    // more than half goes on in the slot: the save does not take the place of another chat
+    auto only_free_room = [&](size_t n_same) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = make_tokens(n_same, 900, 5000);
+        return sched.select({ slot }, task, {}, &cache).only_free_room;
+    };
+    t.assert_true("more than half is kept: only in free room", only_free_room(600));
+    t.assert_true("less than half is kept: like every save", !only_free_room(400));
+    cache.ckpt_keep = 0;
+    t.assert_true("LLAMA_SERVER_CACHE_KEEP_CKPT=0: like every save", !only_free_room(600));
+    cache.ckpt_keep = 2;
     t.assert_true("next turn", !is_saved(1000, 1200));
     t.assert_true("next turn, the generated tokens are not sent back", !is_saved(800, 1200));
 
@@ -866,6 +1120,22 @@ static void test_json_helpers(testing & t) {
 // server_prompt
 //
 
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+static void unset_env(const char * name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
 static void test_server_prompt_reuse(testing & t) {
     // 110 text tokens, the position of a token is its index
     auto make_prompt = [](std::vector<std::array<llama_pos, 2>> checkpoints) {
@@ -935,6 +1205,65 @@ static void test_server_prompt_reuse(testing & t) {
         res = prompt.get_reuse(95, true, 8, pos_min);
         t.assert_true("cut at 95, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("cut at 95, n_past", 0, res.n_past);
+    });
+
+    t.test("swa, prompt shorter than n_swa", [&](testing & t) {
+        // n_swa is 128: nothing was evicted, the live state starts at 0
+        const auto prompt = make_prompt({{0, 50}});
+        const llama_pos pos_min = 0;
+
+        set_env("LLAMA_SERVER_SWA_LIVE_REUSE", "0");
+        auto res = prompt.get_reuse(104, true, 128, pos_min);
+        t.assert_true("off: back to the checkpoint", res.ckpt && res.ckpt->pos_max == 50);
+
+        // the default
+        unset_env("LLAMA_SERVER_SWA_LIVE_REUSE");
+        res = prompt.get_reuse(110, false, 128, pos_min);
+        t.assert_true("same prompt, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("same prompt, n_past", 110, res.n_past);
+
+        res = prompt.get_reuse(104, true, 128, pos_min);
+        t.assert_true("cut at 104, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("cut at 104, n_past", 104, res.n_past);
+
+        // position 0 is gone: the window rule decides
+        res = prompt.get_reuse(104, true, 128, 1);
+        t.assert_true("position 0 evicted, checkpoint", res.ckpt && res.ckpt->pos_max == 50);
+
+        // a recurrent state of one token is no prefix
+        res = prompt.get_reuse(104, true, 0, 109);
+        t.assert_true("recurrent, checkpoint", res.ckpt && res.ckpt->pos_max == 50);
+    });
+
+    t.test("checkpoint span", [&](testing & t) {
+        const auto off = server_ckpt_span::parse(nullptr);
+        t.assert_true("not set: off", !off.enabled());
+        t.assert_true("0: off", !server_ckpt_span::parse("0").enabled());
+        const auto one = server_ckpt_span::parse("64");
+        t.assert_true("END only", one.enabled() && one.n_end == 64 && one.n_user == 8);
+        const auto two = server_ckpt_span::parse("96,0");
+        t.assert_true("END,USER", two.n_end == 96 && two.n_user == 0);
+
+        // a new chat: no state yet, everything is measured from the start of the prompt
+        auto res = make_prompt({}).ckpt_restart(0, false, 8);
+        t.assert_true("new chat", res.n_tokens == 0 && !res.at_start);
+
+        // the batch starts 60 tokens past the last checkpoint: it gets one of its own, the cuts are measured from there
+        const auto prompt = make_prompt({{11, 11}, {39, 39}});
+        res = prompt.ckpt_restart(100, true, 8);
+        t.assert_true("start of the batch", res.n_tokens == 100 && res.at_start);
+
+        // no state to save there (an image chunk before it): the last checkpoint counts
+        res = prompt.ckpt_restart(100, false, 8);
+        t.assert_true("start without a checkpoint", res.n_tokens == 40 && !res.at_start);
+
+        // right at, close to, or (one token back after a sliding-window restore) before the last checkpoint
+        for (const int64_t n_start : { 40, 48, 39 }) {
+            res = prompt.ckpt_restart(n_start, true, 8);
+            t.assert_true("near the last checkpoint", res.n_tokens == 40 && !res.at_start);
+        }
+        res = prompt.ckpt_restart(49, true, 8);
+        t.assert_true("past the span", res.n_tokens == 49 && res.at_start);
     });
 }
 
@@ -1615,6 +1944,106 @@ static void test_stop_strings(testing & t) {
 // glob_match
 //
 
+static void test_cache_ram_auto(testing & t) {
+    const int64_t mib = 1024 * 1024;
+    const int64_t gib = 1024 * mib;
+    // unknown host RAM keeps the --cache-ram default
+    t.assert_equal("unknown avail",  8192, server_cache_ram_auto_mib(-1, 16 * gib));
+    t.assert_equal("unknown total",  8192, server_cache_ram_auto_mib(8 * gib, -1));
+    // big host: capped at the default, never raised
+    t.assert_equal("64 GiB host, 40 GiB free", 8192, server_cache_ram_auto_mib(40 * gib, 64 * gib));
+    t.assert_equal("1 TiB host, 900 GiB free", 8192, server_cache_ram_auto_mib(900 * gib, 1024 * gib));
+    // 16 GiB laptop with 7 GiB of pinned weights: reserve 2 GiB, a quarter of the rest
+    t.assert_equal("16 GiB host, 6 GiB free", 1024, server_cache_ram_auto_mib(6 * gib, 16 * gib));
+    // 32 GiB host: reserve is total/8 = 4 GiB
+    t.assert_equal("32 GiB host, 12 GiB free", 2048, server_cache_ram_auto_mib(12 * gib, 32 * gib));
+    // tight: below 256 MiB the cache is disabled
+    t.assert_equal("3 GiB free of 16",  256, server_cache_ram_auto_mib(3 * gib, 16 * gib));
+    t.assert_equal("3 GiB - 4 MiB free of 16", 0, server_cache_ram_auto_mib(3 * gib - mib * 4, 16 * gib));
+    t.assert_equal("nothing free",      0, server_cache_ram_auto_mib(0, 16 * gib));
+    t.assert_equal("below the reserve", 0, server_cache_ram_auto_mib(1 * gib, 16 * gib));
+}
+
+static void test_cgroup_headroom(testing & t) {
+    namespace fs = std::filesystem;
+    const int64_t mib = 1024 * 1024;
+    const fs::path root = fs::temp_directory_path() / ("test-cgroup-headroom-" + std::to_string(std::rand()));
+    auto put = [](const fs::path & file, int64_t value) {
+        fs::create_directories(file.parent_path());
+        std::ofstream(file) << value << "\n";
+    };
+    int64_t limit = 0;
+
+    // v2: the parent's memory.max is tighter than the leaf's
+    put(root / "v2" / "a" / "b" / "memory.current", 1024 * mib);
+    put(root / "v2" / "a" / "b" / "memory.max",     4096 * mib);
+    put(root / "v2" / "a" / "memory.current",       2560 * mib);
+    put(root / "v2" / "a" / "memory.max",           3072 * mib);
+    t.assert_equal("v2 ancestor headroom", 512 * mib, server_cgroup_headroom("0::/a/b\n", "", (root / "v2").string(), limit));
+    t.assert_equal("v2 ancestor limit",   3072 * mib, limit);
+
+    // v2 line plus v1 lines without the memory controller: v2
+    t.assert_equal("v1 without memory uses v2", 512 * mib, server_cgroup_headroom("3:cpu,cpuacct:/a/b\n0::/a/b\n", "", (root / "v2").string(), limit));
+
+    // v1: the leaf has no limit (a value near INT64_MAX), its parent has one
+    put(root / "v1" / "memory" / "x" / "y" / "memory.usage_in_bytes", 1024 * mib);
+    put(root / "v1" / "memory" / "x" / "y" / "memory.limit_in_bytes", INT64_C(9223372036854771712));
+    put(root / "v1" / "memory" / "x" / "memory.usage_in_bytes",       1536 * mib);
+    put(root / "v1" / "memory" / "x" / "memory.limit_in_bytes",       2048 * mib);
+    t.assert_equal("v1 ancestor headroom", 512 * mib, server_cgroup_headroom("4:memory:/x/y\n", "", (root / "v1").string(), limit));
+    t.assert_equal("v1 ancestor limit",   2048 * mib, limit);
+
+    // hybrid: a 0:: line and a v1 memory line, the v1 hierarchy holds the controller even when a v2 tree has a tighter limit
+    put(root / "v1" / "x" / "y" / "memory.current", 0);
+    put(root / "v1" / "x" / "y" / "memory.max",     256 * mib);
+    t.assert_equal("hybrid uses v1", 512 * mib, server_cgroup_headroom("4:memory:/x/y\n1:name=systemd:/x/y\n0::/x/y\n", "", (root / "v1").string(), limit));
+
+    // hybrid with memory on v2 mounted at unified (found in mountinfo), v1 holds other controllers only
+    put(root / "unified" / "a" / "memory.current", 3072 * mib);
+    put(root / "unified" / "a" / "memory.max",     4096 * mib);
+    const std::string mi_unified =
+        "30 1 0:26 / " + root.string() + "/tmpfs ro shared:9 - tmpfs tmpfs ro,mode=755\n"
+        "31 30 0:27 / " + root.string() + "/unified rw shared:10 - cgroup2 cgroup2 rw,nsdelegate\n"
+        "33 30 0:29 / " + root.string() + "/cpu rw shared:12 - cgroup cgroup rw,cpu,cpuacct\n";
+    t.assert_equal("v2 at unified", 1024 * mib, server_cgroup_headroom("3:cpu,cpuacct:/a\n0::/a\n", mi_unified, (root / "none").string(), limit));
+    t.assert_equal("v2 at unified limit", 4096 * mib, limit);
+
+    // v1 in a container: the memory mount root is the container cgroup, so its path is stripped off
+    put(root / "ctr" / "memory.usage_in_bytes", 1024 * mib);
+    put(root / "ctr" / "memory.limit_in_bytes", 1536 * mib);
+    const std::string mi_ctr = "40 30 0:35 /docker/abc " + root.string() + "/ctr rw shared:20 - cgroup cgroup rw,memory\n";
+    t.assert_equal("v1 mount root", 512 * mib, server_cgroup_headroom("4:memory:/docker/abc\n", mi_ctr, (root / "none").string(), limit));
+
+    // no limit anywhere, or no cgroup at all
+    put(root / "none" / "memory.current", 1024 * mib);
+    t.assert_equal("no limit", (int64_t) -1, server_cgroup_headroom("0::/\n", "", (root / "none").string(), limit));
+    t.assert_equal("no limit, limit_out", (int64_t) -1, limit);
+    t.assert_equal("no cgroup", (int64_t) -1, server_cgroup_headroom("", "", (root / "none").string(), limit));
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+static void test_cache_ram_auto_reload(testing & t) {
+    // a reload where auto now resolves to 0: the old cache goes and idle slots are no longer saved
+    std::unique_ptr<server_prompt_cache> cache = std::make_unique<server_prompt_cache>(8192, 4096);
+    bool idle = true;
+    server_cache_ram_auto_reload(cache, idle, true, 0);
+    t.assert_true("cache dropped at 0", cache == nullptr);
+    t.assert_true("idle slots off at 0", !idle);
+
+    // a later reload with room again: idle slots come back as asked, load_model makes the new cache at the new size
+    server_cache_ram_auto_reload(cache, idle, true, 512);
+    t.assert_true("cache made again by load_model", cache == nullptr);
+    t.assert_true("idle slots back", idle);
+
+    // idle slots that were not asked for stay off
+    cache = std::make_unique<server_prompt_cache>(8192, 4096);
+    server_cache_ram_auto_reload(cache, idle, false, 1024);
+    t.assert_true("cache dropped on resize", cache == nullptr);
+    t.assert_true("idle slots stay off", !idle);
+}
+
 static void test_glob_match(testing & t) {
     t.test("patterns", [](testing & t) {
         t.assert_true("literal", glob_match("src/main.cpp", "src/main.cpp"));
@@ -1948,6 +2377,8 @@ int main(int argc, char ** argv) {
     t.test("sse",                             test_sse);
     t.test("json_helpers",                    test_json_helpers);
     t.test("lora_helpers",                    test_lora_helpers);
+    t.test("server_ckpt_forks",               test_server_ckpt_forks);
+    t.test("server_ckpt_spread",              test_server_ckpt_spread);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
     t.test("server_pipe",                     test_server_pipe);
@@ -1963,6 +2394,9 @@ int main(int argc, char ** argv) {
     t.test("decision_depth",                  test_decision_depth);
     t.test("decision_media_order",            test_decision_media_order);
     t.test("glob_match",                      test_glob_match);
+    t.test("cache_ram_auto",                  test_cache_ram_auto);
+    t.test("cgroup_headroom",                 test_cgroup_headroom);
+    t.test("cache_ram_auto_reload",           test_cache_ram_auto_reload);
     t.test("dry_sequence_breakers",           test_dry_sequence_breakers);
     t.test("stop_strings",                    test_stop_strings);
     t.test("speech_convert",                  test_speech_convert);

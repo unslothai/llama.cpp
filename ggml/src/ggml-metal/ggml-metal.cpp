@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal.h"
 
 #include "ggml-impl.h"
+#include "ggml-fa-hot.h"
 #include "ggml-backend-impl.h"
 
 #include "ggml-metal-device.h"
@@ -292,8 +295,10 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 res += ggml_metal_op_mul_mat_id_extra_tpe(tensor);
                 res += ggml_metal_op_mul_mat_id_extra_ids(tensor);
+                res += ggml_metal_op_mul_mat_id_extra_cnt(tensor);
             } break;
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_BANDED:
             {
                 res += ggml_metal_op_flash_attn_ext_extra_pad(tensor);
                 res += ggml_metal_op_flash_attn_ext_extra_blk(tensor);
@@ -318,6 +323,15 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
         case GGML_OP_ARGMAX:
             {
                 res += ggml_metal_op_argmax_extra(tensor);
+            } break;
+        case GGML_OP_GATED_DELTA_NET:
+            {
+                ggml_metal_device_t ctx_dev = (ggml_metal_device_t) buft->device->context;
+
+                const size_t extra = ggml_metal_op_gated_delta_net_extra_coef(tensor, ggml_metal_device_get_props(ctx_dev)->has_tensor);
+                if (extra > 0) {
+                    res = GGML_PAD(res, 32) + extra;
+                }
             } break;
         default:
             break;
@@ -647,6 +661,13 @@ static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgrap
     // keep the MoE weighted-reduction inputs alive until the fused output so the
     // allocator cannot reuse them while the fused kernel is still reading them
     ggml_metal_fusion_add_alloc_deps(params->user_data, params->add_alloc_dep, cgraph);
+
+    // the fused kernels read and write all of a pattern's tensors at once: a node computed in place over a view parent can make a fused
+    // output alias another fused tensor, and the fusion is then declined (e.g. the gated delta net decode step), so keep the allocator
+    // from doing that in the Metal compute buffer (GGML_ALLOC_VIEW_REUSE=1 turns it back on)
+    if (params->disable_view_parent_reuse) {
+        params->disable_view_parent_reuse(params->user_data);
+    }
 
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
 
@@ -1013,11 +1034,58 @@ static int ggml_backend_metal_fusion_stats_get(ggml_backend_fusion_t finfo, cons
     return ggml_metal_fusion_info_stats_get((struct ggml_metal_fusion_info *) finfo, labels, counts, n);
 }
 
+static void * ggml_backend_metal_ext_device(ggml_backend_dev_t device) {
+    if (!device || device->iface.get_name != ggml_backend_metal_device_get_name) {
+        return nullptr;
+    }
+    return ggml_metal_device_get_obj((ggml_metal_device_t) device->context);
+}
+
+static bool ggml_backend_metal_ext_buffer(ggml_backend_buffer_t buffer, size_t offset, size_t size,
+                                         ggml_ext_metal_buffer * result) {
+    if (!buffer || !result || !size || size > INT64_MAX || !ggml_backend_buffer_is_metal(buffer) ||
+        offset > buffer->size || size > buffer->size - offset) {
+        return false;
+    }
+    ggml_tensor tensor = {};
+    tensor.type = GGML_TYPE_I8;
+    tensor.data = (char *) ggml_backend_buffer_get_base(buffer) + offset;
+    tensor.ne[0] = size;
+    tensor.nb[0] = 1;
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        tensor.ne[i] = 1;
+        tensor.nb[i] = size;
+    }
+    const auto binding = ggml_metal_buffer_get_id((ggml_metal_buffer_t) buffer->context, &tensor);
+    result->buffer = binding.metal;
+    result->offset = binding.offs;
+    return result->buffer != nullptr;
+}
+
+static ggml_status ggml_backend_metal_ext_submit(ggml_backend_t backend,
+                                               ggml_ext_metal_encode_fn encode, void * user_data) {
+    if (!backend || !ggml_backend_is_metal(backend)) {
+        return GGML_STATUS_FAILED;
+    }
+    return ggml_metal_ext_submit((ggml_metal_t) backend->context, encode, user_data);
+}
+
 static void ggml_backend_metal_fusion_set_enabled(ggml_backend_fusion_t finfo, bool enabled) {
     ggml_metal_fusion_info_set_enabled((struct ggml_metal_fusion_info *) finfo, enabled);
 }
 
+// a K/V cache with a window (ggml-fa-hot.h): small batches read both types in place, larger ones an F16 copy
+static bool ggml_metal_fa_hot_in_place(const ggml_tensor * op) {
+    return op->src[0]->ne[1] < 20 && op->src[0]->ne[0] % 32 == 0 && (!op->src[5] || ggml_flash_attn_ext_get_hot(op).block_rows);
+}
+
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_backend_fa_hot") == 0) { // ggml-fa-hot.h
+        return (void *)ggml_flash_attn_ext_get_hot;
+    }
+    if (strcmp(name, "ggml_backend_fa_hot_in_place") == 0) {
+        return (void *)ggml_metal_fa_hot_in_place;
+    }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
     }
@@ -1035,6 +1103,15 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_metal_tuning_fa_vec_baseline_ne") == 0) {
         return (void *)ggml_backend_metal_tuning_fa_vec_baseline_ne;
+    }
+    if (strcmp(name, "ggml_ext_metal_device_v1") == 0) {
+        return (void *) ggml_backend_metal_ext_device;
+    }
+    if (strcmp(name, "ggml_ext_metal_buffer_v1") == 0) {
+        return (void *) ggml_backend_metal_ext_buffer;
+    }
+    if (strcmp(name, "ggml_ext_metal_submit_v1") == 0) {
+        return (void *) ggml_backend_metal_ext_submit;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_device_token") == 0) {
         return (void *)ggml_backend_metal_tuning_device_token;

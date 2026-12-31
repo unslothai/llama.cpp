@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-fastdiv.cuh"
 #include "conv2d.cuh"
+#include "conv-scratch.h"
 #include "convert.cuh"
 
 #include <algorithm>
@@ -344,6 +347,26 @@ static void conv2d_cuda_f16(const float * X_D, const half * K_D, float * Y_D, co
 
 static void conv2d_cuda_f32(const float * X_D, const float * K_D, float * Y_D, const conv_params P, cudaStream_t st) {
     conv2d_cuda<float>(X_D, K_D, Y_D, P, st);
+}
+
+// bytes the op below takes from the pool; the same conditions, without its launches
+size_t ggml_cuda_conv2d_scratch_size(int device_id, const ggml_tensor * dst) {
+    const ggml_tensor * kernel = dst->src[0];
+    const ggml_tensor * input  = dst->src[1];
+    const int32_t *     p      = (const int32_t *) dst->op_params;
+    const auto &        device = ggml_cuda_info().devices[device_id];
+    const int64_t KW = kernel->ne[0], KH = kernel->ne[1], IC = input->ne[2], OW = dst->ne[0], OH = dst->ne[1];
+    const bool use_mma    = turing_mma_available(device.cc) || amd_wmma_available(device.cc) || amd_mfma_available(device.cc);
+    const bool use_simt   = GGML_CUDA_CC_IS_MTHREADS(device.cc) || (!use_mma && IC * KW * KH >= 64);
+    const bool use_blas   = KW == 1 && KH == 1 && p[0] == 1 && p[1] == 1 && p[2] == 0 && p[3] == 0 && fast_fp16_hardware_available(device.cc);
+    const bool small_conv = IC * KW * KH < 64 && OW * OH < 512;
+    if ((kernel->type != GGML_TYPE_F16 && kernel->type != GGML_TYPE_F32) || !(use_mma || use_blas || use_simt) || !(use_blas || !small_conv)) {
+        return 0;
+    }
+    const ggml_cuda_conv_plan plan = ggml_cuda_plan_conv({ input->ne[0], input->ne[1], 1, OW, OH, 1, KW, KH, 1, p[0], p[1], 1, p[2], p[3], 0,
+                                                           p[4], p[5], 1, IC, kernel->ne[3], input->ne[3] }, use_blas, device.nsm);
+    // an F32 kernel is staged as F16 too
+    return plan.fits ? plan.scratch + (kernel->type == GGML_TYPE_F32 ? GGML_PAD(ggml_nelements(kernel) * sizeof(half), 128) : 0) : 0;
 }
 
 void ggml_cuda_op_conv2d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

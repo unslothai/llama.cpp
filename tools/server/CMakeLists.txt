@@ -31,6 +31,8 @@ add_library(${TARGET} STATIC
     server-schema.h
     server-slot-sched.cpp
     server-slot-sched.h
+    server-host-ram.cpp
+    server-host-ram.h
 )
 
 if (BUILD_SHARED_LIBS)

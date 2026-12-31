@@ -150,6 +150,21 @@ void emit(const uint g, const uint i2, const uint i3, const uint e, int c, const
 #endif
 }
 
+// each row's own extra cells, then the padding
+void emit_tail(const uint g, const uint i2, const uint i3, const uint n_listed) {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint e_extra = n_listed*n_blk;
+    for (uint k = tid; k < n_group*n_extra; k += BLOCK_SIZE) {
+        const uint j  = k / n_extra;
+        const uint i1 = g*n_group + j;
+        const int  c  = i1 < ne1 ? data_e[e_offset + (k % n_extra) + i1*nbe1 + i2*nbe2 + i3*nbe3] : -1;
+        emit(g, i2, i3, e_extra + k, c, 1u << j);
+    }
+    for (uint e = e_extra + n_group*n_extra + tid; e < n_res; e += BLOCK_SIZE) {
+        emit(g, i2, i3, e, -1, 0);
+    }
+}
+
 // One workgroup per group of n_group rows: mark the rows in which each pick is live, then list the marked picks in
 // pick order. The rows past ne1 that complete the last group have no picks and no extra cells.
 void grouped() {
@@ -210,21 +225,95 @@ void grouped() {
         n_listed += total;
     }
 
-    // each row's own extra cells, then the padding
-    const uint e_extra = n_listed*n_blk;
-    for (uint k = tid; k < n_group*n_extra; k += BLOCK_SIZE) {
-        const uint j  = k / n_extra;
-        const uint i1 = g*n_group + j;
-        const int  c  = i1 < ne1 ? data_e[e_offset + (k % n_extra) + i1*nbe1 + i2*nbe2 + i3*nbe3] : -1;
-        emit(g, i2, i3, e_extra + k, c, 1u << j);
+    emit_tail(g, i2, i3, n_listed);
+}
+
+// The same list for a group of two rows, without the scratch: each pick finds the picks of both rows that come before it.
+// The work depends on the picks alone, not on the size of the cache.
+void pair() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint ig  = gl_WorkGroupID.x;
+    const uint g   = ig % n_grp1;
+    const uint i2  = (ig / n_grp1) % ne2;
+    const uint i3  = ig / (n_grp1*ne2);
+
+    // the picks of row 0, then those of row 1; the dead ones sort last
+    const uint n_top4 = (n_top + 3) / 4;
+    const uint n_key4 = 2*n_top4;
+    for (uint v = tid; v < n_key4; v += BLOCK_SIZE) {
+        const uint i1 = g*2 + v / n_top4;
+        uvec4 key = uvec4(0xFFFFFFFFu);
+        for (uint i = 0; i < 4 && i1 < ne1; ++i) {
+            const uint k = 4*(v % n_top4) + i;
+            const int  p = k < n_top ? data_k[k_offset + k + i1*nbk1 + i2*nbk2 + i3*nbk3] : -1;
+            if (p >= 0 && uint(p) < n_pick && (has_score == 0 || is_live(data_s[s_offset + uint(p) + i1*nbs1 + i2*nbs2 + i3*nbs3]))) {
+                key[i] = uint(p);
+            }
+        }
+        sh_keys[v] = key;
     }
-    for (uint e = e_extra + n_group*n_extra + tid; e < n_res; e += BLOCK_SIZE) {
-        emit(g, i2, i3, e, -1, 0);
+    barrier();
+
+    // which rows have each of this invocation's picks, and is it the first place of the pick
+    uvec4 rows[MAX_TOP/4/BLOCK_SIZE + 1];
+    bvec4 again[MAX_TOP/4/BLOCK_SIZE + 1];
+    uint n = 0;
+    for (uint v = tid; v < n_key4; v += BLOCK_SIZE, ++n) {
+        const uvec4 key = sh_keys[v];
+        uvec4 r = uvec4(0);
+        bvec4 a = bvec4(false);
+        for (uint w = 0; w < n_key4; ++w) {
+            const uvec4 other = sh_keys[w];
+            for (uint i = 0; i < 4; ++i) {
+                const bvec4 same = equal(key, uvec4(other[i]));
+                r |= uvec4(same) << (w / n_top4);
+                a = bvec4(uvec4(a) | (uvec4(same) & uvec4(lessThan(uvec4(4*w + i), 4*v + uvec4(0, 1, 2, 3)))));
+            }
+        }
+        rows[n]  = r;
+        again[n] = a;
     }
+    barrier();
+
+    n = 0;
+    for (uint v = tid; v < n_key4; v += BLOCK_SIZE, ++n) {
+        sh_keys[v] = mix(sh_keys[v], uvec4(0xFFFFFFFFu), again[n]);
+    }
+    barrier();
+
+    uint n_listed = 0;
+    for (uint w = 0; w < n_key4; ++w) {
+        const uvec4 live = uvec4(notEqual(sh_keys[w], uvec4(0xFFFFFFFFu)));
+        n_listed += live.x + live.y + live.z + live.w;
+    }
+
+    n = 0;
+    for (uint v = tid; v < n_key4; v += BLOCK_SIZE, ++n) {
+        const uvec4 key = sh_keys[v];
+        uvec4 r = uvec4(0);
+        for (uint w = 0; w < n_key4; ++w) {
+            const uvec4 other = sh_keys[w];
+            for (uint i = 0; i < 4; ++i) {
+                r += uvec4(lessThan(uvec4(other[i]), key));
+            }
+        }
+        for (uint i = 0; i < 4; ++i) {
+            if (key[i] == 0xFFFFFFFFu) {
+                continue;
+            }
+            for (uint b = 0; b < n_blk; ++b) {
+                emit(g, i2, i3, r[i]*n_blk + b, pick_cell(int(key[i]), b), rows[n][i]);
+            }
+        }
+    }
+
+    emit_tail(g, i2, i3, n_listed);
 }
 
 void main() {
-    if (n_group > 1) {
+    if (n_group == 2 && (n_top + 3) / 4 * 8 <= MAX_TOP) { // see ggml_vk_top_k_rows
+        pair();
+    } else if (n_group > 1) {
         grouped();
     } else {
         ungrouped();

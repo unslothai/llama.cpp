@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#version 450
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Params { uint tokens; uint stride; uint rows; } p;
+layout(binding = 0) buffer History { uint hist[]; };
+layout(binding = 1) readonly buffer Indices { uint ids[]; };
+layout(binding = 2) readonly buffer QKV { uint x[]; };
+layout(binding = 3) readonly buffer Weights { vec4 w[]; };
+layout(binding = 4) writeonly buffer OutputData { float y[]; };
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    const uint width = 8192;
+
+    // Read the complete old window before overwriting any of this channel.
+    // Use integer copies so the saved state preserves all F32 bits.
+    uvec3 h = uvec3(hist[c + width*ids[0]], hist[c + width*ids[1]], hist[c + width*ids[2]]);
+    const vec4 weight = w[c];
+    if (p.rows > 3) {
+        hist[c] = h.x;
+        hist[c + width] = h.y;
+        hist[c + 2*width] = h.z;
+    }
+    for (uint j = 0; j < p.tokens; ++j) {
+        uint v = x[c + j*p.stride];
+        float sum = dot(uintBitsToFloat(uvec4(h, v)), weight);
+        y[c + j*width] = sum / (1.0f + exp(-sum));
+        if (p.rows > 3) {
+            hist[c + (3 + j)*width] = v;
+        }
+        h = uvec3(h.yz, v);
+    }
+    if (p.rows == 3) {
+        hist[c] = h.x;
+        hist[c + width] = h.y;
+        hist[c + 2*width] = h.z;
+    }
+}

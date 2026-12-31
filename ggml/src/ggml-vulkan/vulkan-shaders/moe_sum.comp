@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// The weighted sum of the experts of a token: MUL by the routing weights, a VIEW per expert slot and the ADDs that sum them
+// (see ggml_vk_moe_sum). Each value is rounded as in the separate MUL and ADDs.
+
+layout (push_constant) uniform parameter
+{
+    uint n_vec;   // vec4 per row
+    uint n_used;  // expert slots
+    uint a_slot;  // strides of the experts in vec4: between the slots of a token
+    uint a_tok;   // and between tokens
+};
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly  buffer A {vec4  data_a[];}; // experts [n_embd, n_used, n_tokens]
+layout (binding = 1) readonly  buffer W {float data_w[];}; // routing weights [1, n_used, n_tokens]
+layout (binding = 2) writeonly buffer D {vec4  data_d[];}; // [n_embd, n_tokens]
+
+void main() {
+    const uint i   = gl_GlobalInvocationID.x;
+    const uint tok = gl_GlobalInvocationID.y;
+    if (i >= n_vec) {
+        return;
+    }
+    const uint a = tok*a_tok + i;
+    const uint w = tok*n_used;
+
+    precise vec4 sum = data_a[a]*data_w[w];
+    for (uint e = 1; e < n_used; ++e) {
+        precise const vec4 v = data_a[a + e*a_slot]*data_w[w + e];
+        sum = sum + v;
+    }
+    data_d[tok*n_vec + i] = sum;
+}

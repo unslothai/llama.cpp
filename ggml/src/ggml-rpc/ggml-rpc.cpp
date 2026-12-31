@@ -667,6 +667,8 @@ public:
 
     void send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size, void * output, size_t output_size);
     void send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output = nullptr, size_t output_size = 0);
+    // as send(), but returns false when the connection to the server is lost: for what also runs while the process ends
+    bool try_send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size);
 
     // sends the request of `cmd` and waits for the response, if the command has one
     template <rpc_cmd cmd>
@@ -725,6 +727,8 @@ private:
         const void                  * payload      = nullptr;
         size_t                        payload_size = 0;
         std::promise<void>            completion;
+        bool                          tolerant     = false; // a lost connection is reported in `ok`, not aborted on
+        bool                          ok           = true;
     };
     using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
     using rpc_msg_queue = message_queue<rpc_msg_ptr>;
@@ -743,7 +747,7 @@ private:
     rpc_dispatcher_flags flags = {};
 
     std::atomic_uint busy_spin_users = 0;
-    std::atomic_bool running;
+    std::atomic_bool running = false;
     std::thread      thread;
 };
 
@@ -764,6 +768,19 @@ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, s
     GGML_ASSERT(queue.push(msg));
     auto future = msg->completion.get_future();
     future.wait();
+}
+
+bool rpc_dispatcher::try_send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size) {
+    auto msg = std::make_shared<rpc_msg>();
+    msg->cmd = cmd;
+    msg->input = std::move(input);
+    msg->input_size = input_size;
+    msg->output = output;
+    msg->output_size = output_size;
+    msg->tolerant = true;
+    GGML_ASSERT(queue.push(msg));
+    msg->completion.get_future().wait();
+    return msg->ok;
 }
 
 void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size) {
@@ -852,6 +869,7 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
 
 void rpc_dispatcher::work() {
     auto last_cmd = std::chrono::steady_clock::now();
+    bool lost = false; // the connection broke in a command that tolerates it: nothing more is sent
     while (running) {
         rpc_msg_ptr msg_ptr;
         // spin only while commands keep coming, so an idle dispatcher does not keep a core busy
@@ -870,13 +888,15 @@ void rpc_dispatcher::work() {
                      rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
             const bool trace = rpc_log_debug_level() >= 3;
             const auto t0 = std::chrono::steady_clock::now();
-            if (msg_ptr->output) {
-                bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
-                RPC_STATUS_ASSERT(status);
+            if (lost) {
+                msg_ptr->ok = false;
+            } else if (msg_ptr->output) {
+                msg_ptr->ok = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
             } else {
-                bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
-                RPC_STATUS_ASSERT(status);
+                msg_ptr->ok = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
             }
+            RPC_STATUS_ASSERT(msg_ptr->ok || msg_ptr->tolerant);
+            lost = !msg_ptr->ok;
             if (trace) {
                 const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - t0;
                 LOG_DBG3("[%s] %s done in %.3f ms\n", __func__, rpc_cmd_name(msg_ptr->cmd), elapsed.count());
@@ -1315,6 +1335,26 @@ static void ggml_backend_rpc_synchronize(ggml_backend_t backend) {
     rpc_ctx->dispatcher->synchronize();
 }
 
+// whether t or any tensor it is computed from is a MoE cache lookup; serialize_graph sends all of them
+static bool rpc_reaches_moe_cache_lookup(const ggml_tensor * t, std::unordered_set<const ggml_tensor *> & seen) {
+    std::vector<const ggml_tensor *> stack = { t };
+    while (!stack.empty()) {
+        const ggml_tensor * cur = stack.back();
+        stack.pop_back();
+        if (cur == nullptr || !seen.insert(cur).second) {
+            continue;
+        }
+        if (cur->op == GGML_OP_MOE_CACHE_LOOKUP) {
+            return true;
+        }
+        stack.push_back(cur->view_src);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            stack.push_back(cur->src[j]);
+        }
+    }
+    return false;
+}
+
 // adds the tensor after its sources and view_src, so that the server can build the graph in one pass
 static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, std::vector<rpc_tensor> & tensors, std::unordered_set<ggml_tensor*> & visited) {
     if (tensor == nullptr) {
@@ -1382,7 +1422,11 @@ void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
     // the server discards all of its cached graphs when a buffer is freed, forget them here too
     std::lock_guard<std::mutex> lock(graph_mutex);
     graph_uids.clear();
-    call<RPC_CMD_FREE_BUFFER>({ remote_ptr });
+    auto request = std::make_shared<rpc_msg_types<RPC_CMD_FREE_BUFFER>::req>();
+    request->remote_ptr = remote_ptr;
+    if (!try_send(RPC_CMD_FREE_BUFFER, request, sizeof(*request), nullptr, 0)) {
+        LOG_ERROR("Failed to free a buffer on the RPC server: the connection is lost\n");
+    }
 }
 
 static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
@@ -1504,7 +1548,16 @@ void ggml_backend_rpc_get_device_memory(const char * endpoint, uint32_t device, 
         *total = 0;
         return;
     }
-    const auto response = dispatcher->call<RPC_CMD_GET_DEVICE_MEMORY>({ device });
+    // also asked while the process ends, when the server may be gone: then the memory is 0
+    auto request = std::make_shared<rpc_msg_types<RPC_CMD_GET_DEVICE_MEMORY>::req>();
+    request->device = device;
+    rpc_msg_types<RPC_CMD_GET_DEVICE_MEMORY>::rsp response = {};
+    if (!dispatcher->try_send(RPC_CMD_GET_DEVICE_MEMORY, request, sizeof(*request), &response, sizeof(response))) {
+        LOG_ERROR("Failed to read the memory of %s: the connection is lost\n", endpoint);
+        *free  = 0;
+        *total = 0;
+        return;
+    }
     LOG_DBG2("[%s] device: %u, free: %s, total: %s\n", __func__, device,
              rpc_log_format_size(response.free_mem).c_str(), rpc_log_format_size(response.total_mem).c_str());
     *free = response.free_mem;
@@ -2022,6 +2075,12 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
         result->nb[i] = tensor->nb[i];
     }
     result->buffer = buffer;
+
+    // its op params hold process-local pointers, which a client must never supply
+    if (tensor->op == GGML_OP_MOE_CACHE_LOOKUP) {
+        LOG_ERROR("[%s] op %s is not supported over RPC\n", __func__, ggml_op_name(GGML_OP_MOE_CACHE_LOOKUP));
+        return nullptr;
+    }
     result->op = (ggml_op) tensor->op;
     for (uint32_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(int32_t); i++) {
         result->op_params[i] = tensor->op_params[i];
@@ -3063,6 +3122,25 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
     if (dispatcher == nullptr) {
         return false;
     }
+    // downstream of a lookup, send only the op and the layout of its sources (the answer is keyed on just these)
+    ggml_tensor shallow;
+    ggml_tensor shallow_src[GGML_MAX_SRC];
+    std::unordered_set<const ggml_tensor *> seen;
+    if (rpc_reaches_moe_cache_lookup(op, seen)) {
+        shallow = *op;
+        shallow.view_src = nullptr;
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (op->src[j] == nullptr) {
+                continue;
+            }
+            shallow_src[j] = *op->src[j];
+            shallow_src[j].op = GGML_OP_NONE;
+            shallow_src[j].view_src = nullptr;
+            memset(shallow_src[j].src, 0, sizeof(shallow_src[j].src));
+            shallow.src[j] = &shallow_src[j];
+        }
+        op = &shallow;
+    }
     rpc_msg_supports_op_req request = {};
     request.device = ctx->device;
     serialize_op(op, request.tensor, request.srcs, request.view_srcs, dispatcher.get());
@@ -3075,7 +3153,30 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
 
 // called once per graph before scheduling; fetch everything we will need from the server
 static void ggml_backend_rpc_device_graph_preprocess(ggml_backend_dev_t dev, const struct ggml_cgraph * graph) {
+    // the server refuses a MoE cache lookup (its op params are local pointers), so such a graph asks op by op
+    std::unordered_set<const ggml_tensor *> seen;
+    for (int i = 0; i < graph->n_nodes; i++) {
+        if (rpc_reaches_moe_cache_lookup(graph->nodes[i], seen)) {
+            return;
+        }
+    }
     ggml_backend_rpc_device_supports_op_prefetch(dev, graph);
+}
+
+// a MoE cache lookup holds process-local pointers in its op params: neither it nor its consumers (the slots are a
+// view of it, read by MUL_MAT_ID) run on the server
+static bool ggml_backend_rpc_device_supports_op_local(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    if (op->op == GGML_OP_MOE_CACHE_LOOKUP) {
+        return false;
+    }
+    for (int j = 0; j < GGML_MAX_SRC; j++) {
+        for (const ggml_tensor * s = op->src[j]; s != nullptr; s = s->view_src) {
+            if (s->op == GGML_OP_MOE_CACHE_LOOKUP) {
+                return false;
+            }
+        }
+    }
+    return ggml_backend_rpc_device_supports_op(dev, op);
 }
 
 static bool ggml_backend_rpc_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -3124,7 +3225,7 @@ static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
     /* .get_buffer_type      = */ ggml_backend_rpc_device_get_buffer_type,
     /* .get_host_buffer_type = */ NULL,
     /* .buffer_from_host_ptr = */ NULL,
-    /* .supports_op          = */ ggml_backend_rpc_device_supports_op,
+    /* .supports_op          = */ ggml_backend_rpc_device_supports_op_local,
     /* .supports_buft        = */ ggml_backend_rpc_device_supports_buft,
     /* .offload_op           = */ NULL,
     /* .event_new            = */ ggml_backend_rpc_device_event_new,

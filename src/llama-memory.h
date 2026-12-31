@@ -29,6 +29,9 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // KV lending: the SWA cache is not allocated, the one of the memory that this one replaces moves over
+    bool swa_moves = false;
 };
 
 // the tensor contexts and backend buffers of a memory instance
@@ -132,6 +135,16 @@ struct llama_memory_i {
     // getters
     virtual bool get_can_shift() const = 0;
 
+    // [TAG_PREEMPT] True when the sequences draw on one pool of cells, so one sequence's growth takes room from the others. Not pure virtual, so other modules inherit true.
+    virtual bool shares_cells() const { return true; }
+
+    // [TAG_PREEMPT] Cells held by at least one sequence, read from the cells: a shared cell counts once. With n_reclaimable, also
+    // the cells every one of whose sequences is in seq_free. -1 when this memory cannot tell. Not pure virtual, so other modules inherit -1.
+    virtual int32_t n_cells_used(const llama_seq_id * seq_free, size_t n_seq_free, int32_t * n_reclaimable) const {
+        (void) seq_free; (void) n_seq_free; (void) n_reclaimable;
+        return -1;
+    }
+
     //
     // ops
     //
@@ -142,11 +155,37 @@ struct llama_memory_i {
     virtual bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) = 0;
     virtual void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) = 0;
     virtual void seq_keep(llama_seq_id seq_id) = 0;
+
+    // see llama_memory_seq_wipe(); not pure virtual, so a module whose freed data is never read again inherits the plain removal
+    virtual void seq_wipe(llama_seq_id seq_id) { seq_rm(seq_id, -1, -1); }
+
+    // see llama_memory_seq_keep_batch()
+    virtual bool can_keep_batch() const { return false; }
+    virtual bool seq_keep_batch(llama_seq_id /*seq_id*/, const int32_t * /*idxs*/, int32_t /*n_idxs*/) { return false; }
+
     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;
     virtual void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) = 0;
 
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
+
+    // see llama_memory_seq_window_start(); not pure virtual, so modules without a KV window inherit p_end
+    // see llama_memory_window_stats()
+    virtual bool window_stats(llama_memory_window_info & info) const {
+        (void) info;
+        return false;
+    }
+
+    // see llama_memory_window_seqs()
+    virtual uint32_t window_seqs(uint32_t n_want) {
+        (void) n_want;
+        return 0;
+    }
+
+    virtual llama_pos seq_window_start(llama_seq_id seq_id, llama_pos p_end) const {
+        (void) seq_id;
+        return p_end;
+    }
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
