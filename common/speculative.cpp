@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "speculative.h"
 
 #include "common.h"
@@ -3228,6 +3230,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.model                 = params_spec.mparams;
         result.n_gpu_layers          = params_spec.n_gpu_layers;
         result.tensor_buft_overrides = params_spec.tensor_buft_overrides;
+        if (std::any_of(std::begin(params_spec.tensor_split), std::end(params_spec.tensor_split), [](float x) { return x > 0.0f; })) {
+            std::copy(std::begin(params_spec.tensor_split), std::end(params_spec.tensor_split), std::begin(result.tensor_split));
+        }
         // the mapped K/V file is for the target model (and its MTP head)
         result.kv_offload_dir.clear();
 

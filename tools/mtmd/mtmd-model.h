@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "ggml.h"
@@ -11,6 +13,13 @@
 #include <unordered_set>
 #include <cstdint>
 #include <cmath>
+#include <stdexcept>
+#include <string>
+
+// a weight buffer of the projector could not be allocated (out of device memory): mtmd_init_from_file retries on the CPU
+struct mtmd_buffer_alloc_error : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 enum mtmd_modality {
     MTMD_MODALITY_VISION,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // Various helper functions and utilities
 
 #pragma once
@@ -378,6 +380,8 @@ struct common_params_speculative_draft {
     common_cpu_params cpuparams_batch;
 
     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
+
+    float tensor_split[128] = {0}; // split of the draft model over its devices, all 0 = the target's (--fit sets the one it measured)
 
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
 };
