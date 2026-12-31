@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-logits-bsum.h"
 #include "llama-lm-batch-cap.h"
@@ -5412,15 +5414,20 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         auto * res = lm_res[k].get();
         res->reset();
         const int64_t tb0 = ggml_time_us();
+        // the inputs of the members lie in the arena, which is plain host memory. An input that build_inp_embd() gives to the device (picture data
+        // that stays there, embeddings_input_dev) would be read by the device at its host address: the scheduler copies only what is assigned to
+        // the CPU. So the members take their embeddings as host inputs. LLAMA_MOE_LAYER_MAJOR_EMBD_HOST=0: as before
+        static const bool lm_embd_host = getenv("LLAMA_MOE_LAYER_MAJOR_EMBD_HOST") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_EMBD_HOST")) != 0;
         auto build_member = [&]() -> ggml_cgraph * {
+            llm_graph_params gp = graph_params(res, ub, mctx, gtype);
+            if (lm_embd_host) {
+                gp.cparams.embeddings_input_dev = false;
+            }
             if (!sampling.samplers.empty()) {
                 // with a sampler attached no member has outputs, so no member samples
-                llm_graph_params gp = graph_params(res, ub, mctx, gtype);
                 gp.samplers.clear();
-                return model.build_graph(gp);
             }
-            ggml_cgraph * gf = model.build_graph(graph_params(res, ub, mctx, gtype));
-            return gf;
+            return model.build_graph(gp);
         };
         ggml_cgraph * gf = build_member();
         n_small += joins_small(ub);
