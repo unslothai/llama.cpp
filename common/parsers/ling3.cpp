@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "parsers.h"
 
 // Ling 3.0 / Bailing V3 - <role>X</role> sections with tagged tool calls:
@@ -153,8 +155,8 @@ common_chat_params ling3_dialect::init(
                 } else if (types.is_only(common_chat_schema::TYPE_STRING)) {
                     arg_value = arg_string;
                 } else {
-                    // the parser tries the JSON alternative first to type the value
-                    arg_value = p.gbnf(p.atomic(p.tool_arg_json_value(p.schema(p.json(), rule_name + "-schema", doc, *param.schema)) + arg_close) | arg_string,
+                    // the parser tries the JSON alternatives first to type the value
+                    arg_value = p.gbnf(p.atomic(p.tool_arg_json_value(p.json_value_of(types) | p.json_string()) + arg_close) | arg_string,
                                        "ling3-arg-string");
                 }
 
