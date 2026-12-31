@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "arg.h"
 
 #include "build-info.h"
@@ -1729,7 +1731,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_BATCH"));
     add_opt(common_arg(
         {"-ub", "--ubatch-size"}, "N",
-        string_format("physical maximum batch size (default: %d, MoE models without sliding-window attention with --fit: up to n_batch (max 4096) in free memory)", params.n_ubatch),
+        string_format("physical maximum batch size (default: %d, MoE models without sliding-window attention with --fit: up to n_batch (max 2048) in free memory)", params.n_ubatch),
         [](common_params & params, int value) {
             params.n_ubatch     = value;
             params.n_ubatch_set = true;
