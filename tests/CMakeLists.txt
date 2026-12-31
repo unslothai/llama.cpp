@@ -642,6 +642,8 @@ llama_build_and_test(test-moe-prompt-chain.cpp)
 llama_build_and_test(test-moe-experts-at.cpp)
 llama_build_and_test(test-moe-prompt-layer.cpp)
 llama_build_and_test(test-moe-prompt-moved.cpp)
+# these four write files of the same names into the same folder, so two of them must not run at once
+set_tests_properties(test-moe-prompt-chain test-moe-experts-at test-moe-prompt-layer test-moe-prompt-moved PROPERTIES RESOURCE_LOCK test-moe-prompt-chain-files)
 if (NOT WIN32)
     llama_build_and_test(test-moe-prompt-mapped.cpp)
 endif()
