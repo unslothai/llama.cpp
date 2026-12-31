@@ -538,7 +538,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
 
     const int16_t nh = op->src[0]->ne[1];
 
-    snprintf(base, 256, "kernel_lightning_indexer_%s", ggml_type_name(k_type));
+    const bool nax = ggml_metal_qsa_scores_enabled() && nh == 4 && (k_type == GGML_TYPE_F16 || k_type == GGML_TYPE_F32) &&
+        ggml_metal_library_has_function(lib, "kernel_nax_ok");
+
+    snprintf(base, 256, "kernel_lightning_indexer_%s%s", nax ? "nax_" : "", ggml_type_name(k_type));
     snprintf(name, 256, "%s_nh=%d_wc=%d_ga=%d", base, nh, w_const ? 1 : 0, gather ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -552,7 +555,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
         ggml_metal_cv_free(cv);
+
+        if (nax) {
+            GGML_LOG_INFO("%s: the indexer scores run on the matrix units (GGML_METAL_QSA_SCORES)\n", __func__);
+        }
     }
+
+    // keys, queries and simdgroups of a threadgroup
+    res.nr0 = nax ? 32*OP_LIGHTNING_INDEXER_NAX_SG : OP_LIGHTNING_INDEXER_NKPSG*OP_LIGHTNING_INDEXER_NSG;
+    res.nr1 = nax ? 8                              : OP_LIGHTNING_INDEXER_NBPTG;
+    res.nsg = nax ? OP_LIGHTNING_INDEXER_NAX_SG    : OP_LIGHTNING_INDEXER_NSG;
 
     return res;
 }

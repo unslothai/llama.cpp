@@ -175,6 +175,7 @@
 #define OP_LIGHTNING_INDEXER_NKPSG   8
 #define OP_LIGHTNING_INDEXER_NSG     8
 #define OP_LIGHTNING_INDEXER_NBPTG   8
+#define OP_LIGHTNING_INDEXER_NAX_SG  4 // simdgroups per threadgroup, 32 keys each
 
 #define OP_UNARY_NUM_SCALE      10
 #define OP_UNARY_NUM_FILL       11

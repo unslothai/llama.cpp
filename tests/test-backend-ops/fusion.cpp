@@ -8710,6 +8710,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_qsa_select(100,   32,  1, 0)); // a subset where TOP_K sorts bitonically: not fused
     test_cases.emplace_back(new test_qsa_select(64,    64,  1, 3));
     test_cases.emplace_back(new test_qsa_select(1024,  512, 2, 3));
+    // prompts (GGML_METAL_QSA_SCORES)
+    test_cases.emplace_back(new test_qsa_select(300,   64,  21, 2));
+    test_cases.emplace_back(new test_qsa_select(1000,  512, 33, 3));
+    test_cases.emplace_back(new test_qsa_select(5000,  512, 16, 3));
+    test_cases.emplace_back(new test_qsa_select(20000, 512, 5,  3));
     for (int sig : {SIG_NONE, SIG_HC_ONLY, SIG_GDN_ONLY, SIG_PLAIN_HC_GDN}) {
         test_cases.emplace_back(new test_qsa_select(64,    64,  1, 2, 4, 4, sig));
     }
@@ -8936,4 +8941,8 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_qsa_select(64,   64,  1, 3));
     test_cases.emplace_back(new test_qsa_select(2048, 512, 1, 3));
     test_cases.emplace_back(new test_qsa_select(8192, 512, 1, 3));
+    for (int64_t n_pool : {2048, 8192, 24576}) {
+        test_cases.emplace_back(new test_qsa_select(n_pool, 512, 2048, 0));
+        test_cases.emplace_back(new test_qsa_select(n_pool, 512, 2048, 3));
+    }
 }

@@ -86,6 +86,9 @@ bool ggml_metal_mul_mm_id_map0_supported_ne20(int64_t ne20);
 bool ggml_metal_op_mul_mat_id_tensor_sub(const struct ggml_tensor * op);
 int  ggml_metal_op_mul_mat_id_nax(const struct ggml_tensor * op); // entries per tile, 0: not used
 
+// GGML_METAL_QSA_SCORES=1: LIGHTNING_INDEXER of 4 heads on the matrix units (M5, OS 26.2)
+bool ggml_metal_qsa_scores_enabled(void);
+
 // chunks of tokens that the id map of a grouped mat-mul-id op is built in, 1 = one threadgroup does it all
 int ggml_metal_op_mul_mat_id_map_chunks(const struct ggml_tensor * op);
 
