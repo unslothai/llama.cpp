@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "ggml-backend.h"
@@ -6,7 +8,7 @@
 extern "C" {
 #endif
 
-#define RPC_PROTO_MAJOR_VERSION    11
+#define RPC_PROTO_MAJOR_VERSION    12
 #define RPC_PROTO_MINOR_VERSION    0
 #define RPC_PROTO_PATCH_VERSION    1
 
