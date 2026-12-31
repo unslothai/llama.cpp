@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -2043,11 +2045,12 @@ struct test_hc_prompt_fuse : public test_case {
     const int64_t n_embd;
     const int64_t n_lo;
     const int64_t n_tokens;
+    const int     sig; // test_qwen4exp_sig: some fusions of Metal are only for qwen4exp graphs
     ggml_tensor * hp    = nullptr;
     ggml_tensor * mixed = nullptr;
 
-    test_hc_prompt_fuse(int64_t n_embd = 256, int64_t n_lo = 320, int64_t n_tokens = 64)
-        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens) {}
+    test_hc_prompt_fuse(int64_t n_embd = 256, int64_t n_lo = 320, int64_t n_tokens = 64, int sig = SIG_NONE)
+        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens), sig(sig) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -2055,7 +2058,7 @@ struct test_hc_prompt_fuse : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR3(n_embd, n_lo, n_tokens);
+        return VARS_TO_STR4(n_embd, n_lo, n_tokens, sig);
     }
 
     bool run_whole_graph() override { return true; }
@@ -2063,11 +2066,17 @@ struct test_hc_prompt_fuse : public test_case {
     double max_nmse_err() override { return 5e-4; }
     // Vulkan has no such fusion: its separate kernels sum the 4*n_embd long Q8_0 products in 16-bit floats, a larger distance to the CPU
     double max_nmse_err(ggml_backend_t backend) override {
+        // the CPU rounds the F32 rows to 8 bits, Metal does not: up to 7.5e-4 apart, with and without a fusion
+        if (strncmp(ggml_backend_name(backend), "MTL", 3) == 0) {
+            return 1e-3;
+        }
         return strncmp(ggml_backend_name(backend), "Vulkan", 6) == 0 ? 5e-3 : max_nmse_err();
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         constexpr int64_t hc = 4;
+
+        add_qwen4exp_signature(ctx, sig);
 
         ggml_tensor * blk    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, n_tokens);
         ggml_tensor * res    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  n_embd, hc, n_tokens);
@@ -7344,6 +7353,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_hc_prompt_fuse(256, 320, n_tokens));
     }
     test_cases.emplace_back(new test_hc_prompt_fuse(2048, 320, 512)); // Qwen4-35B-A3B
+    for (int64_t n_tokens : {64, 256, 512, 513}) {
+        test_cases.emplace_back(new test_hc_prompt_fuse(256,  320, n_tokens, SIG_QWEN4EXP));
+        test_cases.emplace_back(new test_hc_prompt_fuse(2048, 320, n_tokens, SIG_QWEN4EXP));
+    }
     // steps: decode and spec-decode verify (GGML_CUDA_HC_STEP_FUSE), 9 tokens leave the mat-vecs, 1024 low rows do not fit next to the inject rows
     for (int64_t n_tokens : {1, 2, 3, 4, 5, 8, 9}) {
         test_cases.emplace_back(new test_hc_prompt_fuse(2048, 256, n_tokens));

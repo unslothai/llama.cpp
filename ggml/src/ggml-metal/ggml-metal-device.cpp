@@ -1683,6 +1683,23 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const bool use_tensor = props_dev->has_tensor && !prec_f32;
 
+    const int nax_nr1 = use_tensor && !bc_inp && props_dev->has_nax ? ggml_metal_op_mul_mat_id_nax(op) : 0;
+
+    if (nax_nr1 > 0) {
+        snprintf(base, 256, "kernel_mul_mm_id_nax_%s_nr%d", ggml_type_name(tsrc0), nax_nr1);
+
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
+        if (!res.pipeline) {
+            res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
+        }
+
+        res.nr0  = 32*OP_MUL_MM_ID_NAX_SG; // the grid is rows of the weights x tiles
+        res.nr1  = nax_nr1;
+        res.smem = 0;
+
+        return res;
+    }
+
     if (use_tensor && !bc_inp && ggml_metal_op_mul_mat_id_tensor_sub(op)) {
         snprintf(base, 256, "kernel_mul_mm_id_tensor_sub_%s", ggml_type_name(tsrc0));
 
