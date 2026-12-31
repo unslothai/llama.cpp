@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-device.h"
 #include "ggml-metal-common.h"
 
@@ -1591,6 +1593,37 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(g
     return res;
 }
 
+// part = "count", "base" or "fill"
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map_part(ggml_metal_library_t lib, const char * part, int ne02, int ne20) {
+    char base[256];
+    char name[256];
+
+    const bool is_base = strcmp(part, "base") == 0;
+
+    if (is_base) {
+        snprintf(base, 256, "kernel_mul_mm_id_map_base");
+    } else {
+        snprintf(base, 256, "kernel_mul_mm_id_map_%s_ne20_%d", part, ne20);
+    }
+    snprintf(name, 256, "%s_ne02=%d", base, ne02);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int32(cv, ne02, FC_MUL_MM + 7);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    // base: entry count + base offset per expert, count and fill: the ids of the tokens of a chunk
+    res.smem = is_base ? 2*(size_t) ne02*sizeof(uint32_t) : (size_t) ne02*ne20*sizeof(uint16_t);
+    res.smem = GGML_PAD(res.smem, 16);
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero(ggml_metal_library_t lib) {
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, "kernel_mul_mm_id_zero");
     if (!res.pipeline) {
@@ -1621,6 +1654,20 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const bool use_tensor = props_dev->has_tensor && !prec_f32;
 
+    if (use_tensor && !bc_inp && ggml_metal_op_mul_mat_id_tensor_sub(op)) {
+        snprintf(base, 256, "kernel_mul_mm_id_tensor_sub_%s", ggml_type_name(tsrc0));
+
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
+        if (!res.pipeline) {
+            res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
+        }
+
+        res.nr1  = 64;
+        res.smem = 16384;
+
+        return res;
+    }
+
     const char * infix = use_tensor ? "_tensor" : "";
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
     snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
@@ -1637,6 +1684,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
         ggml_metal_cv_free(cv);
     }
 
+    res.nr1  = 32;
     res.smem = prec_f32 ? 12288 : 8192;
 
     return res;

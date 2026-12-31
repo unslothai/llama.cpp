@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // helper functions for ggml-metal that are too difficult to implement in Objective-C
 
 #pragma once
@@ -57,6 +59,12 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
 
 // n_expert_used values with an instantiated kernel_mul_mm_id_map0 (kernels/mul_mm.metal)
 bool ggml_metal_mul_mm_id_map0_supported_ne20(int64_t ne20);
+
+// true if the grouped tensor kernel for mat-mul-id op unpacks whole sub-blocks once for tiles of 64 entries
+bool ggml_metal_op_mul_mat_id_tensor_sub(const struct ggml_tensor * op);
+
+// chunks of tokens that the id map of a grouped mat-mul-id op is built in, 1 = one threadgroup does it all
+int ggml_metal_op_mul_mat_id_map_chunks(const struct ggml_tensor * op);
 
 bool ggml_metal_op_mul_mat_use_mma    (const struct ggml_tensor * op);
 bool ggml_metal_op_mul_mat_may_use_mma(const struct ggml_tensor * op); // graph structure only
