@@ -4061,9 +4061,17 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     const int16_t r2 = ne12/ne02;
     const int16_t r3 = ne13/ne03;
 
+    // the small-batch kernels give a matrix with few rows only a few threadgroups, and each one walks the whole row length:
+    // (M5 Max, f32 4608x64: 4 us for one src1 row, 18 us for three)
+    // GGML_METAL_MV_FEW_ROWS=1: up to 5 rows go through the kernel for one row, 2: the row length is split over more threads
+    static const int few_rows = [] { const char * env = getenv("GGML_METAL_MV_FEW_ROWS"); return env ? atoi(env) : 0; }();
+
+    const bool is_few_rows = few_rows != 0 && ne01 <= 256 && ne11 >= 2 && ne11 <= 5 && op->src[1]->type == GGML_TYPE_F32 &&
+        (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);
+
     // first try to use small-batch mat-mv kernels
     // these should be efficient for BS [2, ~8]
-    if (op->src[1]->type == GGML_TYPE_F32 && (ne00%128 == 0) &&
+    if (!(is_few_rows && few_rows == 1) && op->src[1]->type == GGML_TYPE_F32 && (ne00%128 == 0) &&
         (
          (
           (
@@ -4104,7 +4112,11 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
 
         // num threads along row per simdgroup
         int16_t nxpsg = 0;
-        if (ne00 % 256 == 0 && ne11 < 3) {
+        if (is_few_rows && ne00 % 512 == 0) {
+            nxpsg = 32;
+        } else if (is_few_rows && ne00 % 256 == 0) {
+            nxpsg = 16;
+        } else if (ne00 % 256 == 0 && ne11 < 3) {
             nxpsg = 16;
         } else if (ne00 % 128 == 0) {
             nxpsg = 8;

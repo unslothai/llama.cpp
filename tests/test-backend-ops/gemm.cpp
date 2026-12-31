@@ -1271,6 +1271,16 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1001, 1, k, {1, 1}, {1, 1}));
         }
     }
+    // few src1 rows and few weight rows (GGML_METAL_MV_FEW_ROWS)
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (int64_t k : {640, 2304, 4608}) {
+            for (int64_t m : {24, 64, 127}) {
+                for (int64_t n : {2, 3, 5}) {
+                    test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+                }
+            }
+        }
+    }
     // experts of NVFP4 and MXFP4 in long prompts (GGML_METAL_MM_ID_NAX=1 GGML_METAL_MM_ID_NAX_FP4=1)
     for (ggml_type type : {GGML_TYPE_NVFP4, GGML_TYPE_MXFP4}) {
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, 2304, 512, 1152));
