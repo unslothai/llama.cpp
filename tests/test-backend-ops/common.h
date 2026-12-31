@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // This file declares common test helpers.
@@ -324,6 +326,11 @@ struct test_case {
     }
 
     static bool is_htp_backend(ggml_backend_t backend);
+
+    // tensors that the graph of the test may have, sentinels included
+    virtual size_t max_tensors() {
+        return 128;
+    }
 
     virtual double max_nmse_err() {
         return 1e-7;

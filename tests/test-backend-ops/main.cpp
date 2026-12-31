@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "ggml-cpp.h"
 
@@ -363,13 +365,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
 }
 
 static bool test_case_selected(const test_mode mode, const char * op_names_filter, const char * params_filter, const char * test_file_path) {
-    ggml_init_params params = {
-        /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
-        /* .mem_base = */ NULL,
-        /* .no_alloc = */ true,
-    };
-
     for (auto & tc : make_test_cases(mode, params_filter, test_file_path)) {
+        ggml_init_params params = {
+            /* .mem_size = */ ggml_tensor_overhead()*tc->max_tensors() + ggml_graph_overhead(),
+            /* .mem_base = */ NULL,
+            /* .no_alloc = */ true,
+        };
         ggml_context_ptr ctx(ggml_init(params));
         GGML_ASSERT(ctx);
         ggml_context_ptr ctx_weights(tc->use_weight_context() ? ggml_init(params) : nullptr);
