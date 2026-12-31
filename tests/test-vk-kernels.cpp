@@ -4,6 +4,11 @@
 
 #include <fstream>
 
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/wait.h>
+#endif
+
 using namespace ggml_vk_kernels;
 
 static int n_fail = 0;
@@ -267,6 +272,136 @@ static void test_builder() {
     CHECK((seen == std::vector<int>{ 2, 5, 4, 3, 1, 0 }));
 }
 
+#ifdef __linux__
+// the system refuses new threads, as with a full process limit: nothing may throw into the thread that asked. In a child, the
+// limit does not count for root and cannot be raised again for everybody
+static void refuse_threads(bool on) {
+    static rlimit old;
+    if (on) {
+        getrlimit(RLIMIT_NPROC, &old);
+        rlimit none = old;
+        none.rlim_cur = 0;
+        setrlimit(RLIMIT_NPROC, &none);
+    } else {
+        setrlimit(RLIMIT_NPROC, &old);
+    }
+}
+
+static bool threads_are_refused() {
+    try {
+        std::thread([] {}).join();
+    } catch (const std::system_error &) {
+        return true;
+    }
+    return false;
+}
+
+static void in_child(const char * name, const settings & s, void (*f)(const settings &)) {
+    const pid_t pid = fork();
+    if (pid == 0) {
+        n_fail = 0;
+        if (geteuid() == 0 && setuid(65534) != 0) {
+            _exit(77);
+        }
+        try {
+            f(s);
+        } catch (const std::exception & e) {
+            fprintf(stderr, "%s: threw %s\n", name, e.what());
+            n_fail++;
+        }
+        fflush(nullptr);
+        _exit(n_fail ? 1 : 0);
+    }
+    int status = 0;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+        printf("%s: skipped, no other user here\n", name);
+        return;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "%s: FAILED\n", name);
+        n_fail++;
+    }
+}
+
+static void test_no_threads(const settings & s) {
+    // no thread at all: the job is dropped with what it holds, the step that needs the kernel builds it; later jobs run again
+    std::atomic<int> n{0};
+    auto held = std::make_shared<int>(1);
+    unsetenv("GGML_VK_WORKER_FALLBACK");
+    refuse_threads(true);
+    if (!threads_are_refused()) {
+        printf("no threads: skipped, this system does not keep the limit\n");
+        return;
+    }
+    refuse_threads(false);
+    builder b(3);
+    b.begin();
+    refuse_threads(true);
+    for (int i = 0; i < 5; ++i) {
+        b.add(i, 0, [&, held] { n++; });
+    }
+    CHECK(b.n_open() == 0 && held.use_count() == 1 && n == 0);
+    refuse_threads(false);
+    b.add(1, 0, [&, held] { n++; });
+    for (int i = 0; i < 500 && n < 1; ++i) {
+        sleep_ms(10);
+    }
+    CHECK(n == 1);
+    b.end();
+    CHECK(held.use_count() == 1);
+
+    // one thread there, no second one: the jobs wait for the first
+    builder c(3);
+    std::atomic<bool> go{false};
+    n = 0;
+    c.begin();
+    c.add(0, 0, [&] { while (!go) { sleep_ms(1); } n++; });
+    refuse_threads(true);
+    for (int i = 0; i < 5; ++i) {
+        c.add(i, 0, [&] { n++; });
+    }
+    go = true;
+    for (int i = 0; i < 500 && n < 6; ++i) {
+        sleep_ms(10);
+    }
+    CHECK(n == 6);
+    c.end();
+    refuse_threads(false);
+
+    // the shader file: found in memory, written once a thread starts
+    std::vector<uint32_t> w;
+    const auto x = make(100, 1);
+    shader_file f(s, 99, std::chrono::milliseconds(20));
+    f.begin();
+    refuse_threads(true);
+    f.add("x", x);
+    CHECK(f.find("x", w) && w == x && count(s.dir, ".bin") == 0);
+    refuse_threads(false);
+    f.add("y", x);
+    f.end();
+    CHECK(read(s, 99).size() == 2);
+}
+
+static void test_no_threads_as_before(const settings &) {
+    setenv("GGML_VK_WORKER_FALLBACK", "0", 1);
+    builder b(3);
+    b.begin();
+    refuse_threads(true);
+    if (!threads_are_refused()) {
+        return;
+    }
+    bool threw = false;
+    try {
+        b.add(1, 0, [] {});
+    } catch (const std::system_error &) {
+        threw = true;
+    }
+    refuse_threads(false);
+    CHECK(threw);
+}
+#endif
+
 int main() {
     std::error_code ec;
     settings s;
@@ -282,6 +417,14 @@ int main() {
     s.dir += now;
     fs::remove_all(s.dir, ec);
     test_builder();
+#ifdef __linux__
+    s.dir += "-c";
+    fs::create_directories(s.dir, ec);
+    fs::permissions(s.dir, fs::perms::all, ec); // the child may be another user
+    in_child("no threads", s, test_no_threads);
+    in_child("no threads, GGML_VK_WORKER_FALLBACK=0", s, test_no_threads_as_before);
+    fs::remove_all(s.dir, ec);
+#endif
     printf("test-vk-kernels: %s\n", n_fail ? "FAILED" : "OK");
     return n_fail ? 1 : 0;
 }

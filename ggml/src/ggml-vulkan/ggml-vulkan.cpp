@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-fa-hot.h"
 #include "ggml-vulkan-common.h"
 #include <atomic>
@@ -5586,11 +5588,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (has_claimed_task) {
         auto & task = claimed_task;
         const std::string recipe = ggml_vk_shader_recipe(device, task.shader_size, task.shader_data);
-        const auto & shader = ggml_vk_cached_shader(recipe.size(), recipe.data(), device->spirv_opt);
-        if (shader.spirv.empty()) {
-            GGML_ABORT("ggml_vulkan: %s", shader.error.c_str());
+        const vk_compiled_shader * shader = &ggml_vk_cached_shader(recipe.size(), recipe.data(), device->spirv_opt);
+        if (shader->spirv.empty()) {
+            GGML_ABORT("ggml_vulkan: %s", shader->error.c_str());
         }
-        ggml_vk_create_pipeline_func(device, task.pipeline, shader.spirv.size() * sizeof(uint32_t), shader.spirv.data(),
+        ggml_vk_create_pipeline_func(device, task.pipeline, shader->spirv.size() * sizeof(uint32_t), shader->spirv.data(),
                                      task.entrypoint, task.parameter_count, task.wg_denoms,
                                      task.specialization_constants, task.disable_robustness,
                                      task.require_full_subgroups, task.required_subgroup_size);
@@ -5621,11 +5623,11 @@ void ggml_vk_build_pipeline(vk_device & device, vk_pipeline & pipeline) {
     }
     try {
         const std::string recipe = ggml_vk_shader_recipe(device, pipeline->shader_size, pipeline->shader_data);
-        const auto & shader = ggml_vk_cached_shader(recipe.size(), recipe.data(), device->spirv_opt);
-        if (shader.spirv.empty()) {
-            throw std::runtime_error(shader.error);
+        const vk_compiled_shader * shader = &ggml_vk_cached_shader(recipe.size(), recipe.data(), device->spirv_opt);
+        if (shader->spirv.empty()) {
+            throw std::runtime_error(shader->error);
         }
-        ggml_vk_create_pipeline_func(device, pipeline, shader.spirv.size() * sizeof(uint32_t), shader.spirv.data(),
+        ggml_vk_create_pipeline_func(device, pipeline, shader->spirv.size() * sizeof(uint32_t), shader->spirv.data(),
                                      pipeline->entrypoint, pipeline->parameter_count, pipeline->wg_denoms,
                                      pipeline->specialization_constants, pipeline->disable_robustness,
                                      pipeline->require_full_subgroups, pipeline->required_subgroup_size);
