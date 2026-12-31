@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "convert.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
@@ -86,7 +88,7 @@ static __global__ void rope_norm(const T *            x,
     // The rope output is viewed as a 1D tensor and offset based on a row index in row_indices.
     if (set_rows_stride != 0) {
         idst = i1 * s1 + i0;
-        idst += row_indices[i2] * set_rows_stride;
+        dst += row_indices[i2] * set_rows_stride; // 64-bit, idst would overflow in a very large KV cache
     }
 
     const auto & store_coaelsced = [&](float x0, float x1) {
@@ -171,7 +173,7 @@ static __global__ void rope_neox(const T *            x,
     // The rope output is viewed as a 1D tensor and offset based on a row index in row_indices.
     if (set_rows_stride != 0) {
         idst = i1 * s1 + i0 / 2;
-        idst += row_indices[i2] * set_rows_stride;
+        dst += row_indices[i2] * set_rows_stride; // 64-bit, idst would overflow in a very large KV cache
     }
 
     if (i0 < n_offs || i0 >= n_offs + n_dims) {
@@ -280,7 +282,7 @@ static __global__ void rope_multi(const T *            x,
     // The rope output is viewed as a 1D tensor and offset based on a row index in row_indices.
     if (set_rows_stride != 0) {
         idst = i1 * s1 + i0 / 2;
-        idst += row_indices[i2] * set_rows_stride;
+        dst += row_indices[i2] * set_rows_stride; // 64-bit, idst would overflow in a very large KV cache
     }
 
     if (i0 < n_offs || i0 >= n_offs + n_dims) {
