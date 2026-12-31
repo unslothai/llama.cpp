@@ -529,6 +529,10 @@ struct server_slot_plan {
 
     // save the slot state to the prompt cache, then load the best match for the task
     bool update_cache = false;
+
+    // the task goes on with more than half of the slot state and the cache has no better start for it, as after an edit of the last message:
+    // the old state is worth a save, but not the place of another chat
+    bool only_free_room = false;
 };
 
 // a busy slot that has, or will have, the start of the prompt of a new task

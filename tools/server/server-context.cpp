@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -3465,6 +3467,13 @@ private:
         }
     }
 
+    // whether the prompt cache takes the state of the slot without giving up another chat, and the RAM of the system has room for it
+    bool prompt_cache_has_free_room(const server_slot & slot) {
+        const size_t size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        return server_host_ram_missing(size_tgt + size_dft) <= 0 && prompt_cache->make_idle_room(slot.prompt, server_prompt_data::size_of(size_tgt, size_dft, 0));
+    }
+
     // call only when the task is sure to launch on the slot
     void update_prompt_cache(server_slot & slot, const server_task & task) {
         SRV_TRC("%s", "updating prompt cache\n");
@@ -5550,7 +5559,7 @@ private:
                     }
 
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
+                    if (plan.update_cache && prompt_cache && (!plan.only_free_room || prompt_cache_has_free_room(*slot))) {
                         update_prompt_cache(*slot, task);
                     } else {
                         // nothing is saved here, but another program can have taken the RAM since the last request
