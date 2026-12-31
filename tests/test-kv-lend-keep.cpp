@@ -30,6 +30,10 @@ int main() {
 
 #include <map>
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 // device memory
 
 static const char * g_keep = getenv("LLAMA_TEST_KEEP") ? getenv("LLAMA_TEST_KEEP") : "1"; // LLAMA_KV_LEND_KEEP of the arms that keep the cache
@@ -1035,7 +1039,7 @@ static void test_kept_graphs(const char * name, llama_model * model, size_t cach
     g_lookup = lookup;
     setenv("LLAMA_MOE_CACHE_DEVICE", lookup == LOOKUP_DEVICE ? "1" : "0", 1);
     const char * env  = getenv("LLAMA_GRAPH_SMALL_CACHE_MOE");
-    const bool   on   = env != nullptr && atoi(env) != 0; // the mock GPU is not a CUDA device: off unless asked for
+    const bool   on   = env == nullptr || atoi(env) != 0; // the mock GPU reports itself as CUDA, where this is on by default
 
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = 4096;
@@ -1158,6 +1162,128 @@ static void test_idle_fill(llama_model * model, size_t cache) {
     expect(bytes > 0 && n_cached > 0 && checked && n_check == n_cached && n_bad == 0, "idle fill: every slot holds its expert");
     unsetenv("LLAMA_MOE_CACHE_WARM");
 }
+
+// the logits rows of a small decode stay on the device, in the compute buffers, until somebody reads them (llama_set_logits_topk). Then the KV
+// grows or gets smaller, which frees these buffers: the rows must be the ones that are read right after the decode. The requests are those of
+// a server: a chat, the KV gets the size for the next one, and only then the last row of the one before is read. Some prompts are cancelled:
+// then the expert routing of their last ubatch is still in these buffers (for the MoE cache) when the KV changes its size.
+// LLAMA_LOGITS_TOPK is read once, so this has a process of its own; freed memory is filled there, so that a read of it shows. With
+// LLAMA_SHARED_LOGITS_PRESERVE=0 only the routing is read there: then the rows are read at once
+static void test_late_logits(llama_model * model, llama_model * assistant, size_t cache, const char * keep) {
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 4096;
+    cp.n_batch         = 192;
+    cp.n_ubatch        = 64;
+    cp.n_threads       = 2;
+    cp.n_threads_batch = 2;
+    cp.kv_unified      = true;
+    cp.swa_full        = false;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.moe_cache_size  = cache;
+    setenv("LLAMA_KV_LEND_KEEP", keep, 1);
+    setenv("LLAMA_KV_LEND_SHRINK", "1", 1);
+    setenv("GGML_SCHED_PREFETCH_EXPERTS", "1", 1); // large ubatches record their routing
+    setenv("GGML_SCHED_PREFETCH_MIN_BATCH", "33", 1);
+    const char * preserve = getenv("LLAMA_SHARED_LOGITS_PRESERVE");
+    const bool   can_wait = preserve == nullptr || atoi(preserve) != 0;
+
+    std::vector<float> rows[3]; // the KV at its full size, a lent one with the rows read at once, and read late
+    size_t n_grow = 0, n_shrink = 0;
+    for (int arm = 0; arm < 3; ++arm) {
+        const bool late = arm == 2 && can_wait;
+        arm == 0 ? unsetenv("LLAMA_KV_LEND") : setenv("LLAMA_KV_LEND", "256", 1);
+        g_log.clear();
+        {
+            llama_context_ptr ctx(llama_init_from_model(model, cp));
+            GGML_ASSERT(ctx != nullptr && llama_set_logits_topk(ctx.get(), 8));
+            llama_context_ptr draft;
+            if (assistant != nullptr) {
+                llama_context_params cp_d = cp;
+                cp_d.moe_cache_size = 0;
+                cp_d.ctx_type       = LLAMA_CONTEXT_TYPE_MTP;
+                cp_d.ctx_other      = ctx.get();
+                draft.reset(llama_init_from_model(assistant, cp_d));
+                GGML_ASSERT(draft != nullptr && llama_set_logits_topk(draft.get(), 8));
+            }
+            llama_batch_ext_ptr drafted(draft ? llama_batch_ext_init(draft.get()) : nullptr);
+            const std::vector<float> h(64, 0.5f);
+            int idx = -1; // of the drafted token
+            const auto read = [&]() {
+                const float * l = llama_get_logits_ith(ctx.get(), 0);
+                GGML_ASSERT(l != nullptr);
+                rows[arm].insert(rows[arm].end(), l, l + 64);
+                if (idx >= 0) {
+                    l = llama_get_logits_ith(draft.get(), idx);
+                    GGML_ASSERT(l != nullptr);
+                    rows[arm].insert(rows[arm].end(), l, l + 64);
+                }
+            };
+            std::mt19937 gen(11);
+            std::vector<float> unused;
+            llama_batch batch = llama_batch_init(cp.n_batch, 0, 1);
+            bool pending = false;
+            for (const auto & [n_prompt, cancelled] : std::vector<std::pair<int, bool>> { { 90, false }, { 700, false }, { 40, false }, { 50, false }, { 2300, true }, { 40, true },
+                    { 60, false }, { 700, false }, { 2300, true }, { 30, false }, { 40, false } }) {
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1));
+                int pos = 0;
+                if (cancelled) { // the prompt before this one, without its end
+                    if (pending) {
+                        read();
+                        pending = false;
+                    }
+                    batch.n_tokens = 0;
+                    for (int i = 0; i < 128; ++i) {
+                        batch_add(batch, (llama_token) (gen() % 64), i);
+                        batch.logits[i] = false;
+                    }
+                    GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+                    GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1));
+                }
+                llama_kv_lend_trim(ctx.get(), n_prompt);
+                llama_kv_lend_prepare(ctx.get(), n_prompt);
+                if (pending) {
+                    read();
+                }
+                while (pos < n_prompt) {
+                    decode(ctx.get(), batch, gen, std::min<int>(n_prompt - pos, cp.n_batch), pos, unused);
+                }
+                for (int i = 0; i < 3; ++i) {
+                    batch.n_tokens = 0;
+                    batch_add(batch, (llama_token) (gen() % 64), pos++);
+                    GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+                }
+                if (draft) {
+                    llama_batch_ext_clear(drafted.get());
+                    const llama_pos p = pos;
+                    idx = llama_batch_ext_add_token(drafted.get(), 0, pos % 64);
+                    GGML_ASSERT(idx >= 0 && llama_batch_ext_set_pos(drafted.get(), idx, &p) && llama_batch_ext_set_output_logits(drafted.get(), idx, true) &&
+                        llama_batch_ext_set_embd_state(drafted.get(), idx, { h.data(), 1, h.size() }) &&
+                        llama_process(draft.get(), LLAMA_PROCESS_TYPE_DECODE, drafted.get()) == 0);
+                }
+                pending = late;
+                if (!late) {
+                    read();
+                }
+            }
+            if (pending) {
+                read();
+            }
+            llama_batch_free(batch);
+        }
+        n_grow   = count(g_log, "KV lend: growth ") - count(g_log, "KV lend: growth failed");
+        n_shrink = count(g_log, "KV lend: shrink ");
+    }
+    printf("late logits, LLAMA_KV_LEND_KEEP=%s%s: %zu of %zu differ, %zu from a full KV, growths %zu, shrinks %zu\n", keep, assistant ? ", with a draft" : "",
+        n_diff(rows[1], rows[2]), rows[1].size(), n_diff(rows[0], rows[1]), n_grow, n_shrink);
+    expect(n_diff(rows[1], rows[2]) == 0, "late logits: the rows that were still on the device are lost");
+    expect(n_diff(rows[0], rows[1]) == 0, "late logits: not the rows of a KV with its full size");
+    expect(n_grow > 1 && (n_shrink > 0 || atoi(keep) == 0), "late logits: the KV did not grow and shrink");
+    unsetenv("GGML_SCHED_PREFETCH_EXPERTS");
+    unsetenv("GGML_SCHED_PREFETCH_MIN_BATCH");
+    unsetenv("LLAMA_KV_LEND");
+    unsetenv("LLAMA_KV_LEND_KEEP");
+    unsetenv("LLAMA_KV_LEND_SHRINK");
+}
 #endif
 
 int main(int argc, char ** argv) {
@@ -1247,8 +1373,30 @@ int main(int argc, char ** argv) {
         test_model(arch.c_str(), model.get(), cache, LOOKUP_DEVICE);
     } else {
         const size_t expert = (64*192 + 96*64)*sizeof(float);
-        const char * only = getenv("LLAMA_TEST_ONLY"); // gemma4, scales, inkling, kept, or idle (alone: LLAMA_MOE_PROMPT_LEND is read once)
+        const char * only = getenv("LLAMA_TEST_ONLY"); // gemma4, scales, inkling, kept, or idle, logits (alone: LLAMA_MOE_PROMPT_LEND, LLAMA_LOGITS_TOPK are read once)
 #ifndef KV_LEND_R15
+        if (only != nullptr && strcmp(only, "logits") == 0) {
+            setenv("LLAMA_LOGITS_TOPK", "1", 1); // the mock is not a CUDA device
+#ifdef __GLIBC__
+            mallopt(M_PERTURB, 0xa5); // freed memory is filled
+#endif
+            ggml_context_ptr stubs;
+            gguf_context_ptr meta = make_gemma4_scaled_meta(stubs, false);
+            llama_model_ptr model(llama_model_init_from_user(meta.get(), fill_deterministic_tensor, nullptr, mp));
+            GGML_ASSERT(model != nullptr);
+            llama_model_params mp_d = mp;
+            mp_d.tensor_buft_overrides = nullptr;
+            llama_model_ptr assistant = gemma4_assistant(mp_d);
+            GGML_ASSERT(assistant != nullptr);
+            for (const lookup_mode lookup : { LOOKUP_HOST, LOOKUP_DEVICE }) {
+                g_lookup = lookup;
+                setenv("LLAMA_MOE_CACHE_DEVICE", lookup == LOOKUP_DEVICE ? "1" : "0", 1);
+                for (const char * keep : { "0", "1", "2" }) {
+                    test_late_logits(model.get(), nullptr,         40*expert, keep);
+                    test_late_logits(model.get(), assistant.get(), 40*expert, keep);
+                }
+            }
+        }
         if (only != nullptr && strcmp(only, "idle") == 0) {
             setenv("LLAMA_MOE_PROMPT_LEND", "1", 1);
             ggml_context_ptr stubs;

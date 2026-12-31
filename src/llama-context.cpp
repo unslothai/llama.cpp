@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-logits-bsum.h"
 #include "llama-lm-batch-cap.h"
@@ -9785,6 +9787,7 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
 
     // pending shifts and copies go into the K/V before the cells are saved
     memory_update(false);
+    compute_bufs_park(true); // while the MoE cache is there: it can be made again without the compute buffers being freed
 
     const size_t kv_old    = kv_lend_dev_bytes(memory.get());
     const size_t cache_old = std::max(moe_cache ? cparams.moe_cache_size : 0, kv_lend.cache_want);
@@ -10087,6 +10090,7 @@ bool llama_context::kv_lend_shrink(uint32_t n_new, uint32_t need) {
     if (kv_lend_extent() > n_new) {
         return false;
     }
+    compute_bufs_park(true); // as in kv_lend_grow
 
     if (kv_lend.cache_want == 0) {
         kv_lend.mem_total = kv_lend_dev_total();
