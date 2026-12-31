@@ -2,6 +2,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
 
 // copies several small host buffers into device tensors with one host-to-device copy and one scatter kernel: the data is
 // packed into a pinned staging buffer during the call, so the host buffers may be overwritten as soon as it returns.

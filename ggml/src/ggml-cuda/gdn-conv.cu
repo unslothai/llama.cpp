@@ -2,6 +2,8 @@
 #include "gdn-conv.cuh"
 #include "graph.cuh"
 #include "unary.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 
 #include <algorithm>
 #include <cstdlib>
