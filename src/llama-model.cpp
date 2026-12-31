@@ -2565,6 +2565,16 @@ static bool llama_draft_head_nemochonk() {
     return on;
 }
 
+// LLAMA_MTP_DRAFT_HEAD_BORROWED=1: the short draft head also for a Qwen4 MTP file without an output matrix, which drafts with the
+// target's (Qwen3.8 Flash-Next). Without it that file drafts with the full head, as before.
+static bool llama_draft_head_borrowed() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_MTP_DRAFT_HEAD_BORROWED");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 // LLAMA_MTP_DRAFT_HEAD_EXTRA=K (default 0: off, at most 4096): see llama-draft-head-extra.h
 static int32_t llama_draft_head_extra_rows() {
     static const int32_t k = [] {
@@ -2658,7 +2668,10 @@ const llama_model::llama_draft_head * llama_model::get_draft_head(const ggml_ten
         // an MTP file of Qwen3.5 / 3.6 / 3.8 without an output matrix (or a NemoChonk one loaded without it) drafts with the target's. The
         // graph asks here for every matrix it multiplies with, so take the one with a row per token: any other would end the search
         if (src == nullptr && w != nullptr && output == nullptr && hparams.n_layer_nextn > 0 && w->ne[1] == (int64_t) vocab.n_tokens() &&
-                (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || (arch == LLM_ARCH_NEMOCHONK && llama_draft_head_nemochonk() &&
+                (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
+                    (arch == LLM_ARCH_QWEN4EXP && llama_draft_head_borrowed() &&
+                    (strcmp(w->name, "output.weight") == 0 || strcmp(w->name, "token_embd.weight") == 0)) ||
+                    (arch == LLM_ARCH_NEMOCHONK && llama_draft_head_nemochonk() &&
                     (strcmp(w->name, "output.weight") == 0 || strcmp(w->name, "output_tgt") == 0)))) {
             src = const_cast<ggml_tensor *>(w);
         }
@@ -3079,7 +3092,7 @@ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_ba
 int32_t llama_model::draft_head_n_outside(const llama_token * tokens, int32_t n_tokens) const {
     ggml_tensor * src = draft_head_source();
     const llama_draft_head * dh = src ? get_draft_head(src) : nullptr;
-    if (src == nullptr && (arch == LLM_ARCH_NEMOCHONK || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE)) {
+    if (src == nullptr && (arch == LLM_ARCH_NEMOCHONK || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP)) {
         // a head built on the target's output.weight (see get_draft_head) has no source of its own here
         std::lock_guard<std::mutex> lock(llama_draft_head_mutex());
         dh = draft_head_done && draft_head.w != nullptr ? &draft_head : nullptr;
