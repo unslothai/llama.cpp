@@ -21,6 +21,7 @@ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& 
         bool integer_dot_product = false;
         bool subgroup_size_control = false;
         bool shader_float8 = false;
+        bool cooperative_matrix = false;
 
         for (const auto& properties : ext_props) {
             if (strcmp("VK_AMD_shader_core_properties", properties.extensionName) == 0) {
@@ -31,6 +32,8 @@ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& 
                 subgroup_size_control = true;
             } else if (strcmp("VK_EXT_shader_float8", properties.extensionName) == 0) {
                 shader_float8 = true;
+            } else if (strcmp("VK_KHR_cooperative_matrix", properties.extensionName) == 0) {
+                cooperative_matrix = true;
             }
         }
 
@@ -62,7 +65,9 @@ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& 
             if (shader_core_props_amd.wavefrontsPerSimd == 20) {
                 return vk_device_architecture::AMD_RDNA1;
             }
-            if (shader_float8) {
+            // Older drivers have coopmat but not VK_EXT_shader_float8 (AMD proprietary 2.0.342). Taking RDNA4 for RDNA3 there
+            // reads int8 coopmat results in the wrong element order. Device IDs of Navi 48 and Navi 44: 0x7550-0x759F.
+            if (shader_float8 || (cooperative_matrix && props.deviceID >= 0x7550 && props.deviceID <= 0x759F)) {
                 return vk_device_architecture::AMD_RDNA4;
             }
             if (integer_dot_product && integer_dot_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated) {
