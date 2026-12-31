@@ -2,7 +2,7 @@ find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
 
-# llama_decode and llama_batch_init are marked as deprecated since b13749: a warning, not an error with LLAMA_FATAL_WARNINGS=ON
+# llama_decode and llama_batch_init are marked as deprecated (ggml-org #32306): a warning, not an error with LLAMA_FATAL_WARNINGS=ON
 if (NOT MSVC)
     add_compile_options(-Wno-error=deprecated-declarations)
 endif()
