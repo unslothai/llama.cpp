@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #ifndef GGML_METAL_IMPL
 #define GGML_METAL_IMPL
 
@@ -713,6 +715,7 @@ typedef struct {
     uint64_t nb1;
     uint64_t nb2;
     uint64_t nb3;
+    int32_t  silu;
 } ggml_metal_kargs_norm_sigmul;
 
 typedef struct {
@@ -742,6 +745,81 @@ typedef struct {
     uint64_t nbe2;
     uint64_t nbe3;
 } ggml_metal_kargs_qsa_topk;
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+typedef struct {
+    int32_t  n_q;      // q heads (k heads follow, then v heads), 128 channels each
+    int32_t  n_c;      // total conv channels C
+    int32_t  n_t;      // tokens in ubatch (1..8)
+    int32_t  keep;     // 1: store [s0, s1, s2, x_0..x_{n_t-1}] (3 + n_t cols), 0: store final 3 cols
+    int32_t  ne00;
+    int32_t  ne00_t;
+    int32_t  nth;
+    uint64_t nb_h1;    // conv_hist column stride (bytes)
+    uint64_t nb_hd1;   // hist_dst column stride (bytes)
+    uint64_t nb_x1;    // x token stride (bytes)
+    uint64_t nb_w1;    // conv weight channel stride (bytes)
+    uint64_t nb_q1;
+    uint64_t nb_q2;
+    uint64_t nb_k1;
+    uint64_t nb_k2;
+    float    eps_q;
+    float    eps_k;
+    float    scale_q;
+    float    scale_k;
+} ggml_metal_kargs_gdn_conv_replay;
+
+typedef struct {
+    int32_t  h_k;      // q/k heads (v head h reads q/k head h % h_k)
+    int32_t  ne22;     // tokens in ubatch (1..8)
+    int32_t  n_pend;   // pending slot capacity (n_rs_seq + 1)
+    int32_t  n_st;     // pending tokens stored by store_inputs: min(ne22, n_pend)
+    int32_t  keep;     // 1: state_dst receives post-replay state, 0: final state
+    int32_t  ne00;
+    int32_t  ne00_t;
+    int32_t  nsg;      // simdgroups per threadgroup (128 / nr)
+    int32_t  silu;     // 0: sigmoid(z) (qwen4exp), 1: silu(z) (qwen35)
+    float    eps;
+    uint64_t nb_q1;
+    uint64_t nb_q2;
+    uint64_t nb_k1;
+    uint64_t nb_k2;
+    uint64_t nb_v1;
+    uint64_t nb_v2;
+    uint64_t nb_al0;
+    uint64_t nb_al1;
+    uint64_t nb_be0;
+    uint64_t nb_be1;
+    uint64_t nb_pk1;
+    uint64_t nb_pk2;
+    uint64_t nb_pv1;
+    uint64_t nb_pv2;
+    uint64_t nb_pgb1;
+    uint64_t nb_pgb2;
+    uint64_t nb_dpv1;
+    uint64_t nb_dpv2;
+    uint64_t nb_dpg1;
+    uint64_t nb_dpg2;
+    uint64_t nb_dpb1;
+    uint64_t nb_dpb2;
+    uint64_t nb_z1;
+    uint64_t nb_z2;
+    uint64_t nb_o1;
+    uint64_t nb_o2;
+} ggml_metal_kargs_gdn_delta_replay;
+
+typedef struct {
+    int32_t  h_k;
+    int32_t  n_st;
+    uint64_t nb_k1;
+    uint64_t nb_k2;
+    uint64_t nb_dpk1;
+    uint64_t nb_dpk2;
+} ggml_metal_kargs_gdn_spk_store;
+// SPDX-SnippetEnd
 
 typedef struct {
     int32_t  n_q;     // q heads (the k heads follow, then the v heads), 128 channels each
@@ -773,6 +851,7 @@ typedef struct {
     uint64_t nb_z1;
     uint64_t nb_o1;
     float    eps;
+    int32_t  silu;
 } ggml_metal_kargs_gdn_delta_step;
 
 typedef struct {

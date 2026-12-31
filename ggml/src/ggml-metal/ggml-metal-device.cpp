@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-device.h"
 #include "ggml-metal-common.h"
 
@@ -1606,6 +1608,61 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_delta_step(g
 
     return res;
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_conv_replay(ggml_metal_library_t lib) {
+    const char * name = "kernel_gdn_conv_replay_step_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    res.smem = (128 + 32)*sizeof(float);
+
+    return res;
+}
+
+// nr: state rows per simdgroup (128/nr simdgroups per head)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_delta_replay(ggml_metal_library_t lib, int nr) {
+    GGML_ASSERT(nr == 4 || nr == 8 || nr == 16 || nr == 32);
+
+    char base[240];
+    char name[256];
+    snprintf(base, sizeof(base), "kernel_gdn_delta_replay_step_f32_%d", nr);
+    snprintf(name, sizeof(name), "%s_ne20=%d", base, 128);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, 128, FC_GATED_DELTA_NET + 0);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nsg  = 128/nr;
+    res.smem = (8*128 + 16)*sizeof(float); // 8 x 128 attn rows + 8 gate + 8 beta scalars
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_spk_store(ggml_metal_library_t lib) {
+    const char * name = "kernel_gdn_spk_store_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+// SPDX-SnippetEnd
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int ne02, int ne20) {
     char base[256];
