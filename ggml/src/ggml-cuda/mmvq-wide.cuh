@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Mat-vec for 1 to 8 columns on AMD wave32 GPUs with int8 dot products: each lane owns the 32 values of one sub-block, so a wave decodes
 // 1,024 weights per step with one scale per lane and column, where mul_mat_vec_q decodes 256 weights with a scale per 8 values.
 // The dot products are summed as int32 over the 32 values, the reduction order therefore differs from mul_mat_vec_q.

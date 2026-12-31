@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 
 // LLAMA_MOE_CPU_POOL=1 (default off): the misses of the MoE cache that the CPU computes within the graph (--moe-cache-cpu-share) run on

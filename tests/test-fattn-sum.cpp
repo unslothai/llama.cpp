@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // GGML_OP_FLASH_ATTN_EXT against an fp64 reference over 32768 KV cells with a broad softmax.
 // The weights are small and similar and the values have a non-zero mean, so the value sum gets large next to its summands:
 // a kernel which sums all KV cells in fp16 returns results that are too small.

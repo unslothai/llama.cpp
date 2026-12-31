@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // The one-bit-per-cell selection mask (ggml_top_k_mask_bits) against the fp16 mask (ggml_top_k_mask) in flash attention: same picks,
 // same K/V. Where both run the same kernel (up to 8,192 cells without GGML_HIP_FA_256_GROUP=1) the outputs must be equal bit for bit, else
 // each is compared with a sum in double precision and the bit mask may not be the less exact one. No ROCm device: skipped.

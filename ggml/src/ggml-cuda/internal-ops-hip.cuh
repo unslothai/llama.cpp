@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 
 // HIP form of the ops of the MoE expert cache that touch host memory (see internal-ops.cu), only with GGML_HIP_CPU_EXPERTS=1.

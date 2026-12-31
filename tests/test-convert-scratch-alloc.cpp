@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // CUDA runs MUL_MATs on one src1 together at the first of them, so it writes the outputs of the later ones early. A fused
 // RMS_NORM + MUL also writes its rows as q8_1 to a scratch buffer, which no node has as a src. When a norm lies between two such
 // MUL_MATs and its scratch is free again before the second one, the allocator can give the second output the memory of the scratch:

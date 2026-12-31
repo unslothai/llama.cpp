@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // ROPE + VIEW + SET_ROWS into rows at and past element 2^31 of the destination, as in a very large KV cache
 // needs a GPU with about 9 GiB of free memory, other devices are skipped
 

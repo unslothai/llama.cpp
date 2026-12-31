@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include "mmvq-wide.h"
 
 #if defined(GGML_USE_HIP)
