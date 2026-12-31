@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -4916,6 +4918,21 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (bool b : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
             true, 16, 8, b, false, true, false));
+    }
+
+    // CUDA lane-packed NVFP4 mat-vec: 16 lanes per row at K = 512..992, 32 lanes from K = 1024, rows not a multiple of the
+    // packed block fall back to the table launch
+    for (int64_t k : {512, 768, 1024, 2048}) {
+        for (int64_t rows : {32, 40, 33}) {
+            for (bool use_id : {false, true}) {
+                for (bool with_lane_scale : {false, true}) {
+                    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 1, rows, k,
+                        use_id, 16, 8, false, true, true, with_lane_scale, {1, 1}));
+                }
+            }
+            test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 1, rows, k,
+                true, 16, 8, false, false, true, false, {1, 1}, true));
+        }
     }
 
     // Gate and up on the SYCL XMX kernels: rows long enough for 2D block loads, a last tile of 8 rows, and
