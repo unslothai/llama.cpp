@@ -137,8 +137,10 @@ static lend_mem * lend_of(ggml_backend_buffer_t buf) {
     return it != g_lend.end() ? &it->second : nullptr;
 }
 
+static size_t g_n_ask_other = 0; // questions about a buffer that cannot lend
 static size_t lend_chunk(ggml_backend_buffer_t buf) {
     const lend_mem * m = lend_of(buf);
+    g_n_ask_other += m == nullptr;
     return m ? m->chunk : 0;
 }
 
@@ -1164,6 +1166,50 @@ static void test_idle_fill(llama_model * model, size_t cache) {
     unsetenv("LLAMA_MOE_CACHE_WARM");
 }
 
+// the last layers of the MoE cache are in the compute buffer, which is another one after a large graph: a prompt loan may only look at the
+// buffer of the cache itself (it read a freed one, a crash in the second part of a long prompt)
+static void test_loan_moved_layers(llama_model * model, size_t cache) {
+    unsetenv("LLAMA_KV_LEND");
+    unsetenv("LLAMA_KV_LEND_KEEP");
+    unsetenv("LLAMA_KV_LEND_KEEP_VERIFY");
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 4096;
+    cp.n_batch         = 192;
+    cp.n_ubatch        = 64;
+    cp.n_threads       = 2;
+    cp.n_threads_batch = 2;
+    cp.kv_unified      = true;
+    cp.swa_full        = false;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.moe_cache_size  = cache;
+    g_log.clear();
+    llama_context_ptr ctx(llama_init_from_model(model, cp));
+    GGML_ASSERT(ctx != nullptr && ctx->moe_cache != nullptr);
+    const bool moved = g_log.find("to the compute buffer, ") != std::string::npos;
+    llama_batch batch = llama_batch_init(cp.n_batch, 0, 1);
+    for (int i = 0; i < 4; ++i) { // small graphs: they give the moved layers their banks
+        batch.n_tokens = 0;
+        batch_add(batch, 3 + i, i);
+        GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+    }
+    llama_batch_free(batch);
+    llama_synchronize(ctx.get());
+    ggml_backend_t backend = nullptr;
+    for (ggml_backend_t b : ctx->backend_ptrs) {
+        if (ggml_backend_get_device(b) == g_mock_dev) {
+            backend = b;
+        }
+    }
+    GGML_ASSERT(backend != nullptr);
+    g_n_ask_other = 0;
+    const size_t lent  = ctx->moe_cache->prompt_lend(backend, ctx->moe_cache->device_size(), 0.95);
+    const size_t other = g_n_ask_other;
+    const bool   back  = ctx->moe_cache->prompt_return();
+    printf("loan beside moved layers: layers moved %d, lent %zu, returned %d, asked about %zu other buffers\n", moved, lent, back, other);
+    expect(moved && lent > 0 && back, "loan beside moved layers: a layer in the compute buffer and a loan");
+    expect(other == 0, "loan beside moved layers: it looked at the compute buffer");
+}
+
 // the logits rows of a small decode stay on the device, in the compute buffers, until somebody reads them (llama_set_logits_topk). Then the KV
 // grows or gets smaller, which frees these buffers: the rows must be the ones that are read right after the decode. The requests are those of
 // a server: a chat, the KV gets the size for the next one, and only then the last row of the one before is read. Some prompts are cancelled:
@@ -1409,6 +1455,7 @@ int main(int argc, char ** argv) {
                 g_lookup = lookup;
                 setenv("LLAMA_MOE_CACHE_DEVICE", lookup == LOOKUP_DEVICE ? "1" : "0", 1);
                 test_idle_fill(model.get(), 40*expert);
+                test_loan_moved_layers(model.get(), 40*expert);
             }
         }
 #endif

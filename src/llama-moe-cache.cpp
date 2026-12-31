@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-ingraph.h"
 #include "llama-moe-prompt-cpu.h"
@@ -2098,7 +2100,8 @@ struct llama_moe_cache::impl {
         std::vector<cand> cands;
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             const group & g = groups[ig];
-            if (g.n_slots == 0 || g.banks.empty() || g.sd.il >= 0 || ggml_backend_get_device(devices[g.id].backend) != dev) {
+            // layers moved to the compute buffer have nothing to lend, and their banks belong to an earlier graph: that buffer may be gone
+            if (g.n_slots == 0 || g.banks.empty() || g.sd.il >= 0 || is_borrowed((int32_t) ig) || ggml_backend_get_device(devices[g.id].backend) != dev) {
                 continue;
             }
             const size_t chunk = lend_chunk(g.banks[0]->buffer);
