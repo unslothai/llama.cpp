@@ -61,7 +61,13 @@ struct server_write_share {
             return last;
         }
         if (last == SERVER_STEP_PROMPT) {
-            t_prompt += dt;
+            // Only the writing steps right after this prompt step pay for it. A prompt can also end here or in a mixed step:
+            // its time must not go to the writing chats of a later request. LLAMA_SERVER_WRITE_ISOLATE=0: as before, it adds up.
+            static const bool isolate = [] {
+                const char * v = getenv("LLAMA_SERVER_WRITE_ISOLATE");
+                return v == nullptr || atoi(v) != 0;
+            }();
+            t_prompt = isolate ? dt : t_prompt + dt;
         } else if (last == SERVER_STEP_WRITE && first) {
             const int64_t t_w = t_write > 0 ? std::min(t_write, dt) : dt/2;
             owed     = std::max<int64_t>(0, t_prompt + dt - t_w)*pct/(100 - pct) - t_w;
