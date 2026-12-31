@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "server-common.h"
@@ -441,7 +443,8 @@ struct server_prompt_cache {
     const std::vector<common_adapter_lora_info> *  next_lora   = nullptr;
 
     // gives at least n_bytes of RAM back if it can: unused buffers first, then the oldest states but `stay`. returns what it gave back
-    size_t release_ram(size_t n_bytes, const server_prompt_cache_state * stay = nullptr);
+    // is_drive: for the log, the drive with the page file is short and not the RAM
+    size_t release_ram(size_t n_bytes, const server_prompt_cache_state * stay = nullptr, bool is_drive = false);
 
     // the newest state, if SERVER_HOST_RAM_MARGIN_CHAT is left with `need` bytes more: without it, two chats in turn on one slot are read again each time.
     // nullptr: no such state or room, or LLAMA_SERVER_RAM_KEEP_CKPT=0
