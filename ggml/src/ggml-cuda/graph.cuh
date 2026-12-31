@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // CUDA graph capture and concurrent stream state, only needed by ggml-cuda.cu and fusion.cu
@@ -131,6 +133,7 @@ struct ggml_cuda_concurrent_event {
     bool                late_done   = false; // in the evaluation that runs
 
     int64_t miss_pass_tokens = 0; // the region runs the second expert pass of this many tokens on its own stream (GGML_CUDA_MOE_MISS_STREAM)
+    bool    query_pad        = false; // attention projections past the block selection (GGML_CUDA_MIXER_STREAM_PAD)
 
     ggml_cuda_concurrent_event() = default;
 
@@ -157,7 +160,8 @@ struct ggml_cuda_concurrent_event {
     , late_node(other.late_node)
     , late_stream(other.late_stream)
     , late_event(other.late_event)
-    , miss_pass_tokens(other.miss_pass_tokens) {
+    , miss_pass_tokens(other.miss_pass_tokens)
+    , query_pad(other.query_pad) {
         other.fork_event = nullptr;
         other.late_event = nullptr;
     }
