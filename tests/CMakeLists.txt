@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -566,6 +568,7 @@ target_include_directories(test-cuda-pool-peers PRIVATE ${PROJECT_SOURCE_DIR}/gg
 
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
+llama_build_and_test(test-moe-expert-block.cpp)
 llama_build_and_test(test-moe-cache-loop-share.cpp)
 llama_build_and_test(test-moe-cache-loop-logits.cpp)
 llama_build_and_test(test-moe-prompt-by-member.cpp)
