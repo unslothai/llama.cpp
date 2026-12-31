@@ -28,6 +28,11 @@
 #    define MMQP_TMA
 #endif
 
+// Not on Windows: the descriptor is a kernel argument on a 128-byte boundary (CUDA 13.3), which Microsoft's compiler refuses (C2719).
+#ifdef _MSC_VER
+#    undef MMQP_TMA
+#endif
+
 namespace mmqp {
 
 static constexpr int XB = 34;   // bytes of a block_q8_0
