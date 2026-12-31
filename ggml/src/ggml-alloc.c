@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "ggml-backend-impl.h"
 #include "ggml.h"
@@ -584,6 +586,9 @@ struct ggml_gallocr {
 
     uint64_t generation; // incremented whenever a buffer is replaced
 
+    void (*before_realloc)(void * user_data); // see ggml_gallocr_set_before_realloc
+    void * before_realloc_data;
+
     // kept plans, see ggml_gallocr_use_plan
     bool keep_plans;
     bool check_graph;               // GGML_ALLOC_CHECK_GRAPH=0: off
@@ -750,6 +755,20 @@ ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent) {
 
 bool ggml_gallocr_buf_pool_shared(ggml_gallocr_t galloc) {
     return galloc->pool->n_users > 1;
+}
+
+void ggml_gallocr_set_before_realloc(ggml_gallocr_t galloc, void (*fn)(void * user_data), void * user_data) {
+    galloc->before_realloc      = fn;
+    galloc->before_realloc_data = user_data;
+}
+
+bool ggml_gallocr_has_reset(ggml_gallocr_t galloc) {
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        if (galloc->buffers[i] != NULL && ggml_vbuffer_has_reset(galloc->buffers[i])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc) {
@@ -2051,6 +2070,10 @@ static bool ggml_gallocr_reserve_n_impl(
             if (galloc->trace_plans && !no_alloc) {
                 GGML_LOG_INFO("ggml_gallocr: %s compute buffer %.2f -> %.2f MiB for %d nodes\n", ggml_backend_buft_name(galloc->bufts[i]),
                     galloc->buffers[i] ? ggml_vbuffer_size(galloc->buffers[i])/1048576.0 : 0.0, new_size/1048576.0, graph->n_nodes);
+            }
+            if (galloc->before_realloc != NULL && galloc->buffers[i] != NULL) {
+                galloc->before_realloc(galloc->before_realloc_data);
+                galloc->before_realloc = NULL;
             }
             ggml_vbuffer_free(galloc->buffers[i]);
             galloc->buffers[i] = NULL;

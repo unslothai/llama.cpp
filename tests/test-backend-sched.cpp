@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // Test suite for scheduler and backend behavior
 
 // Towards formalized scheduling behavior:
@@ -1341,6 +1343,122 @@ static test_result test_user_input_overwrite_after_async(ggml_backend_t gpu, ggm
     return TEST_OK;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// Tests ggml_backend_sched_set_prepare_ahead: graphs that grow from round to round are allocated and queued while the device still computes, the user
+// writes the inputs again right after each compute. With n_scheds = 2 a second scheduler with a queue of its own shares the compute buffers.
+// The first rounds are smaller than the reserved graph, the last ones larger, so that the buffers are also replaced once under way
+static test_result test_prepare_ahead(ggml_backend_t gpu, ggml_backend_t cpu, int64_t tensor_len, int32_t sleep_us, int n_scheds, bool ahead) {
+    const int    n_rounds   = 24;
+    const size_t graph_size = 64;
+    const int64_t len_max   = tensor_len*n_rounds;
+
+    ggml_backend_dev_t dev = ggml_backend_get_device(gpu);
+    ggml_backend_ptr gpu2(n_scheds > 1 ? ggml_backend_dev_init(dev, nullptr) : nullptr);
+    if (n_scheds > 1 && !gpu2) {
+        return skip("no second queue on %s", ggml_backend_name(gpu));
+    }
+    ggml_backend_buffer_type_t host = ggml_backend_dev_host_buffer_type(dev);
+    ggml_backend_buffer_type_t bufts[2] = { ggml_backend_get_default_buffer_type(gpu), host ? host : ggml_backend_get_default_buffer_type(cpu) };
+    ggml_backend_t backends[2][2] = { { gpu, cpu }, { gpu2.get(), cpu } };
+
+    ggml_init_params params_acc = { 4*ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx_acc(ggml_init(params_acc));
+    ggml_tensor * acc = ggml_new_tensor_1d(ctx_acc.get(), GGML_TYPE_F32, len_max);
+    ggml_backend_buffer_ptr buf_acc(ggml_backend_alloc_ctx_tensors(ctx_acc.get(), gpu));
+    GGML_ASSERT(buf_acc != nullptr);
+    ggml_backend_buffer_clear(buf_acc.get(), 0);
+
+    ggml_backend_sched_ptr scheds[2];
+    scheds[0].reset(ggml_backend_sched_new(backends[0], bufts, 2, graph_size, false, false));
+    if (n_scheds > 1) {
+        scheds[1].reset(ggml_backend_sched_new_child(scheds[0].get(), backends[1], bufts, 2, graph_size, false, false));
+    }
+
+    // a graph is gone when the next one is built, as in a program
+    std::vector<ggml_context_ptr> ctxs;
+    struct round { ggml_cgraph * gf; ggml_tensor * in; ggml_tensor * in2; int64_t n; };
+    auto build = [&](int r) {
+        ggml_init_params params = { graph_size*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true };
+        ctxs.clear();
+        ctxs.emplace_back(ggml_init(params));
+        ggml_context * ctx = ctxs.back().get();
+        round res;
+        res.n   = tensor_len*(r + 1);
+        res.in  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, res.n);
+        res.in2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, res.n);
+        ggml_set_input(res.in);
+        ggml_set_input(res.in2);
+        ggml_tensor * view = ggml_view_1d(ctx, acc, res.n, 0);
+        ggml_tensor * cur  = ggml_sleep(ctx, ggml_scale(ctx, view, 1.0f), sleep_us);
+        cur = ggml_add(ctx, cur, res.in);  // read late: an input that is written too early shows
+        cur = ggml_sleep(ctx, cur, sleep_us);
+        cur = ggml_add(ctx, cur, res.in2);
+        res.gf = ggml_new_graph_custom(ctx, graph_size, false);
+        ggml_build_forward_expand(res.gf, ggml_cpy(ctx, cur, view));
+        return res;
+    };
+    round warm = build(n_rounds/2);
+    for (int i = 0; i < ggml_graph_n_nodes(warm.gf); i++) {
+        if (!backend_supports_op(gpu, ggml_graph_node(warm.gf, i))) {
+            return skip("%s does not support %s", ggml_backend_name(gpu), ggml_op_name(ggml_graph_node(warm.gf, i)->op));
+        }
+    }
+    auto assign = [&](ggml_backend_sched_t sched, ggml_backend_t backend, const round & g) {
+        ggml_backend_sched_reset(sched);
+        for (int i = 0; i < ggml_graph_n_nodes(g.gf); i++) {
+            ggml_backend_sched_set_tensor_backend(sched, ggml_graph_node(g.gf, i), backend);
+        }
+    };
+    for (int s = 0; s < n_scheds; s++) {
+        assign(scheds[s].get(), backends[s][0], warm);
+        if (!ggml_backend_sched_reserve(scheds[s].get(), warm.gf)) {
+            return fail("failed to reserve");
+        }
+        ggml_backend_sched_set_prepare_ahead(scheds[s].get(), ahead);
+    }
+
+    std::vector<float> data(len_max);
+    std::vector<double> want(len_max, 0.0);
+    for (int r = 0; r < n_rounds; r++) {
+        const int s = n_scheds > 1 ? (r/2) % 2 : 0;
+        ggml_backend_sched_t sched = scheds[s].get();
+        if (n_scheds > 1) {
+            ggml_backend_sched_follow(sched, scheds[1 - s].get());
+        }
+        round g = build(r);
+        assign(sched, backends[s][0], g);
+        if (!ggml_backend_sched_alloc_graph(sched, g.gf)) {
+            return fail("failed to allocate the graph of round %d", r);
+        }
+        ggml_backend_sched_inputs_wait(sched);
+        std::fill(data.begin(), data.begin() + g.n, (float) (r + 1));
+        ggml_backend_tensor_set(g.in, data.data(), 0, ggml_nbytes(g.in));
+        std::fill(data.begin(), data.begin() + g.n, (float) (100*(r + 1)));
+        ggml_backend_tensor_set(g.in2, data.data(), 0, ggml_nbytes(g.in2));
+        for (int64_t i = 0; i < g.n; i++) {
+            want[i] += 101.0*(r + 1);
+        }
+        if (ggml_backend_sched_graph_compute_async(sched, g.gf) != GGML_STATUS_SUCCESS) {
+            return fail("failed to compute the graph of round %d", r);
+        }
+    }
+    for (int s = 0; s < n_scheds; s++) {
+        ggml_backend_sched_synchronize(scheds[s].get());
+    }
+    ggml_backend_tensor_get(acc, data.data(), 0, ggml_nbytes(acc));
+    for (int64_t i = 0; i < len_max; i++) {
+        if (data[i] != (float) want[i]) {
+            return fail("acc[%" PRId64 "] = %f, expected %f", i, data[i], want[i]);
+        }
+    }
+    return TEST_OK;
+}
+
+// SPDX-SnippetEnd
+
 // Tests Y-shaped scheduling: two parallel lanes merging into 1. Lane A and B, merging into a single split.
 // The lanes join in a final split on backend_a that receives one activation from each of the two backend_b splits.
 static test_result test_y_shaped_graph(const std::vector<ggml_backend_t> & backends, int backend_a, int backend_b, int64_t tensor_len,
@@ -1607,6 +1725,17 @@ int main(int argc, char ** argv) {
                         case_begin("test_user_input_overwrite_after_async %-8s parallel = %d, sleep_us = %5d, tensor_len = %4d",
                                 name_backend, parallel, sleep_us, tensor_len);
                         case_end(test_user_input_overwrite_after_async(backend, cpu, tensor_len, sleep_us, parallel, use_device_host_buft));
+                    }
+                }
+            }
+
+            if (use_device_host_buft) {
+                for (int n_scheds : { 1, 2 }) {
+                    for (int tensor_len : { 256, 65536 }) {
+                        for (bool ahead : { false, true }) {
+                            case_begin("test_prepare_ahead %-8s schedulers = %d, tensor_len = %5d, ahead = %d", name_backend, n_scheds, tensor_len, ahead);
+                            case_end(test_prepare_ahead(backend, cpu, tensor_len, 5000, n_scheds, ahead));
+                        }
                     }
                 }
             }

@@ -1661,6 +1661,7 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
     ggml_backend_sched_set_prefetch_callback(sched.get(), sched_prefetch_mode, this);
+    ggml_backend_sched_set_prepare_ahead(sched.get(), prepare_ahead());
     // with the MoE cache a memory measurement counts the staging (see sched_reserve), the cache sizing leaves room for it
     if (moe_cache && getenv("GGML_SCHED_PREFETCH_HEADROOM_MIB") == nullptr) {
         ggml_backend_sched_set_prefetch_headroom(sched.get(), 0);
@@ -1735,6 +1736,7 @@ void llama_context::sched_select(int kind) {
 
         ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
         ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+        ggml_backend_sched_set_prepare_ahead(sched.get(), prepare_ahead());
 
         for (auto & res : gf_res_prev) {
             res = std::make_unique<llm_graph_result>(graph_max_nodes());
@@ -1985,6 +1987,25 @@ void llama_context::compute_visit_end() {
         gf_res_prev_active = nullptr;
     }
     compute_mtx.unlock();
+}
+
+// LLAMA_PREPARE_AHEAD=1 (default off): the next ubatch is built, planned and queued while the device still computes the last one. Not with the MoE
+// cache, whose uploads and lookups read what the last graph left
+bool llama_context::prepare_ahead() const {
+    static const bool on = [] { const char * e = getenv("LLAMA_PREPARE_AHEAD"); return e != nullptr && atoi(e) != 0; }();
+    return on && !moe_cache && !kv_lend.active && !cparams.pipeline_parallel;
+}
+
+void llama_context::sched_follow_family() {
+    llama_context * root = sched_child ? ctx_parent : this;
+    if (root != this) {
+        ggml_backend_sched_follow(sched.get(), root->sched.get());
+    }
+    for (llama_context * child : root->ctx_children) {
+        if (child != this) {
+            ggml_backend_sched_follow(sched.get(), child->sched.get());
+        }
+    }
 }
 
 void llama_context::sched_sync_family() {
@@ -4063,6 +4084,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (ubatch.has_embd() && cparams.embeddings_input_dev) {
             ggml_backend_sched_synchronize(sched.get());
         }
+        ggml_backend_sched_inputs_wait(sched.get());
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
@@ -4812,6 +4834,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             sched_need_reserve = true;
             return -2;
         }
+    } else if (!sched_need_reserve && sched && prepare_ahead()) {
+        ggml_backend_sched_set_prepare_ahead(sched.get(), true);
+        sched_follow_family();
     } else {
         sched_reserve();
     }
