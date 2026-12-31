@@ -15,6 +15,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // A direct copy leaves pageable memory registered with the driver, which then stops all queues whenever the kernel moves or reclaims those pages.
@@ -111,6 +112,23 @@ struct staged_part {
     size_t size;
 };
 
+static bool staged_host_overlaps(const ggml_cuda_staged_seg * segs, const size_t n_segs) {
+    std::vector<std::pair<const char *, const char *>> ranges;
+    ranges.reserve(n_segs);
+    for (size_t i = 0; i < n_segs; ++i) {
+        if (segs[i].size > 0) {
+            ranges.emplace_back(segs[i].host, segs[i].host + segs[i].size);
+        }
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        if (ranges[i].first < ranges[i - 1].second) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda_staged_seg * segs, const size_t n_segs, const bool many) {
@@ -202,6 +220,9 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
     };
 
     int nth = std::max(1, std::min<int>({ STAGED_MAX_THREADS, (int) std::thread::hardware_concurrency()/2, (int) n_fill/2 }));
+    if (to_host && nth > 1 && staged_host_overlaps(segs, n_segs)) {
+        nth = 1; // the last piece wins, as with the direct copies
+    }
     std::vector<std::thread> threads;
     if (n_fill > 1) {
         try {

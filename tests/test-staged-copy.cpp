@@ -104,6 +104,19 @@ static int run(ggml_backend_t backend, const int seed) {
         }
         check("get_n", ok, pos);
 
+        // reads of the same bytes of the host: the last one wins
+        const size_t n_same = 3*M + 5;
+        ts.assign(12, t[0]);
+        szs.assign(ts.size(), n_same);
+        data.assign(ts.size(), 7);
+        offs.clear();
+        for (size_t i = 0; i < ts.size(); ++i) {
+            offs.push_back(i*5*M);
+        }
+        memset(dst.data(), GUARD, dst.size());
+        ggml_backend_tensor_get_n(ts.data(), dst.data(), offs.data(), szs.data(), data.data(), ts.size());
+        check("get_n to the same place", memcmp(dst.data() + 7, src.data() + offs.back(), n_same) == 0 && dst[6] == GUARD && dst[7 + n_same] == GUARD, n_same);
+
         // and back: pieces that do not overlap, whole or as small as one row of a K/V cell
         for (ggml_tensor * x : t) {
             ggml_backend_tensor_memset(x, 0, 0, cap);
