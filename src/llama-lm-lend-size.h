@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 // the size of the MoE cache prompt loan of a layer-major group (LLAMA_MOE_PROMPT_LEND, llama_context::decode_layer_major), sized
 // from the growth the scheduler measures (LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH, default on; 0 restores the earlier ask).
@@ -34,6 +35,17 @@ static inline size_t llama_lm_member_growth(size_t over, size_t members) {
 static inline size_t llama_lm_topup_ask(size_t over, size_t pending, size_t headroom, size_t free_now, size_t margin) {
     const size_t want = over + pending + headroom;
     return want > free_now ? want - free_now + margin : 0;
+}
+
+// the staging slots, fewer than the `depth` that `pending` was measured with, that leave `headroom` of `free_now` free beside a graph growing the
+// compute buffers by `over`. At least one: when that is not covered either, the check at the allocation refuses the graph again. `depth`: no change helps
+static inline int llama_lm_pipe_depth_fit(int depth, size_t over, size_t pending, size_t headroom, size_t free_now) {
+    if (depth <= 1 || pending == 0) {
+        return depth;
+    }
+    const size_t slot = (pending + depth - 1)/depth; // an arena that exists already makes it too small: fewer slots than needed at worst
+    const size_t left = free_now > over + headroom ? free_now - over - headroom : 0;
+    return (int) std::clamp<size_t>(left/slot, 1, depth - 1);
 }
 
 // whether a refused range gets the second ask at all: the earlier rule asked only up to the merged graph cap
@@ -103,3 +115,36 @@ struct llama_lm_growth_learned {
         return r;
     }
 };
+
+// what the groups of one kind of prompt learned: a prompt decoded in a window (llama_set_prompt_window) and a one-pass prompt keep their
+// own. On a 12 GB plan of Qwen4 the refused graph of 2 ubatches of a 2K prompt gave 777 MiB per member; the 6 members of an 8K prompt
+// need 894 MiB together, and the ask with the shared value was 4224 MiB: groups of 3 and no staging slots (1213 instead of 2018 tok/s)
+struct llama_lm_learned {
+    size_t  pm          = 0;        // growth per member of a refused graph and the position it was measured at
+    int64_t pos         = -1;
+    size_t  refused_min = SIZE_MAX; // smallest refused group and the position up to which it holds
+    int64_t refused_pos = 0;
+    llama_lm_growth_learned growth;
+};
+
+// the ubatches of the group of a prompt with in-call checkpoint cuts at `cuts`: it ends before a remainder too short to join. A remainder
+// that joins is a member too: not counted, the loan was one member short (12 GB plan: 179 instead of 288 MiB left free)
+static inline int llama_lm_cut_members(const std::vector<int64_t> & cuts, int64_t at, int64_t n_all, int64_t n_ubatch, int64_t min_batch, int64_t n_small, int n_join) {
+    int k = 0;
+    for (size_t i = 0; i <= cuts.size(); ++i) {
+        const int64_t end = i < cuts.size() ? cuts[i] : n_all;
+        if (end <= at) {
+            continue;
+        }
+        const int64_t rem = (end - at) % n_ubatch;
+        k += (int) ((end - at)/n_ubatch) + (rem >= min_batch);
+        if (rem > 0 && rem < min_batch) {
+            if (rem <= n_small || n_join-- <= 0) {
+                break;
+            }
+            k++;
+        }
+        at = end;
+    }
+    return k;
+}
