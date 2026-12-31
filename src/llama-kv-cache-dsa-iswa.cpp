@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache-dsa-iswa.h"
 
 #include "llama-impl.h"
@@ -75,6 +77,7 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr);
+    kv_swa->set_swa_full(swa_full);
 }
 
 void llama_kv_cache_dsa_iswa::clear(bool data) {
