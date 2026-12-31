@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common-arch.cuh"
@@ -6,6 +8,7 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "convert.cuh"
+#include "fattn.cuh"
 #include "fattn-skip.h"
 #include "ggml-fa-hot.h"
 #include "cp-async.cuh"
@@ -1412,7 +1415,8 @@ void launch_fattn(
     // n_head_log2 == 0 tells the vec/tile kernels to skip tiles whose mask is all -inf.
     // It is set after m0/m1 and only with max_bias == 0, where get_alibi_slope never reads it;
     // a positive head count never yields 0, so the kernel argument list stays unchanged.
-    // GGML_CUDA_INKLING_MASK_TILES=0 disables the skip.
+    // The full-attention layers read a unified cache that also holds the idle chats of the other slots: the same skip, at any length.
+    // GGML_CUDA_INKLING_MASK_TILES=0 disables the skip, GGML_CUDA_SKIP_IDLE_CELLS=1 (default off) adds the one above 8192 cells.
     if constexpr (DV == 128 && ncols2 == 1 && ncols1 <= 4) {
         static const bool skip = [] {
             const char * e = getenv("GGML_CUDA_INKLING_MASK_TILES");
@@ -1421,11 +1425,12 @@ void launch_fattn(
         if (skip && bias_indexed && !kv_rows && !stream_k && !use_sparse && mask && mask->ne[2] == 1 &&
                 max_bias == 0.0f && logit_softcap == 0.0f && Q->ne[0] == 128 && Q->ne[1] <= 4 &&
                 n_head == 24 && K->ne[2] == 8 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
-                K->ne[1] >= 2048 && K->ne[1] <= 8192 && ggml_cuda_info().device_count == 1) {
+                K->ne[1] >= 2048 && (K->ne[1] <= 8192 || ggml_cuda_fattn_skip_idle_cells()) && ggml_cuda_info().device_count == 1) {
             n_head_log2 = 0;
-            static bool logged = false;
-            if (!logged) {
-                logged = true;
+            static bool logged[2] = {false, false}; // one line for up to 8192 cells, one for more
+            const bool wide = K->ne[1] > 8192;
+            if (!logged[wide]) {
+                logged[wide] = true;
                 GGML_LOG_INFO("%s: Inkling indexed FA empty-tile skip active (n_kv = %d, n_q = %d)\n", __func__, int(K->ne[1]), int(Q->ne[1]));
             }
         }

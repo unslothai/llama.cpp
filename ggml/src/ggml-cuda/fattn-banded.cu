@@ -1380,6 +1380,35 @@ static __global__ void flash_attn_ext_banded_mma_tile_flags(
     }
 }
 
+// the same flags for the causal attention without a mask: a tile is read when a query of the block sees a cell of it by the positions
+// (k_pos, one row per sequence with q_seq). Tiles that hold only empty cells or cells of other chats are skipped.
+static __global__ void flash_attn_ext_banded_mma_tile_flags_pos(
+        const int32_t * __restrict__ k_pos,
+        const int32_t * __restrict__ q_pos,
+        const int32_t * __restrict__ q_seq,
+        uint8_t       * __restrict__ flags,
+        int64_t kpos_s1,
+        int64_t n_q,
+        int64_t n_kv,
+        int bq) {
+    const int64_t kt = blockIdx.x;
+    const int64_t qt = blockIdx.y;
+
+    bool any_visible = false;
+    for (int e = threadIdx.x; e < bq*fattn_banded_mma_bk; e += blockDim.x) {
+        const int64_t iq = qt*bq + e / fattn_banded_mma_bk;
+        const int64_t ik = kt*fattn_banded_mma_bk + e % fattn_banded_mma_bk;
+        if (iq < n_q && ik < n_kv) {
+            const int32_t kp = fattn_banded_kp(k_pos, k_pos, q_seq, kpos_s1, iq)[ik];
+            any_visible |= kp >= 0 && kp <= q_pos[iq];
+        }
+    }
+    any_visible = __syncthreads_or(any_visible);
+    if (threadIdx.x == 0) {
+        flags[qt*gridDim.x + kt] = any_visible ? 1 : 0;
+    }
+}
+
 template<int D, int NW, ggml_type type_kv>
 __launch_bounds__(NW*WARP_SIZE, 1)
 static __global__ void flash_attn_ext_banded_mma(
@@ -1956,6 +1985,19 @@ static void fattn_banded_mma_launch(ggml_backend_cuda_context & ctx, ggml_tensor
         flags.alloc(n_z*n_qt*n_kt);
         flash_attn_ext_banded_mma_tile_flags<<<dim3(n_kt, n_qt, n_z), 256, 0, stream>>>(
             (const char *) m->data, flags.get(), n_q, n_kv, bq, m->ne[2], m->nb[1], m->nb[2], m->nb[3]);
+    } else if (causal && dst->src[7] && q->ne[3] == 1 && n_kt > 1 && ggml_cuda_fattn_skip_idle_cells()) {
+        const ggml_tensor * kp = dst->src[7];
+        flags.alloc(n_qt*n_kt);
+        flash_attn_ext_banded_mma_tile_flags_pos<<<dim3(n_kt, n_qt, 1), 256, 0, stream>>>(
+            (const int32_t *) kp->data, (const int32_t *) dst->src[8]->data,
+            dst->src[9] ? (const int32_t *) dst->src[9]->data : nullptr, flags.get(),
+            kp->ne[1] > 1 ? kp->ne[0] : 0, n_q, n_kv, bq);
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            GGML_LOG_INFO("%s: attention without a mask skips the tiles of empty cells and of other chats (n_kv = %d, n_q = %d)\n",
+                __func__, int(n_kv), int(n_q));
+        }
     }
 
     int occ = 0;
@@ -2011,7 +2053,7 @@ static void fattn_banded_mma_launch(ggml_backend_cuda_context & ctx, ggml_tensor
     const dim3 blocks(n_qt*n_chunks, q->ne[2], q->ne[3]);
 #define LAUNCH_BANDED_MMA_T(DD, NW, T) \
     flash_attn_ext_banded_mma<DD, NW, T><<<blocks, NW*WARP_SIZE, 0, stream>>>( \
-        (const char *) q->data, k_data, v_data, m ? (const char *) m->data : nullptr, m ? flags.get() : nullptr, \
+        (const char *) q->data, k_data, v_data, m ? (const char *) m->data : nullptr, flags.get(), \
         (const char *) rel->data, n_chunks == 1 ? sinks_d : nullptr, (float *) dst->data, part.get(), \
         scale, rel->type, n_q, n_kv, q->ne[2], k->ne[2], n_chunks, tiles_per_chunk, rel_extent, \
         m ? m->ne[2] : 1, m ? m->ne[3] : 1, q->nb[1], q->nb[2], q->nb[3], \

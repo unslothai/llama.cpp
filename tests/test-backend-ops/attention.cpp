@@ -1737,12 +1737,13 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
     const bool mask_row;    // query 0 of each stream sees no key
     const bool causal;      // prefix of 0 per query, -inf after, distance bins
     const int64_t n_kv_max; // sparse hint
+    const bool idle;        // no query sees the middle half of the cells (chats that do not write)
 
     std::vector<int32_t> rows;
     std::vector<int64_t> visible;
 
     std::string vars() override {
-        return VARS_TO_STR14(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal, n_kv_max);
+        return VARS_TO_STR14(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal, n_kv_max) + (idle ? ",idle=1" : "");
     }
 
     double max_nmse_err() override {
@@ -1751,9 +1752,9 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
 
     test_flash_attn_ext_bias_indexed(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 7, int64_t n_stream = 2,
                                      int64_t n_bins = 17, bool kv_rows = false, bool sinks = true, ggml_type type_KV = GGML_TYPE_F16,
-                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false, int64_t n_kv_max = 0)
+                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false, int64_t n_kv_max = 0, bool idle = false)
         : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), kv_rows(kv_rows), sinks(sinks), type_KV(type_KV),
-          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal), n_kv_max(n_kv_max) {}
+          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal), n_kv_max(n_kv_max), idle(idle) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
@@ -1831,7 +1832,7 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
                 for (int64_t s = 0; s < n_stream; ++s) {
                     for (int64_t j = 0; j < nb; ++j) {
                         for (int64_t i = 0; i < kv; ++i) {
-                            const bool masked = (kv_rows && rows[s*kv + i] < 0) || (mask_row && j == 0);
+                            const bool masked = (kv_rows && rows[s*kv + i] < 0) || (mask_row && j == 0) || (idle && i >= kv/4 && i < 3*kv/4);
                             if (causal) {
                                 f[(s*nb + j)*kv + i] = masked || i >= visible[s*nb + j] ? -INFINITY : 0.0f;
                                 continue;
@@ -2295,13 +2296,16 @@ struct test_flash_attn_ext_banded_causal : public test_flash_attn_ext_banded_sin
 // the causal attention without a mask over cell positions (a cache of one sequence: padded spans, decode-banded steps,
 // the reserve graph): a cell is visible iff its position is not -1 and not after the query's. One sequence with a few
 // empty cells, a gap of positions, empty cells after the queries and two cells of later positions
+// idle: the middle half of the cells belongs to chats that do not write (GGML_CUDA_SKIP_IDLE_CELLS=1 skips their tiles)
 struct test_flash_attn_ext_banded_causal_pos : public test_flash_attn_ext_banded_pos {
+    const bool idle;
+
     test_flash_attn_ext_banded_causal_pos(int64_t d, int64_t n_head, int64_t n_head_kv, int64_t n_q, int64_t n_kv, int64_t rel_extent,
-            ggml_type kv_type)
-        : test_flash_attn_ext_banded_pos(d, n_head, n_head_kv, n_q, n_kv, rel_extent, 3, 1, 0, kv_type, GGML_TYPE_F32) {}
+            ggml_type kv_type, bool idle = false)
+        : test_flash_attn_ext_banded_pos(d, n_head, n_head_kv, n_q, n_kv, rel_extent, 3, 1, 0, kv_type, GGML_TYPE_F32), idle(idle) {}
 
     std::string vars() override {
-        return test_flash_attn_ext_banded_pos::vars() + ",causal=1";
+        return test_flash_attn_ext_banded_pos::vars() + ",causal=1" + (idle ? ",idle=1" : "");
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -2337,7 +2341,7 @@ struct test_flash_attn_ext_banded_causal_pos : public test_flash_attn_ext_banded
         std::vector<int32_t> q_pos(n_q);
         auto pos_of = [&](int64_t j) { return int32_t(j + (j >= n_kv/2 ? 9 : 0)); };
         for (int64_t j = 0; j < q0 + n_q; ++j) {
-            if (j % 13 != 7 || j >= q0) {
+            if ((j % 13 != 7 && !(idle && j >= n_kv/4 && j < 3*n_kv/4)) || j >= q0) {
                 k_pos[j] = pos_of(j);
             }
         }
@@ -3539,6 +3543,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 4096, nb, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, false, 512));
     }
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(256, 2, 3, 768, 65, 2, 17));
+    // the heads of Inkling 2 beside idle chats, steps of 1 to 4 tokens skip the masked tiles (above 8192 cells with GGML_CUDA_SKIP_IDLE_CELLS=1)
+    for (int64_t nb : { 1, 3, 4 }) {
+        for (int64_t kv : { 4096, 12288 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, kv, nb, 1, 1025, false, true, GGML_TYPE_F16, 0.0f, false, true, 0, true));
+        }
+    }
     for (int64_t hs : {128, 256}) {
         for (int64_t nb : {1, 7, 65}) {
             test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(hs, 2, 3, 1000, nb, 2, 17));
@@ -3848,6 +3858,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_banded_causal_pos(128, 24, 8, n_q, n_q == 512 ? 2048 : 1000, 1280, kv_type));
         }
         test_cases.emplace_back(new test_flash_attn_ext_banded_causal_pos(64, 8, 2, 17, 700, 64, kv_type));
+        for (int64_t n_q : { 1, 4, 17, 300 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_banded_causal_pos(128, 24, 8, n_q, 12288, 1280, kv_type, true));
+        }
     }
     // K/V the MMA kernel does not read take the split kernel
     for (ggml_type kv_type : { GGML_TYPE_F32, GGML_TYPE_Q5_1 }) {

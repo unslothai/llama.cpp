@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
+#pragma once
+
 #include "common-context.cuh"
 
 #ifdef GGML_USE_HIP
@@ -17,6 +21,16 @@ inline bool ggml_cuda_banded_mma_disabled() {
         return env != nullptr && atoi(env) != 0;
     }();
     return disabled;
+}
+
+// the attention over a unified cache does not read the tiles that hold only empty cells or cells of other chats, with GGML_CUDA_SKIP_IDLE_CELLS=1 (default off).
+// A tile whose cells are all masked adds nothing to the sums, so the results are the same to the bit.
+inline bool ggml_cuda_fattn_skip_idle_cells() {
+    static const bool skip = [] {
+        const char * env = getenv("GGML_CUDA_SKIP_IDLE_CELLS");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return skip;
 }
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst);
