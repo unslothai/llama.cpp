@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -384,6 +386,13 @@ llama_test(test-llama-archs NAME test-generate-state-seq-cp-models LABEL main
 set_tests_properties(test-generate-state-seq-cp-models PROPERTIES FIXTURES_SETUP state-seq-cp-models)
 llama_build_and_test(test-state-seq-cp.cpp LINK llama ARGS "${STATE_SEQ_CP_MODEL_DIR}")
 set_tests_properties(test-state-seq-cp PROPERTIES FIXTURES_REQUIRED state-seq-cp-models)
+
+# LLAMA_QSA_ALLFIT_MAX_TOKENS: the largest step that takes the all-fit graph of qwen4exp
+llama_build(test-qsa-allfit-limit.cpp LINK llama ggml)
+foreach(ALLFIT_MAX "" 0 32 64)
+    llama_test(test-qsa-allfit-limit NAME "test-qsa-allfit-limit-${ALLFIT_MAX}" ARGS "${STATE_SEQ_CP_MODEL_DIR}")
+    set_tests_properties("test-qsa-allfit-limit-${ALLFIT_MAX}" PROPERTIES FIXTURES_REQUIRED state-seq-cp-models ENVIRONMENT "LLAMA_QSA_ALLFIT_MAX_TOKENS=${ALLFIT_MAX}")
+endforeach()
 if (UNIX AND NOT APPLE AND BUILD_SHARED_LIBS)
     # a failed state size query in the server: the test replaces the function of the shared library with its own
     llama_build_and_test(test-server-state-size-zero.cpp ARGS "${STATE_SEQ_CP_MODEL_DIR}")

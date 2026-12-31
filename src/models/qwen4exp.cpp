@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
@@ -970,7 +972,7 @@ static int64_t qsa_new_pool_chunk(int64_t n_new) {
     return std::max<int64_t>(k_min_chunk, (n_new + k_max_chunks - 1) / k_max_chunks);
 }
 
-// LLAMA_QSA_ALLFIT_MAX_TOKENS (default 32 on ROCm, no limit elsewhere; 0: no limit) is the largest ubatch that may take the
+// LLAMA_QSA_ALLFIT_MAX_TOKENS (default 32 on ROCm, 64 on CUDA, no limit elsewhere; 0: no limit) is the largest ubatch that may take the
 // all-fit graph. A prompt keeps the scored graph the context reserved for it: switching graphs at the top-k budget made the
 // scheduler re-reserve, and then re-reserve every later prompt ubatch of growing n_kv (a backend sync and a full re-plan
 // each, about 2 s of an 8K prompt on a 6-core host)
@@ -983,12 +985,20 @@ static uint32_t qsa_allfit_max_tokens(const llama_model & model) {
     if (env >= 0) {
         return env == 0 ? UINT32_MAX : (uint32_t) env;
     }
-    // the default limit is for ROCm only. Elsewhere the re-reserves it avoids cost little (CUDA: neutral on an A100, about 2%
-    // of pp8192 on an L4) and the scored prompt graph rounds differently from the all-fit one, so the greedy text would
-    // change: other backends keep the all-fit graph for every ubatch unless LLAMA_QSA_ALLFIT_MAX_TOKENS is set
+    // CUDA: the all-fit graph sends a mask of n_kv * n_tokens cells to the device. A short prompt or a picture beside a long
+    // chat of another slot made that 0.4 to 1.9 GB, which stay allocated: an RTX 4090 was left with 71 MiB, an RTX 5090 with
+    // 28 MiB. 64 tokens still cover a step of four chats with drafts of 7 tokens each. The scored prompt graph rounds
+    // differently from the all-fit one, so the greedy text can change: the other backends keep the all-fit graph for every ubatch
     for (const auto & d : model.devices) {
-        if (d.dev != nullptr && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(d.dev)), "ROCm") == 0) {
+        if (d.dev == nullptr) {
+            continue;
+        }
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(d.dev));
+        if (strcmp(name, "ROCm") == 0) {
             return 32u;
+        }
+        if (strcmp(name, "CUDA") == 0) {
+            return 64u;
         }
     }
     return UINT32_MAX;
