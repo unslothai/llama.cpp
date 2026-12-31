@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #ifndef GGML_METAL_IMPL
 #define GGML_METAL_IMPL
 
@@ -1231,6 +1233,17 @@ typedef struct {
     uint64_t nb82;
     uint64_t nb83;
 } ggml_metal_kargs_gated_delta_net;
+
+// GGML_METAL_CONV_ROWS: the short convolution of a prompt over token rows
+typedef struct {
+    int32_t  n_ch;
+    int32_t  n_tokens;
+    uint64_t nb_hc; // history: stride of a channel
+    uint64_t nb_ht; // history: stride of a token
+    uint64_t nb_x;  // rows
+    uint64_t nb_w;
+    uint64_t nb_d;
+} ggml_metal_kargs_conv_rows;
 
 typedef struct {
     int32_t  ne00;

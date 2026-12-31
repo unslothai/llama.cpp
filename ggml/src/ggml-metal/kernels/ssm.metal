@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 constant bool FC_ssm_conv_silu [[function_constant(FC_SSM_CONV + 1)]];
@@ -65,6 +67,73 @@ kernel void kernel_ssm_conv_f32_f32_4(
 
     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// GGML_METAL_CONV_ROWS: silu(conv) of 4 taps from rows of channels, a thread takes 4 channels of 16 tokens in a row and keeps the
+// last taps in registers. hist holds the 3 tokens before the first
+kernel void kernel_ssm_conv_rows_silu_f32(
+        constant ggml_metal_kargs_conv_rows & args,
+        device const char * hist,
+        device const char * x,
+        device const char * w,
+        device       char * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort3  ntg [[threads_per_threadgroup]]) {
+    const int c = (tgpig.x*ntg.x + tiitg)*4;
+    if (c >= args.n_ch) {
+        return;
+    }
+
+    float4 tap[4];
+    FOR_UNROLL (short i = 0; i < 4; ++i) {
+        const float4 v = *((device const float4 *) (w + (c + i)*args.nb_w));
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            tap[j][i] = v[j];
+        }
+    }
+
+    const int t0 = tgpig.y*16;
+    const int t1 = min(t0 + 16, args.n_tokens);
+
+    float4 r[3];
+    FOR_UNROLL (short j = 0; j < 3; ++j) {
+        const int t = t0 - 3 + j;
+        if (t >= 0) {
+            r[j] = *((device const float4 *) (x + t*args.nb_x) + c/4);
+        } else {
+            FOR_UNROLL (short i = 0; i < 4; ++i) {
+                r[j][i] = *((device const float *) (hist + (c + i)*args.nb_hc + (t + 3)*args.nb_ht));
+            }
+        }
+    }
+
+    for (int t = t0; t < t1; ++t) {
+        const float4 v = *((device const float4 *) (x + t*args.nb_x) + c/4);
+        const float4 s = r[0]*tap[0] + r[1]*tap[1] + r[2]*tap[2] + v*tap[3];
+
+        *((device float4 *) (dst + t*args.nb_d) + c/4) = s/(1.0f + exp(-s));
+
+        r[0] = r[1];
+        r[1] = r[2];
+        r[2] = v;
+    }
+}
+
+// the last 3 tokens as the history of the next ubatch, [3, n_ch]
+kernel void kernel_ssm_conv_rows_tail_f32(
+        constant ggml_metal_kargs_conv_rows & args,
+        device const char  * x,
+        device       float * dst,
+        uint tpig [[thread_position_in_grid]]) {
+    FOR_UNROLL (short j = 0; j < 3; ++j) {
+        dst[tpig*3 + j] = *((device const float *) (x + (args.n_tokens - 3 + j)*args.nb_x) + tpig);
+    }
+}
+// SPDX-SnippetEnd
 
 constant short FC_ssm_conv_bs   [[function_constant(FC_SSM_CONV + 0)]];
 

@@ -188,6 +188,7 @@ static bool ggml_metal_op_concurrency_add(ggml_metal_op_t ctx, const ggml_tensor
 }
 
 static int ggml_metal_op_hc_tail(ggml_metal_op_t ctx, int idx, int n_fuse);
+static int ggml_metal_op_conv_rows(ggml_metal_op_t ctx, int idx, int n_fuse);
 static int ggml_metal_op_gdn_conv_step(ggml_metal_op_t ctx, int idx, int n_fuse);
 static void ggml_metal_op_concurrency_check_group(ggml_metal_op_t ctx, int idx, int n_fuse);
 static int  ggml_metal_op_qsa_topk(ggml_metal_op_t ctx, int idx, int n_fuse);
@@ -584,6 +585,10 @@ int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_GDN_CONV_STEP) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_gdn_conv_step(ctx, idx, n);
+        }
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_CONV_ROWS) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_conv_rows(ctx, idx, n);
         }
     }
 
@@ -2870,8 +2875,85 @@ int ggml_metal_op_set(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// GGML_METAL_CONV_ROWS: CONCAT + CPY + SSM_CONV + SILU, or CONT + SSM_CONV + SILU
+static int ggml_metal_op_conv_rows(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * src = ctx->node(idx);
+    const ggml_tensor * cv  = ctx->node(idx + n_fuse - 2);
+    const ggml_tensor * si  = ctx->node(idx + n_fuse - 1);
+    const ggml_tensor * w   = cv->src[1];
+
+    const bool has_cell = src->op == GGML_OP_CONCAT;
+
+    // the rows: behind the history in the transposed CONT source, or the second source of the CONCAT
+    const ggml_tensor * xt = has_cell ? src->src[1] : src->src[0];
+
+    ggml_metal_buffer_id bid_h = ggml_metal_get_buffer_id(src->src[0]);
+    ggml_metal_buffer_id bid_x = ggml_metal_get_buffer_id(xt);
+    if (!has_cell) {
+        bid_x.offs += 3*xt->nb[0];
+    }
+
+    ggml_metal_kargs_conv_rows args = {
+        /*.n_ch     =*/ (int32_t) cv->ne[0],
+        /*.n_tokens =*/ (int32_t) cv->ne[1],
+        /*.nb_hc    =*/ src->src[0]->nb[1],
+        /*.nb_ht    =*/ src->src[0]->nb[0],
+        /*.nb_x     =*/ xt->nb[0],
+        /*.nb_w     =*/ w->nb[1],
+        /*.nb_d     =*/ si->nb[1],
+    };
+
+    static const bool logged = [] {
+        GGML_LOG_INFO("ggml_metal: the short convolution reads token rows (GGML_METAL_CONV_ROWS)\n");
+        return true;
+    }();
+    (void) logged;
+
+    ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_by_name(ctx->lib, "kernel_ssm_conv_rows_silu_f32"));
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, bid_h, 1);
+    ggml_metal_encoder_set_buffer  (enc, bid_x, 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),  3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(si), 4);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_ch/4 + 127)/128, (args.n_tokens + 15)/16, 1, 128, 1, 1);
+
+    if (has_cell) {
+        // the cell may be the memory of the history
+        ggml_metal_op_concurrency_reset(ctx);
+
+        ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_by_name(ctx->lib, "kernel_ssm_conv_rows_tail_f32"));
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_x, 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(ctx->node(idx + 1)->src[1]), 2);
+
+        const int nth = 32;
+        GGML_ASSERT(args.n_ch % nth == 0);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, args.n_ch/nth, 1, 1, nth, 1, 1);
+    }
+
+    return n_fuse;
+}
+// SPDX-SnippetEnd
+
 int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    if (op->op == GGML_OP_CONT && ggml_metal_conv_rows_min() > 0 && ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_CONV_ROWS_CONT) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_conv_rows(ctx, idx, n);
+        }
+    }
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;

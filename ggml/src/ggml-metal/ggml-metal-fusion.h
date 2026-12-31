@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // single source of truth for the fusions supported by the Metal backend
 //
 // every fusable subgraph is declared exactly once as a ggml_metal_fusion entry in
@@ -46,6 +48,8 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MUL_MV_SCALE_SILU, // Q8_0 one-row MUL_MAT + SCALE + VIEW + SILU
     GGML_METAL_FUSION_HC_POST_NORM_MUL,  // DSV4_HC_POST (no comb) + RMS_NORM + MUL
     GGML_METAL_FUSION_HC_TAIL_ATTN,      // UNARY (sigmoid) + SCALE making the hc_post weights, then HC_POST_NORM_MUL
+    GGML_METAL_FUSION_CONV_ROWS,         // CONCAT + CPY (conv cache) + SSM_CONV + UNARY (silu) of a prompt
+    GGML_METAL_FUSION_CONV_ROWS_CONT,    // CONT (of the transposed rows) + SSM_CONV + UNARY (silu) of a prompt
     GGML_METAL_FUSION_NORM_MUL_SIGMUL,   // RMS_NORM + MUL + UNARY (sigmoid) + MUL (the gated norm of the linear attention)
     GGML_METAL_FUSION_GDN_CONV_STEP,     // CONCAT + CPY (conv cache) + SSM_CONV + UNARY (silu) + 2 x (RMS_NORM + SCALE): linear-attention conv step, one token
     GGML_METAL_FUSION_GDN_DELTA_STEP,    // ADD + UNARY (softplus) + MUL + UNARY (sigmoid) (gates) + GATED_DELTA_NET + CPY (state cache) + NORM_MUL_SIGMUL: linear-attention delta step, one token

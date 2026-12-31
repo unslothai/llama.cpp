@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-common.h"
 #include "ggml-metal-fusion.h"
 
@@ -5,6 +7,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <vector>
 
@@ -40,6 +43,16 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
     return !ggml_is_transposed(op->src[0]) &&
            !ggml_is_transposed(op->src[1]) &&
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
+}
+
+int64_t ggml_metal_conv_rows_min(void) {
+    static const int64_t n_min = [] {
+        const char * env = getenv("GGML_METAL_CONV_ROWS");
+        const int n = env ? atoi(env) : 0;
+        return (int64_t) (n == 0 ? 0 : n == 1 ? 128 : std::max(n, 32));
+    }();
+
+    return n_min;
 }
 
 bool ggml_metal_mul_mm_id_map0_supported_ne20(int64_t ne20) {
