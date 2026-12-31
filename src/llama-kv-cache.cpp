@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
@@ -4630,6 +4632,15 @@ uint32_t llama_kv_cache_context::get_n_kv_pos_contiguous() const {
         i_pos_contiguous = i_cur;
     }
     return n_pos_contiguous;
+}
+
+uint32_t llama_kv_cache_context::get_n_kv_rows_window(uint32_t n_tokens) const {
+    if (n_tokens > 16 || kv->get_n_swa() == 0) {
+        return 0;
+    }
+
+    // no ubatches: the worst case for the graph reservation, with the list as long as the cache
+    return ubatches.empty() || (int64_t) n_kv_rows < (int64_t) n_kv ? n_kv_rows : 0;
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
