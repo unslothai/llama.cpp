@@ -46,6 +46,11 @@ float op_xielu(float x) {
 }
 #endif
 
+#if !defined(UNARY_MUL_FUSION)
+#define STORE_DEFAULT(idx, v) data_d[get_doffset() + dst_idx(idx)] = FLOAT_TO_D(v)
+#include "store_hook.glsl"
+#endif
+
 void main() {
     uint idx = get_idx();
 
@@ -74,8 +79,7 @@ void main() {
     }
 
     const uint a_idx = get_aoffset() + src0_idx(idx);
-    const uint d_idx = get_doffset() + dst_idx(idx);
 
-    data_d[d_idx] = FLOAT_TO_D(OP(A_TO_FLOAT(data_a[a_idx])));
+    store_result(idx, OP(A_TO_FLOAT(data_a[a_idx])));
 #endif
 }

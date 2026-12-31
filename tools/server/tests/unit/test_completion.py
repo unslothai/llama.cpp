@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import http.client
 import pytest
 import requests
@@ -6,6 +8,8 @@ import random
 
 from openai import OpenAI
 from utils import *
+
+pytestmark = pytest.mark.reuse_server
 
 server = ServerPreset.tinyllama2()
 
@@ -21,6 +25,7 @@ def create_server():
     ("I believe the meaning of life is", 8, "(going|bed)+", 18, 8, False, False),
     ("Write a joke about AI from a very long prompt which will not be truncated", 64, "(princesses|everyone|kids|Anna|forest)+", 46, 64, False, True),
 ])
+@pytest.mark.fresh_server
 def test_completion(prompt: str, n_predict: int, re_content: str, n_prompt: int, n_predicted: int, truncated: bool, return_tokens: bool):
     global server
     server.start()
@@ -46,6 +51,7 @@ def test_completion(prompt: str, n_predict: int, re_content: str, n_prompt: int,
     ("I believe the meaning of life is", 8, "(going|bed)+", 18, 8, False),
     ("Write a joke about AI from a very long prompt which will not be truncated", 64, "(princesses|everyone|kids|Anna|forest)+", 46, 64, False),
 ])
+@pytest.mark.fresh_server
 def test_completion_stream(prompt: str, n_predict: int, re_content: str, n_prompt: int, n_predicted: int, truncated: bool):
     global server
     server.start()
@@ -132,6 +138,7 @@ def test_completion_empty_reverse_prompt():
     assert match_regex("(going|bed)+", res.body["content"])
 
 
+@pytest.mark.fresh_server
 def test_completion_with_openai_library():
     global server
     server.start()
@@ -147,6 +154,7 @@ def test_completion_with_openai_library():
     assert match_regex("(going|bed)+", res.choices[0].text)
 
 
+@pytest.mark.fresh_server
 def test_completion_stream_with_openai_library():
     global server
     server.start()
@@ -388,6 +396,7 @@ def test_completion_with_tokens_input():
     (4, 2), # some slots must be idle
     (4, 6),
 ])
+@pytest.mark.fresh_server
 def test_completion_parallel_slots(n_slots: int, n_requests: int):
     global server
     server.n_slots = n_slots
@@ -443,6 +452,7 @@ def test_completion_parallel_slots(n_slots: int, n_requests: int):
         (256, 4, [90, 90, 40, 75], [True,  True,  True,  True]),
     ],
 )
+@pytest.mark.fresh_server
 def test_completion_unified(n_ctx, n_slots, n_predict_vals, expected_success):
     global server
     server.n_slots = n_slots
@@ -698,6 +708,7 @@ def test_penalize_prompt():
     assert len(tokens) == 32 and len(set(tokens)) == len(tokens)
 
 
+@pytest.mark.fresh_server
 def test_cancel_request():
     global server
     server.n_ctx = 4096
@@ -764,6 +775,7 @@ def test_completion_prompt_cache():
 
 
 # a slot that switched to an unrelated prompt must not restore a context checkpoint of the previous one
+@pytest.mark.fresh_server
 def test_completion_checkpoint_after_unrelated_prompt():
     global server
     server = ServerPreset.tinygemma3()
@@ -801,6 +813,7 @@ def test_completion_checkpoint_after_unrelated_prompt():
 
 
 # a restored context checkpoint must be kept for the next request that shares the same prefix
+@pytest.mark.fresh_server
 def test_completion_checkpoint_kept_after_restore():
     global server
     server = ServerPreset.tinygemma3()
@@ -842,6 +855,7 @@ def test_completion_checkpoint_kept_after_restore():
 
 
 # hybrid model with SWA: a checkpoint or a state right before the new tokens must be reused, even if it is less than n_swa tokens away
+@pytest.mark.fresh_server
 def test_completion_checkpoint_hybrid_swa():
     global server
     server = ServerPreset.tinylfm3omni()
@@ -925,6 +939,7 @@ def completion_cached(prompt: str, id_slot: int | None = None):
     return res.body["timings"]["prompt_n"], res.body["timings"]["cache_n"]
 
 
+@pytest.mark.fresh_server
 def test_prompt_cache_used_when_slot_pinned_by_id_is_empty():
     global server
     prompt_cache_server()
@@ -941,6 +956,7 @@ def test_prompt_cache_used_when_slot_pinned_by_id_is_empty():
     assert n_pinned < n_cold
 
 
+@pytest.mark.fresh_server
 def test_prompt_cache_used_when_slot_holds_a_shorter_prefix():
     global server
     prompt_cache_server()

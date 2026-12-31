@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 #include "ggml-backend-impl.h"
 
 // CONCAT(state, x^T) -> CPY of its last d_conv - 1 columns (the conv state store) -> SSM_CONV -> SILU -> up to two

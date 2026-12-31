@@ -2,6 +2,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
 
 // resident KV window: a device buffer type whose pages live either in VRAM or in pinned host memory behind one
 // virtual address range, so every kernel reads and writes it as ordinary device memory; see kv-resident.cu
