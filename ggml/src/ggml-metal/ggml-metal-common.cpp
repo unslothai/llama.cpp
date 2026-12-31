@@ -379,16 +379,20 @@ bool ggml_metal_op_mul_mat_id_tensor_sub(const struct ggml_tensor * op) {
 
 // the grouped products with the operands in registers: entries of an expert per tile, 0: not used. It needs the matrix units and OS 26.2
 // GGML_METAL_MM_ID_NAX=1: 64 entries, 2: 32 entries, not set or 0: off
+// it is for batches of at least 16 entries per expert on average (512 tokens with 8 of 256 experts), below that the other kernels are faster.
+// -1 and -2 (tests): the same for every batch
 int ggml_metal_op_mul_mat_id_nax(const struct ggml_tensor * op) {
     static const int mode = [] { const char * env = getenv("GGML_METAL_MM_ID_NAX"); return env ? atoi(env) : 0; }();
 
     const enum ggml_type type = op->src[0]->type;
     const enum ggml_prec prec = ggml_prec_get_src(op, 1);
 
-    const bool ok = mode > 0 && op->src[1]->type == GGML_TYPE_F32 && prec != GGML_PREC_F32 && prec != GGML_PREC_BF16 &&
+    const bool large = mode < 0 || op->src[2]->ne[0]*op->src[2]->ne[1] >= 16*op->src[0]->ne[2];
+
+    const bool ok = mode != 0 && large && op->src[1]->type == GGML_TYPE_F32 && prec != GGML_PREC_F32 && prec != GGML_PREC_BF16 &&
         (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) && op->src[0]->ne[1] % 32 == 0;
 
-    return ok ? (mode == 2 ? 32 : 64) : 0;
+    return ok ? (abs(mode) == 2 ? 32 : 64) : 0;
 }
 
 bool ggml_metal_qsa_scores_enabled(void) {
