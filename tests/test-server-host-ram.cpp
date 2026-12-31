@@ -479,6 +479,42 @@ static void register_rocm() {
     ggml_backend_register(&reg);
 }
 
+// chats A, B, then A again: B may only be saved before A is restored if A stays, else A is read again from its start
+static void test_fits_beside(testing & t) {
+    g_drive = {};
+    const size_t MiB = 1024*1024;
+    for (const int64_t left : { (int64_t) (20*MiB), (int64_t) (20*MiB - 1) }) { // next to the margin: room for A and B, one byte less
+        common_state_trim(); // buffers kept from the entries before this would count as room
+        server_prompt_cache cache(0, 0);
+        set_world(cache, 1000 + left, 1000);
+        const auto A = make_prompt(1000, 10);
+        const auto B = make_prompt(5000, 10);
+        t.assert_true("A is saved", cache.alloc(A, 8*MiB, 2*MiB) != nullptr);
+        const bool fits = cache.fits_beside(10*MiB, 0, 10);
+        t.assert_equal("room for B next to A", !guard_on || left == (int64_t) (20*MiB), fits);
+        t.assert_equal("checkpoints are in RAM already", fits, cache.fits_beside(10*MiB, 100*MiB, 10));
+        t.assert_equal("A stays while it is asked", true, has(cache, 1000));
+        cache.alloc(B, 8*MiB, 2*MiB);
+        t.assert_equal("the save of B lets A go exactly when there was no room", fits, has(cache, 1000));
+    }
+    if (drive_on) {
+        for (const int64_t room : { (int64_t) (10*MiB), (int64_t) (10*MiB - 1) }) {
+            server_prompt_cache cache(0, 0);
+            set_world(cache, INT64_MAX/2, 0);
+            g_drive       = {};
+            g_drive.limit = 1024*(int64_t) MiB;
+            g_drive.room  = room;
+            t.assert_equal("room on the drive with the page file", room == (int64_t) (10*MiB), cache.fits_beside(10*MiB, 0, 10));
+            g_drive = {};
+        }
+    }
+    server_prompt_cache cache(1, 0); // 1 MiB
+    set_world(cache, INT64_MAX, 0);
+    t.assert_equal("limit of the cache", true,  cache.fits_beside(MiB/2, MiB/2, 10));
+    t.assert_equal("limit of the cache, one byte more", false, cache.fits_beside(MiB/2, MiB/2 + 1, 10));
+    common_state_trim(); // the next tests count from zero
+}
+
 int main(int argc, char ** argv) {
     const bool rocm = argc > 1 && strcmp(argv[1], "rocm") == 0;
     drive_on = argc > 1 && strcmp(argv[1], "drive") == 0;
@@ -529,6 +565,7 @@ int main(int argc, char ** argv) {
     t.test("refused for RAM", test_refused);
     t.test("pool",              test_pool);
     t.test("drive with the page file", test_drive);
+    t.test("fits beside",       test_fits_beside);
     t.test("replay",            test_replay);
     t.test("replay healthy",    test_replay_healthy);
     return t.summary();
