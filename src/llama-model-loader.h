@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -165,6 +167,10 @@ struct llama_model_loader {
 
     // buffer types of the matmul weights, their scales are placed with them
     std::unordered_map<std::string, ggml_backend_buffer_type_t> matmul_weight_bufts;
+
+    // weights of a type that needs a weight scale whose file has no ".scale" tensor (converted before the scale was
+    // required): llama_model_base::load_tensors gives each of them a scale of 1.0
+    mutable std::set<std::string> default_scale_weights;
 
     // track tensors that had to be moved for debugging:
     size_t n_tensors_moved = 0;
