@@ -10,6 +10,9 @@
 //   --pause N: N products of each type with random pauses of 0 to 200 ms before them, all must have the same bits
 //   --guard 1: each product again with other bytes (0x00, 0xFF) around the weights and the input, all must have the same bits
 //   --extreme 1: weights, scales and input at the ends of their ranges, so that the integer sums and their products with a scale are as large as they can be
+//   --copies N: with --batch, N copies of the weights at different places in memory: the time does not depend on one lucky or unlucky place, and the weights
+//                 come from memory as in writing, not from a cache
+//   --cols A,B,...: other columns for --shapes small
 //   --batch N: N products in one graph, the time is that of one of them (for products that are shorter than the start of a graph)
 
 #include "ggml.h"
@@ -108,9 +111,9 @@ struct product {
         bufs.push_back(b);
     }
 
-    product(ggml_backend_t gpu, const ggml_type type, const shape & s, const bool poke, const int guard, const bool extreme, const int batch) {
+    product(ggml_backend_t gpu, const ggml_type type, const shape & s, const bool poke, const int guard, const bool extreme, const int batch, const int copies = 1) {
         std::mt19937 rng((uint32_t) (s.k*31 + s.rows*7 + s.cols + type*1000003));
-        const ggml_init_params ip = { ggml_tensor_overhead()*(16 + batch) + ggml_graph_overhead(), nullptr, true };
+        const ggml_init_params ip = { ggml_tensor_overhead()*(16 + batch + copies) + ggml_graph_overhead(), nullptr, true };
         cw = ggml_init(ip);
         cg = ggml_init(ip);
         const int64_t ne = std::max(1, s.n_expert);
@@ -139,6 +142,14 @@ struct product {
             }
         }
         ggml_backend_tensor_set(w, wd.data(), 0, wd.size());
+        std::vector<ggml_tensor *> ws = { w };
+        for (int c = 1; c < copies; ++c) {
+            // a hole of 0 to 7 MiB between two copies
+            bufs.push_back(ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(gpu), (size_t) (rng() % 1793 + 1)*4096));
+            ws.push_back(ggml_new_tensor_3d(cw, type, s.k, s.rows, ne));
+            place(gpu, ws.back(), guard);
+            ggml_backend_tensor_set(ws.back(), wd.data(), 0, wd.size());
+        }
         std::vector<float> xd = normal(rng, (size_t) (s.k*s.cols), 1.0f);
         if (extreme) { // every quantized input is 127 or -127: runs of 32 with one sign in even columns, single signs in odd ones
             float sign = 1.0f;
@@ -168,7 +179,8 @@ struct product {
         g   = ggml_new_graph(cg);
         ggml_build_forward_expand(g, dst);
         for (int i = 1; i < batch; ++i) {
-            ggml_build_forward_expand(g, ids ? ggml_mul_mat_id(cg, w, x, ids) : ggml_mul_mat(cg, w, x));
+            ggml_tensor * wi = ws[(size_t) i % ws.size()];
+            ggml_build_forward_expand(g, ids ? ggml_mul_mat_id(cg, wi, x, ids) : ggml_mul_mat(cg, wi, x));
         }
         ga  = ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu));
         ggml_gallocr_alloc_graph(ga, g);
@@ -233,10 +245,12 @@ int main(int argc, char ** argv) {
     const bool guard = arg(argc, argv, "--guard", "0") == "1";
     const bool extreme = arg(argc, argv, "--extreme", "0") == "1";
     const int  batch = std::max(1, atoi(arg(argc, argv, "--batch", "1").c_str()));
+    const int  copies = std::max(1, atoi(arg(argc, argv, "--copies", "1").c_str()));
     std::vector<shape> small;
-    for (const int64_t c : { 1, 2, 3, 4, 5, 8, 12, 16, 17, 24, 32, 48 }) {
-        small.push_back({ 2048, 2048, c, 0 });
-        small.push_back({ 4096, 1024, c, 0 });
+    const std::string cols = arg(argc, argv, "--cols", "1,2,3,4,5,8,12,16,17,24,32,48");
+    for (const char * c = cols.c_str(); *c; c += strcspn(c, ","), c += *c == ',') {
+        small.push_back({ 2048, 2048, atoll(c), 0 });
+        small.push_back({ 4096, 1024, atoll(c), 0 });
     }
     const std::vector<shape> few = {
         { 2048, 12288, 1024, 0 }, { 4096, 2048, 1024, 0 }, { 2048, 512, 1024, 0 }, { 256, 8192, 1024, 0 }, { 15360, 3840, 512, 0 }, { 2304, 384, 512, 0 },
@@ -274,7 +288,7 @@ int main(int argc, char ** argv) {
             if (s.k % ggml_blck_size(type) != 0) {
                 continue;
             }
-            product p(gpu, type, s, poke, -1, extreme, batch);
+            product p(gpu, type, s, poke, -1, extreme, batch, copies);
             const std::vector<float> r = p.compute(gpu);
             std::vector<double> us;
             for (int i = 0; i < reps; ++i) {
