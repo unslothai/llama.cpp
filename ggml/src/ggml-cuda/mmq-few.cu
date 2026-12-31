@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -1154,7 +1156,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q45_K(const char * x
             mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
 #pragma unroll
             for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C.x[v]*ls);
+                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(ggml_cuda_mul24(C.x[v], ls));
                 sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
             }
         }
@@ -1202,7 +1204,7 @@ static __device__ __forceinline__ void mmq_few_wmma_vec_dot_q6_K(const char * x,
             mmq_few_wmma(C_hi, yf.qs[1], b + i0 + 4);
 #pragma unroll
             for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(C_lo.x[v]*sc_lo + C_hi.x[v]*sc_hi);
+                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_D4>(yf, v) * float(ggml_cuda_mul24(C_lo.x[v], sc_lo) + ggml_cuda_mul24(C_hi.x[v], sc_hi));
             }
         }
     }

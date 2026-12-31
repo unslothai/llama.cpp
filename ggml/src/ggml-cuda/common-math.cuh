@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common.cuh"
@@ -28,6 +30,15 @@ struct ggml_cuda_unroll<1> {
         f(0, args...);
     }
 };
+
+// a*b for factors of at most 24 bits including the sign. AMD GPUs need four times as long for the product of two 32 bit integers
+static __device__ __forceinline__ int ggml_cuda_mul24(const int a, const int b) {
+#if defined(GGML_USE_HIP)
+    return __mul24(a, b);
+#else
+    return a*b;
+#endif // defined(GGML_USE_HIP)
+}
 
 static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, int c) {
 #if defined(GGML_USE_HIP)
