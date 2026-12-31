@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-logits-bsum.h"
 #include "llama-lm-batch-cap.h"
@@ -6897,13 +6899,22 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    // a merged graph stages its own copies
+    if (up_dma && lm_merged_active) {
+        up_dma.reset();
+    }
+
     // set here and not where a scheduler is made: a context can have several, and LLAMA_KV_LEND remakes the cache under a scheduler that stays
     if (moe_cache && moe_cache->early_resident()) {
         ggml_backend_sched_set_early_readback_callback(sched.get(), sched_early_readback, this);
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
-    up_dma.reset();
+    // LLAMA_MOE_PROMPT_STAGE_LOOP: kept between the large ubatches of a prompt, as freeing it waits for the card while the host
+    // could build the next graph. The small ubatch at the end of the prompt, or the first decode, frees it
+    if (up_dma && (!up_dma->single || status != GGML_STATUS_SUCCESS || prefetch_n_tokens <= llama_moe_cache::n_small_max)) {
+        up_dma.reset();
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
