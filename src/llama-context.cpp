@@ -4,6 +4,7 @@
 #include "llama-kv-cache-hot.h"
 #include "llama-logits-bsum.h"
 #include "llama-lm-batch-cap.h"
+#include "llama-kv-lend-step.h"
 #include "llama-lm-lend-size.h"
 
 #include "ggml.h"
@@ -10030,9 +10031,7 @@ uint32_t llama_context::kv_lend_step(uint64_t need) const {
     const uint32_t step = llama_kv_lend_step_cells();
     uint64_t n = kv_lend.n_init;
     if (step > 0) {
-        if (n < need) {
-            n = std::max<uint64_t>(n, (need + step/8 + step - 1)/step*step);
-        }
+        n = llama_kv_lend_step_for(need, step, llama_kv_lend_reply_room(step, getenv("LLAMA_KV_LEND_REPLY_ROOM")), n);
     } else {
         while (n < need) {
             n *= 2;
@@ -10060,7 +10059,7 @@ void llama_context::kv_lend_prepare(uint32_t n_tokens) {
         return;
     }
     const uint64_t end = (uint64_t) std::max(kv_lend_used(), kv_lend_extent()) + n_tokens;
-    if (end <= (step > 0 ? 1ull : 2ull)*kv_lend.n_phys) {
+    if (step > 0 ? !llama_kv_lend_grow_first(end, llama_kv_lend_reply_room(step, getenv("LLAMA_KV_LEND_REPLY_ROOM")), kv_lend.n_phys) : end <= 2ull*kv_lend.n_phys) {
         return;
     }
     uint64_t n_new = step > 0 ? end : kv_lend.n_phys;
