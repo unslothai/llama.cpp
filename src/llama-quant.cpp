@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-model-loader.h"
@@ -347,6 +349,10 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("_res_query.weight")    == std::string::npos;
         quantize &= name.find("attn_rel_bias.weight") == std::string::npos;
         quantize &= name.find(".loop_")               == std::string::npos;
+    }
+
+    if (arch == LLM_ARCH_DFLASH) {
+        quantize &= name.find("dspark_fuse.weight") == std::string::npos;
     }
 
     // zaya1: the top-1 router and the grouped conv kernels stay F32
