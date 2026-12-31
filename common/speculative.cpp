@@ -1705,6 +1705,12 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<std::mt19937> draw_rng;
     std::vector<int64_t>      draw_seed; // the seed each generator was last seeded with (-1: reseed)
 
+    // LLAMA_DSPARK_P_CUM: LLAMA_DFLASH2_P_CUM for the markov context head, see draft-chain-cut.h. The block is drafted whole,
+    // the rule sets how many of its tokens the target checks
+    common_draft_chain_cut chain_cut;
+    int32_t                cut_many = 2; // LLAMA_DSPARK_P_CUM_MANY: tokens each while several sequences draft
+    std::vector<uint64_t>  n_cut_len;    // drafts by length
+
     common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
     {
@@ -1751,6 +1757,31 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
+
+        const char * env_cut = getenv("LLAMA_DSPARK_P_CUM");
+        if (chain_cut.parse(env_cut) && !has_markov_context) {
+            chain_cut = {}; // the other heads bring a confidence, see p_min
+        }
+        if (chain_cut.on()) {
+            if (const char * env = getenv("LLAMA_DSPARK_P_CUM_MANY")) {
+                cut_many = std::max(1, atoi(env));
+            }
+            n_cut_len.assign((size_t) this->params.n_max + 1, 0);
+            LOG_WRN("%s: LLAMA_DSPARK_P_CUM=%s: the drafter's chance ends a draft of at most %d tokens (%d each while several sequences draft)\n",
+                    __func__, env_cut, this->params.n_max, std::min(cut_many, this->params.n_max));
+        }
+    }
+
+    ~common_speculative_impl_draft_dspark() override {
+        std::string by_len;
+        uint64_t n = 0;
+        for (size_t i = 0; i < n_cut_len.size(); ++i) {
+            by_len += " " + std::to_string(i) + ":" + std::to_string(n_cut_len[i]);
+            n += n_cut_len[i];
+        }
+        if (n > 0) {
+            LOG_WRN("LLAMA_DSPARK_P_CUM: %" PRIu64 " drafts of one sequence by length:%s\n", n, by_len.c_str());
+        }
     }
 
 protected:
@@ -1884,6 +1915,8 @@ public:
             return;
         }
 
+        const bool many = std::count_if(i_block_beg.begin(), i_block_beg.end(), [](int32_t i) { return i >= 0; }) > 1;
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -1891,7 +1924,17 @@ public:
             auto & dp = dparams[seq_id];
 
             const int32_t beg            = i_block_beg[seq_id];
-            const int32_t n_block_tokens = n_block[seq_id];
+            int32_t       n_block_tokens = n_block[seq_id];
+
+            common_draft_chain_cut cut;
+            if (chain_cut.on()) {
+                if (many) {
+                    n_block_tokens = std::min(n_block_tokens, cut_many + (sample_from_anchor ? 0 : 1));
+                } else if (!(sampled[seq_id] && params.n_min > 1)) {
+                    // a drawn draft below the minimum length is dropped whole: if the rule ended it there, that would depend on its tokens
+                    cut = chain_cut;
+                }
+            }
 
             auto * smpl = smpls[seq_id].get();
 
@@ -1908,6 +1951,11 @@ public:
                     const float * row = draws + (size_t) (beg + i) * n_embd_dec;
                     const int32_t n_cand = (int32_t) row[1];
 
+                    // the candidates are sorted, the first one has the highest probability
+                    if (n_cand < 1 || !cut.next(i - i_draft_beg, row[2 + n_cand])) {
+                        break;
+                    }
+
                     auto & q = dp.result_q->emplace_back();
                     q.reserve(n_cand);
                     for (int32_t k = 0; k < n_cand; ++k) {
@@ -1915,6 +1963,14 @@ public:
                         q.push_back({ (llama_token) row[2 + k], std::log(p), p });
                     }
                     result.push_back((llama_token) row[0]);
+
+                    if (cut.on()) {
+                        const auto it = std::find_if(q.begin(), q.end(), [&](const llama_token_data & c) { return c.id == result.back(); });
+                        cut.took(it != q.end() ? it->p : 0.0f);
+                    }
+                }
+                if (cut.on() && result.size() < n_cut_len.size()) {
+                    n_cut_len[result.size()]++;
                 }
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
@@ -1926,7 +1982,15 @@ public:
                 const float * draws = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
                 for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
-                    result.push_back((llama_token) draws[(size_t) (beg + i) * n_embd_dec]);
+                    const float * row = draws + (size_t) (beg + i) * n_embd_dec; // [token, chance with LLAMA_DSPARK_P_CUM]
+                    if (!cut.next(i - i_draft_beg, cut.on() ? row[1] : 1.0f)) {
+                        break;
+                    }
+                    result.push_back((llama_token) row[0]);
+                    cut.took(cut.on() ? row[1] : 1.0f);
+                }
+                if (cut.on() && result.size() < n_cut_len.size()) {
+                    n_cut_len[result.size()]++;
                 }
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
