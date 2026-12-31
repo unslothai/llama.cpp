@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 #include "llama-memory-hybrid-idx.h"
 
@@ -620,7 +622,7 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     ggml_tensor * tok_embd;
     if (ubatch.token) {
-        tok_embd = ggml_get_rows(ctx0,
+        tok_embd = build_get_rows_scaled(
                 layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd, inp->tokens);
     } else {
         tok_embd = inp->embd;

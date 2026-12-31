@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 #include "llama-kv-resident-dsa.h"
 #include "llama-memory-hybrid-idx.h"
@@ -365,7 +367,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     ggml_set_input(input->tokens);
     ggml_set_input(input->embd);
     input->h = build_inp_embd_state(input.get(), n_embd);
-    auto * e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, input->tokens) : input->embd;
+    auto * e = ubatch.token ? build_get_rows_scaled(model.tok_embd, input->tokens) : input->embd;
     auto * h = input->h;
     res->add_input(std::move(input));
 

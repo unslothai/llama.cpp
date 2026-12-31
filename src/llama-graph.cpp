@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-graph.h"
 
 #include "llama-lookahead.h"
@@ -2557,6 +2559,14 @@ ggml_tensor * llm_graph_context::build_mul_act(ggml_tensor * a, ggml_tensor * b)
     return ggml_mul(ctx0, a, b);
 }
 
+ggml_tensor * llm_graph_context::build_get_rows_scaled(ggml_tensor * w, ggml_tensor * ids) const {
+    ggml_tensor * cur = ggml_get_rows(ctx0, w, ids);
+    if (ggml_tensor * s = get_weight_scale(w)) {
+        cur = ggml_mul(ctx0, cur, s);
+    }
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
@@ -3592,7 +3602,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     const int64_t n_tok_rows = has_mixed ? llm_graph_n_tok_rows(ubatch) : 0;
 
     bool tok_host = host_gather && !has_mixed && n_embd_inp == n_embd && llm_graph_host_rows_supported(tok_embd) &&
-        tok_embd->ne[0] == n_embd && !(hdmd && hdmd->inv.count(tok_embd));
+        tok_embd->ne[0] == n_embd && !(hdmd && hdmd->inv.count(tok_embd)) && get_weight_scale(tok_embd) == nullptr;
     for (const auto & lora : *loras) {
         tok_host = tok_host && lora.first->get_weight(tok_embd) == nullptr;
     }
@@ -3675,6 +3685,11 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // TODO: when lora is active, this is likely going to cause issues similar to https://github.com/ggml-org/llama.cpp/pull/30160
     //       need to add lora tests and refactor the logic to make the lora GET_ROWS go at the front of the graph
     auto build_tok = [&](ggml_tensor * cur, ggml_tensor * ids) {
+        // per-tensor weight scale of the table (e.g. NVFP4 weight_scale_2): GET_ROWS returns the unscaled rows
+        if (ggml_tensor * s = get_weight_scale(tok_embd)) {
+            cur = ggml_mul(ctx0, cur, s);
+        }
+
         // a Hadamard-latent table stores rotated rows: restore the primal basis, h = s * (H z)
         if (hdmd) {
             if (const auto it = hdmd->inv.find(tok_embd); it != hdmd->inv.end()) {

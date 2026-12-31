@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // at most this many output rows per decode keep their logits on the device, see llama_set_logits_topk()
@@ -1334,6 +1336,9 @@ struct llm_graph_context {
     // scale tensor of a weight, nullptr if it has none
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
+
+    // GET_ROWS of an embedding table, times the table's per-tensor weight scale if it has one
+    ggml_tensor * build_get_rows_scaled(ggml_tensor * w, ggml_tensor * ids) const;
 
     // MTP draft logits from the restricted draft head (llama_model::get_draft_head), nullptr if it does not apply
     ggml_tensor * build_draft_head(

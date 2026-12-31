@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 
 float llama_model_deepseek2::get_yarn_attn_factor(const llama_cparams & cparams) const {
@@ -233,7 +235,7 @@ llama_model_deepseek2::graph_mtp::graph_mtp(const llm_graph_params & params) :
                 ? layer.nextn.embed_tokens
                 : model.tok_embd;
 
-        tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
+        tok_embd = build_get_rows_scaled(tok_embd_w, inp->tokens);
     } else {
         tok_embd = inp->embd;
     }

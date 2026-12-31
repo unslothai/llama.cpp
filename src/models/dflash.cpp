@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 
 #include "llama-impl.h"
@@ -587,7 +589,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
     ggml_tensor * inpL = model.dspark_fuse      ? build_inkling2_embd(inp_tokens) :
                          model.dspark_mask_embd ? build_dspark_inp_block(*this, model, inp_tokens) :
-                                                  ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+                                                  build_get_rows_scaled(get_tok_embd(*this, model), inp_tokens);
     if (model.tok_norm && !model.dspark_mask_embd) {
         inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
