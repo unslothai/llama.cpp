@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -611,6 +613,9 @@ llama_build_and_test(test-convert-scratch-alloc.cpp LINK ggml)
 llama_build_and_test(test-fattn-sum.cpp LINK ggml)
 llama_build_and_test(test-qsa-bit-mask.cpp LINK ggml)
 llama_build_and_test(test-qsa-step.cpp LINK ggml)
+if (NOT WIN32) # internal symbols of the library, setenv
+    llama_build_and_test(test-rows-ahead.cpp)
+endif()
 
 llama_build_and_test(test-flash-attn-bias.cpp LINK ggml)
 llama_build_and_test(test-flash-attn-generic-hash.cpp LINK ggml)

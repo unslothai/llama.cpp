@@ -270,7 +270,7 @@ std::unique_ptr<llama_rows_ahead> llama_rows_ahead::create(const llama_model & m
         LLAMA_LOG_WARN("%s: no pinned memory or no events for the rows of '%s'\n", __func__, model.per_layer_tok_embd->name);
         return nullptr;
     }
-    LLAMA_LOG_INFO("%s: the rows of %s'%s' are gathered ahead of the ubatches, %.2f MiB of pinned memory for each (LLAMA_ROWS_AHEAD)\n", __func__,
+    LLAMA_LOG_INFO("%s: the rows of %s'%s' are gathered ahead of the ubatches, %.2f MiB of pinned memory for each, never shared by two chats (LLAMA_ROWS_AHEAD)\n", __func__,
             res->tabs[TOK].t ? "the token embeddings and of " : "", model.per_layer_tok_embd->name, size/1048576.0);
     return res;
 }
@@ -337,8 +337,9 @@ llama_rows_ahead::slot * llama_rows_ahead::acquire(const llama_ubatch & ubatch) 
     if (ubatch.n_tokens < n_min || ubatch.n_tokens > n_ubatch || ubatch.n_seqs_unq != 1 || !ubatch.token || ubatch.is_mixed()) {
         return nullptr;
     }
+    const llama_seq_id seq = ubatch.seq_id[0][0];
     for (auto * s : used) {
-        if (s->pos_used == ubatch.pos[0]) {
+        if (s->pos_used == ubatch.pos[0] && s->seq_used == seq) {
             return s; // another part of the same ubatch
         }
     }
@@ -360,6 +361,7 @@ llama_rows_ahead::slot * llama_rows_ahead::acquire(const llama_ubatch & ubatch) 
     }
     res->pos      = -1; // the rows are used once
     res->pos_used = ubatch.pos[0];
+    res->seq_used = seq;
     used.push_back(res);
     return res;
 }

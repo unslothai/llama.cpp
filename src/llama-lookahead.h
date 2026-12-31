@@ -117,7 +117,8 @@ struct llama_rows_ahead {
         bool                    ev_on = false;
         bool                    busy  = false; // the thread has work for it
         llama_pos               pos   = -1;    // the ubatch the rows were gathered for, -1 = none or used
-        llama_pos               pos_used = -1; // the ubatch of the current graph that reads them
+        llama_pos               pos_used = -1; // the ubatch of the current graph that reads them: its first position ...
+        llama_seq_id            seq_used = -1; // ... and its sequence, two prompts of a group can begin at the same position
         size_t                  n     = 0;     // tokens
         std::vector<int32_t>     ids[N_PARTS]; // what the slot holds
         std::vector<llama_token> tokens;       // the work of the thread, with n_prev tokens before them
