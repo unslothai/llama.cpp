@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "fit.h"
 #include "fit-moe-cache.h"
 #include "fit-loop.h"
@@ -55,6 +57,7 @@ enum common_layer_fraction_t {
 };
 
 static std::string g_fit_refusal; // why the last fit refused the load, empty if it did not
+static bool g_fit_keeps_user_overrides = false; // the fit works around tensor overrides of the user: what they leave short is a warning, not a refusal
 
 // a measurement that throws ends the fit with an error and leaves the params unfitted; common_fit_refuses_load() then stops the
 // load, which would otherwise put the whole model on the device. A measurement error the fit handles (the draft model fits
@@ -902,6 +905,7 @@ static void common_params_fit_impl(
     }
     constexpr int64_t MiB = 1024*1024;
     common_fit_reset_shortfalls();
+    g_fit_keeps_user_overrides = false;
     g_fit_refusal.clear();
     g_fit_extra_split.clear();
     common_fit_impl_guard impl_guard;
@@ -1254,6 +1258,45 @@ static void common_params_fit_impl(
     if (fit_moe_cache && mparams->tensor_buft_overrides) {
         for (const llama_model_tensor_buft_override * tbo = mparams->tensor_buft_overrides; tbo->pattern != nullptr; tbo++) {
             tbo_user.push_back(*tbo);
+        }
+    }
+
+    // without a MoE cache the user overrides (-ot, --cpu-moe, --n-cpu-moe, also with --rpc) are kept as constraints too: an -ot that pins a
+    // tensor used to abort the whole fit, so every layer stayed in device memory; LLAMA_FIT_USER_OVERRIDES=0 restores that abort
+    // --moe-cache-mib auto keeps its own handling (it accepts only a lone --cpu-moe, which is the placement it writes)
+    {
+        const char * env = getenv("LLAMA_FIT_USER_OVERRIDES");
+        const bool keep_user_overrides = nd > 0 && !fit_moe_cache && !moe_cache_auto && (env == nullptr || atoi(env) != 0);
+        if (keep_user_overrides && tbo_user.empty() && mparams->tensor_buft_overrides) {
+            for (const llama_model_tensor_buft_override * tbo = mparams->tensor_buft_overrides; tbo->pattern != nullptr; tbo++) {
+                tbo_user.push_back(*tbo);
+            }
+            if (!tbo_user.empty()) {
+                g_fit_keeps_user_overrides = true;
+                LOG_INF("%s: keeping %zu tensor override(s) set by the user, fitting the rest around them (LLAMA_FIT_USER_OVERRIDES=0 disables)\n",
+                    __func__, tbo_user.size());
+
+                // the fit never moves a tensor the user placed, so weights the user put on a device that cannot hold them are an error here,
+                // not a placement the load would fail on later: measure them with no layers in device memory
+                const int32_t ngl_user = mparams->n_gpu_layers;
+                mparams->n_gpu_layers = 0;
+                const dmds_t dmds_user = common_get_device_memory_data_impl(
+                    paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                mparams->n_gpu_layers = ngl_user;
+                for (size_t id = 0; id < nd; id++) {
+                    const int64_t model_user = int64_t(dmds_user[id].mb.model);
+                    if (model_user > dmds_user[id].free) {
+                        throw common_params_fit_exception("the tensor overrides set by the user put " + std::to_string(model_user/MiB) +
+                            " MiB of weights on " + dev_names[id] + ", more than its " + std::to_string(dmds_user[id].free/MiB) +
+                            " MiB of free memory, abort");
+                    }
+                    if (model_user + margins[id] > dmds_user[id].free) {
+                        LOG_WRN("%s: the tensor overrides set by the user put %" PRId64 " MiB of weights on %s: less than the %" PRId64
+                            " MiB margin of its %" PRId64 " MiB of free memory is left\n",
+                            __func__, model_user/MiB, dev_names[id].c_str(), margins[id]/MiB, dmds_user[id].free/MiB);
+                    }
+                }
+            }
         }
     }
 
@@ -3210,6 +3253,11 @@ void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free,
     const char * env = getenv("LLAMA_FIT_ALLOW_SHORTFALL");
     if (env != nullptr && atoi(env) != 0) {
         LOG_WRN("%s: %s (loading anyway: LLAMA_FIT_ALLOW_SHORTFALL is set)\n", __func__, reason.c_str());
+        return;
+    }
+    if (g_fit_keeps_user_overrides && env == nullptr) {
+        // such a launch loaded before the fit kept the overrides, so it still does (LLAMA_FIT_ALLOW_SHORTFALL=0 refuses it)
+        LOG_WRN("%s: %s (loading anyway: the tensor overrides are set by the user)\n", __func__, reason.c_str());
         return;
     }
     LOG_ERR("%s: the model does not fit at this context size: %s\n", __func__, reason.c_str());
