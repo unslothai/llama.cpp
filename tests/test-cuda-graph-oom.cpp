@@ -24,6 +24,7 @@ static constexpr int N_LAYER = 330; // 5 nodes each, more than 3 chunks of 512 n
 
 static int n_eager    = 0;
 static int n_captured = 0; // after unused graphs were destroyed
+static int n_tried    = 0; // although the device reported too little memory
 
 static void log_cb(ggml_log_level level, const char * text, void *) {
     if (strstr(text, "runs without a capture") != nullptr) {
@@ -31,6 +32,9 @@ static void log_cb(ggml_log_level level, const char * text, void *) {
     }
     if (strstr(text, "captured after that") != nullptr) {
         n_captured++;
+    }
+    if (strstr(text, "tried all the same") != nullptr) {
+        n_tried++;
     }
     if (level >= GGML_LOG_LEVEL_WARN) {
         fputs(text, stderr);
@@ -130,6 +134,7 @@ int main() {
         return 0;
     }
     ggml_log_set(log_cb, nullptr);
+    set_env("GGML_CUDA_GRAPH_OOM_TRY", "0"); // Windows has it on by default
 
     const int n_rounds = 4;
     ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
@@ -209,6 +214,37 @@ int main() {
         ok = ok && good;
         printf("%d MiB free, empty pool: %s, NMSE %.3g %s\n", free_mib, n_eager > 0 ? "no capture" : "captured", worst, good ? "ok" : "FAIL");
     }
+
+    // GGML_CUDA_GRAPH_OOM_TRY: CUDA reports nothing as free, but the driver does (Windows): every graph is captured. When CUDA refuses, too,
+    // the graph runs without a capture
+    set_env("GGML_CUDA_GRAPH_OOM_TEST_DRIVER_FREE", "400");
+    set_env("GGML_CUDA_GRAPH_OOM_TRY", "1");
+    for (int fail : { 0, 1, 2 }) {
+        n_eager = 0;
+        n_tried = 0;
+        set_env("GGML_CUDA_GRAPH_OOM_TEST", std::to_string(fail));
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        const double worst = nmse(run(backend, n_rounds, 200, true));
+        ggml_backend_free(backend);
+        const bool good = worst < 1e-7 && n_tried > 0 && (n_eager > 0) == (fail != 0);
+        ok = ok && good;
+        printf("full device, captures tried all the same, every %d. executable fails: %d tried, %d without a capture, NMSE %.3g %s\n",
+            fail, n_tried, n_eager, worst, good ? "ok" : "FAIL");
+    }
+    set_env("GGML_CUDA_GRAPH_OOM_TEST", "0");
+    {
+        n_eager = 0;
+        n_tried = 0;
+        set_env("GGML_CUDA_GRAPH_OOM_TEST_DRIVER_FREE", "256");
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        const double worst = nmse(run(backend, n_rounds, 200, true));
+        ggml_backend_free(backend);
+        const bool good = worst < 1e-7 && n_tried == 0 && n_eager > 0;
+        ok = ok && good;
+        printf("full device, 256 MiB free by the driver: %d tried, %d without a capture, NMSE %.3g %s\n", n_tried, n_eager, worst, good ? "ok" : "FAIL");
+    }
+    set_env("GGML_CUDA_GRAPH_OOM_TEST_DRIVER_FREE", "");
+    set_env("GGML_CUDA_GRAPH_OOM_TRY",  "0");
 
     // memory that a prompt borrows looks free, but a graph captured into it would keep its part: no capture until it is given back
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
