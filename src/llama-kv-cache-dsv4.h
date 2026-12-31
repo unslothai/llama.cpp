@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama-kv-cache.h"
@@ -53,6 +55,9 @@ public:
     void clear();
 
     const std::vector<int32_t> & get_table(llama_seq_id seq_id) const { return table[seq_id]; }
+
+    // whether no other sequence maps the page
+    bool is_exclusive(uint32_t page) const { return owners[page].count() == 1; }
 
     void state_write(llama_io_write_i & io) const;
     void state_read (llama_io_read_i  & io);
@@ -203,6 +208,7 @@ public:
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
+    void seq_wipe(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 

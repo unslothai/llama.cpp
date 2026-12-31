@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-memory-hybrid-idx.h"
 
 #include "llama-helper-threads.h"
@@ -240,6 +242,10 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
         // pooled keys, the destination rebuilds its layout and re-pools into the same rows
         mem_idx_stale_set(seq_id_dst, 0);
     }
+}
+
+void llama_memory_hybrid_idx::seq_wipe(llama_seq_id seq_id) {
+    state_drop(seq_id);
 }
 
 void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {

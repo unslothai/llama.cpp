@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-kv-cache-hot.h"
 #include "llama-logits-bsum.h"
@@ -12247,6 +12249,12 @@ bool llama_memory_seq_rm(
     }
 
     return mem->seq_rm(seq_id, p0, p1);
+}
+
+void llama_memory_seq_wipe(llama_memory_t mem, llama_seq_id seq_id) {
+    if (mem) {
+        mem->seq_wipe(seq_id);
+    }
 }
 
 void llama_memory_seq_cp(

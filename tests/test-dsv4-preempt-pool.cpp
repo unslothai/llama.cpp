@@ -13,6 +13,7 @@
 // usage: test-dsv4-preempt-pool -m deepseek41-moe.gguf   (run once as is and once with LLAMA_DSV4_PREEMPT_POOL=0)
 
 #include "llama.h"
+#include "../src/llama-ext.h"
 
 #include <algorithm>
 #include <cmath>
@@ -247,6 +248,14 @@ int main(int argc, char ** argv) {
     const double d1 = max_abs_diff(got1_logits, ref1_logits);
     printf("%-66s %s (max |diff| %g)\n", "restored seq 1 logits vs never parked", got1_logits == ref1_logits ? "identical" : "differ", d1);
     bad += d1 <= 1e-3 ? 0 : 1;
+
+    // 6) seq_id < 0 wipes every sequence
+    bad += check("seq 0 beside seq 1 before the wipe", decode(ctx, 0, 0, 64, 1), 0);
+    llama_synchronize(ctx);
+    llama_memory_seq_wipe(mem, -1);
+    bad += check("cells used after the wipe of everything", llama_memory_n_cells_used(mem, nullptr, 0, nullptr), 0);
+    bad += check("a new prompt after the wipe", decode(ctx, 0, 0, P0, 1) == 0 && decode(ctx, 0, P0, GROW, 4) == 0 ? 0 : 1, 0);
+    bad += max_abs_diff(last_logits(ctx), ref0) <= 1e-3 ? 0 : 1;
 
     llama_free(ctx);
     llama_model_free(model);

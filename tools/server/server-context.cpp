@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -4229,6 +4231,8 @@ private:
         SLT_WRN(slot, "non-finite logits (%s): n_tokens = %d, n_gen = %d, ending the task and clearing the slot state\n",
                 where, slot.prompt.n_tokens(), (int) slot.stats.n_gen);
         send_error(slot, "the model produced non-finite logits; the slot state was reset", ERROR_TYPE_SERVER);
+        // before prompt_clear(): it only frees the cells, and their NaN rows would then fail every later request that has them in its window
+        slot.mem.seq_wipe(slot.id);
         slot.prompt_clear();
         slot.release();
     }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache.h"
 
 #include "llama-helper-threads.h"
@@ -1135,6 +1137,13 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     //for (uint32_t s = 0; s < n_stream; ++s) {
     //    LLAMA_LOG_WARN("%s: seq %d: min = %d, max = %d\n", __func__, s, v_cells[s].seq_pos_min(s), v_cells[s].seq_pos_max(s));
     //}
+}
+
+void llama_kv_cache::seq_wipe(llama_seq_id seq_id) {
+    // a cache that shares the cells of another one has none of its own to give back, as in seq_rm()
+    if (!other) {
+        state_clear(seq_id);
+    }
 }
 
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
@@ -5656,6 +5665,9 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
             for (const auto & r : runs) {
                 ggml_backend_tensor_memset(v, 0, r.from * v_size_row, (r.to - r.from) * v_size_row);
             }
+        } else if (cells.get_used() == 0) {
+            // no other sequence is left: one call, not one per element of a row
+            ggml_backend_tensor_memset(v, 0, 0, ggml_nbytes(v));
         } else {
             const size_t v_size_el = ggml_type_size(v->type);
 

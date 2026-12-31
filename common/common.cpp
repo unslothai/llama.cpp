@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -2790,6 +2792,15 @@ bool common_memory::try_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) 
         res = llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, p0, p1) && res;
     }
     return res;
+}
+
+void common_memory::seq_wipe(llama_seq_id seq_id) const {
+    for (llama_context * ctx : { ctx_tgt, ctx_dft }) {
+        if (ctx) {
+            llama_synchronize(ctx);
+            llama_memory_seq_wipe(llama_get_memory(ctx), seq_id);
+        }
+    }
 }
 
 void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const {

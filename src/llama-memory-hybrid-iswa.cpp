@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-memory-hybrid-iswa.h"
 
 #include "llama-impl.h"
@@ -183,6 +185,12 @@ bool llama_memory_hybrid_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_p
 void llama_memory_hybrid_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     mem_attn->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     mem_recr->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+}
+
+void llama_memory_hybrid_iswa::seq_wipe(llama_seq_id seq_id) {
+    // the recurrent state of a new sequence starts from zeros, it never reads the old one
+    mem_recr->seq_rm(seq_id, -1, -1);
+    mem_attn->seq_wipe(seq_id);
 }
 
 void llama_memory_hybrid_iswa::seq_keep(llama_seq_id seq_id) {

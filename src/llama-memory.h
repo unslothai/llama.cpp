@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -155,6 +157,9 @@ struct llama_memory_i {
     virtual bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) = 0;
     virtual void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) = 0;
     virtual void seq_keep(llama_seq_id seq_id) = 0;
+
+    // see llama_memory_seq_wipe(); not pure virtual, so a module whose freed data is never read again inherits the plain removal
+    virtual void seq_wipe(llama_seq_id seq_id) { seq_rm(seq_id, -1, -1); }
 
     // see llama_memory_seq_keep_batch()
     virtual bool can_keep_batch() const { return false; }
