@@ -103,27 +103,13 @@ static bool server_nonfinite_guard_enabled() {
     return enabled;
 }
 
-// true if the last sampling of smpl ran on non-finite logits
-// a non-finite hidden state makes the whole logits row NaN; the samplers carry the NaN into the candidates (logit or p),
-// and an argmax over a NaN row selects a token with logit -INFINITY, so the candidates are enough to tell, whichever
-// path filled them (host row, device top-k, backend sampling); the scan stops after the first 1024 of a full-vocab array
-// a device argmax that returns only the token leaves nothing to check
-static bool server_sampled_nonfinite(common_sampler * smpl) {
-    const llama_token_data_array * cur_p = common_sampler_get_candidates(smpl, false);
-    if (cur_p == nullptr || cur_p->data == nullptr || cur_p->size == 0) {
-        return false;
-    }
-    const size_t n = std::min<size_t>(cur_p->size, 1024);
-    for (size_t i = 0; i < n; ++i) {
-        if (std::isnan(cur_p->data[i].logit) || std::isnan(cur_p->data[i].p)) {
-            return true;
-        }
-    }
-    if (cur_p->selected < 0 || (size_t) cur_p->selected >= cur_p->size) {
-        return false;
-    }
-    const llama_token_data & sel = cur_p->data[cur_p->selected];
-    return std::isnan(sel.logit) || std::isnan(sel.p) || sel.logit == -INFINITY;
+// LLAMA_SERVER_VERIFY_ROW_GUARD=0: of a verified draft only the last row is checked, as before. Each sample replaces the candidates
+static bool server_verify_row_guard() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_SERVER_VERIFY_ROW_GUARD");
+        return server_nonfinite_guard_enabled() && (env == nullptr || std::string(env) != "0");
+    }();
+    return enabled;
 }
 
 // LLAMA_SERVER_CACHE_SPEC_STATE=0: a chat that comes back from the prompt cache drafts from the last hidden row of the chat before it
@@ -149,11 +135,17 @@ static std::vector<llama_token> server_accept_replay(
     for (size_t i = 0; i < draft.size(); ++i) {
         // the token is discarded - the call is what advances the sampler over this position
         common_sampler_sample(smpl, ctx, idxs[i]);
+        if (server_verify_row_guard() && common_sampler_sampled_nonfinite(smpl)) {
+            return {};
+        }
         common_sampler_accept(smpl, draft[i], true);
         result.push_back(draft[i]);
     }
 
     const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+    if (server_verify_row_guard() && common_sampler_sampled_nonfinite(smpl)) {
+        return {};
+    }
     common_sampler_accept(smpl, id, true);
     result.push_back(id);
 
@@ -180,6 +172,9 @@ static std::vector<llama_token> server_sample_and_accept_synth(
     std::uniform_real_distribution<double> dist(0.0, 1.0);
     for (size_t i = 0; i < draft.size(); ++i) {
         const llama_token id = common_sampler_sample(smpl, ctx, idxs[i]);
+        if (server_verify_row_guard() && common_sampler_sampled_nonfinite(smpl)) {
+            return {};
+        }
         const bool accept = is_replay || dist(rng) < synth_probs[i];
         // do not accept a drafted EOG token - it would end the generation early
         // on replay the last token is from the target and can be EOG, so skip this check
@@ -198,6 +193,9 @@ static std::vector<llama_token> server_sample_and_accept_synth(
     }
 
     const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+    if (server_verify_row_guard() && common_sampler_sampled_nonfinite(smpl)) {
+        return {};
+    }
     common_sampler_accept(smpl, id, true);
     result.push_back(id);
 
@@ -10465,7 +10463,7 @@ private:
 
             slot.i_batch = -1;
 
-            if (server_nonfinite_guard_enabled() && server_sampled_nonfinite(slot.smpl.get())) {
+            if (server_nonfinite_guard_enabled() && common_sampler_sampled_nonfinite(slot.smpl.get())) {
                 slot_reset_nonfinite(slot, "sample");
                 return;
             }
@@ -10545,11 +10543,12 @@ private:
 
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
+                const bool guard_rows    = server_verify_row_guard();
 
                 std::vector<llama_token> accepted;
                 if (!slot.spec_tree.empty()) {
                     std::vector<int32_t> path;
-                    accepted = common_sampler_sample_and_accept_tree(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[0], slot.spec_tree, path, &slot.spec_entropy);
+                    accepted = common_sampler_sample_and_accept_tree(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[0], slot.spec_tree, path, &slot.spec_entropy, false, guard_rows);
                     for (auto & i : path) {
                         i = spec_i_batch[i];
                     }
@@ -10562,19 +10561,20 @@ private:
                 } else if (slot.spec_is_replay) {
                     accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
-                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
+                    accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, guard_rows);
                 } else {
                     const common_sampler_ids_only_scope ids_only; // only the tokens are read below
-                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, guard_rows);
                 }
 
-                GGML_ASSERT(accepted.size() >= 1);
-
-                // the candidates are those of the last verified position
-                if (server_nonfinite_guard_enabled() && server_sampled_nonfinite(slot.smpl.get())) {
+                // A failed row invalidates the entire block, including an already matched prefix.
+                const bool invalid = guard_rows ? accepted.empty()
+                        : server_nonfinite_guard_enabled() && common_sampler_sampled_nonfinite(slot.smpl.get());
+                if (invalid) {
                     slot_reset_nonfinite(slot, "draft verify");
                     return;
                 }
+                GGML_ASSERT(!accepted.empty());
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 

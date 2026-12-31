@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "sampling.h"
 
 #include "common.h"
@@ -1659,7 +1661,34 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
+// true if the last sampling of smpl ran on non-finite logits
+// a non-finite hidden state makes the whole logits row NaN; the samplers carry the NaN into the candidates (logit or p),
+// and an argmax over a NaN row selects a token with logit -INFINITY, so the candidates are enough to tell, whichever
+// path filled them (host row, device top-k, backend sampling); the scan stops after the first 1024 of a full-vocab array
+// a device argmax can also leave a one-entry NaN sentinel
+bool common_sampler_sampled_nonfinite(common_sampler * smpl) {
+    const llama_token_data_array * cur_p = common_sampler_get_candidates(smpl, false);
+    if (cur_p == nullptr || cur_p->data == nullptr || cur_p->size == 0) {
+        return false;
+    }
+    const size_t n = std::min<size_t>(cur_p->size, 1024);
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isnan(cur_p->data[i].logit) || std::isnan(cur_p->data[i].p)) {
+            return true;
+        }
+    }
+    if (cur_p->selected < 0 || (size_t) cur_p->selected >= cur_p->size) {
+        return false;
+    }
+    const llama_token_data & sel = cur_p->data[cur_p->selected];
+    return std::isnan(sel.logit) || std::isnan(sel.p) || sel.logit == -INFINITY;
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
+    return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first, false);
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first, bool check_nonfinite) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
     std::vector<llama_token> result;
@@ -1670,6 +1699,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     size_t i = 0;
     for (; i < draft.size(); i++) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        if (check_nonfinite && common_sampler_sampled_nonfinite(gsmpl)) {
+            return {};
+        }
 
         common_sampler_accept(gsmpl, id, true);
 
@@ -1684,6 +1716,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
     if (i == draft.size()) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        if (check_nonfinite && common_sampler_sampled_nonfinite(gsmpl)) {
+            return {};
+        }
 
         common_sampler_accept(gsmpl, id, true);
 
@@ -1829,11 +1864,15 @@ static llama_token common_sampler_sample_rejection(struct common_sampler * gsmpl
 // Preserves the target distribution exactly, and accepts more often than matching does when the
 // draft samples instead of taking its argmax.
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first) {
+    return common_sampler_sample_and_accept_n_rejection(gsmpl, ctx, idxs, draft, draft_q, grammar_first, false);
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first, bool check_nonfinite) {
     GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
 
     if (common_sampler_draw_has_history(gsmpl->params)) {
-        return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
+        return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first, check_nonfinite);
     }
 
     std::vector<llama_token> result;
@@ -1843,6 +1882,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
     for (; i < draft.size(); i++) {
         bool accepted;
         const llama_token id = common_sampler_sample_rejection(gsmpl, ctx, idxs[i], draft[i], draft_q[i], grammar_first, accepted);
+        if (check_nonfinite && common_sampler_sampled_nonfinite(gsmpl)) {
+            return {};
+        }
 
         common_sampler_accept(gsmpl, id, true);
         result.push_back(id);
@@ -1854,6 +1896,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
     if (i == draft.size()) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        if (check_nonfinite && common_sampler_sampled_nonfinite(gsmpl)) {
+            return {};
+        }
 
         common_sampler_accept(gsmpl, id, true);
 
@@ -1875,7 +1920,7 @@ float common_sampler_entropy(const struct common_sampler * gsmpl) {
 }
 
 // Based on glimmer-turbo (MIT License, Copyright (c) 2026 The glimmer-turbo authors), see licenses/LICENSE-glimmer-turbo.
-std::vector<llama_token> common_sampler_sample_and_accept_tree(struct common_sampler * gsmpl, struct llama_context * ctx, int idx0, const common_draft_tree & tree, std::vector<int32_t> & path, std::vector<float> * entropy, bool grammar_first) {
+std::vector<llama_token> common_sampler_sample_and_accept_tree(struct common_sampler * gsmpl, struct llama_context * ctx, int idx0, const common_draft_tree & tree, std::vector<int32_t> & path, std::vector<float> * entropy, bool grammar_first, bool check_nonfinite) {
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
 
     std::vector<llama_token> result;
@@ -1893,6 +1938,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_tree(struct common_sam
             id = common_sampler_sample_rejection(gsmpl, ctx, idx0 + v, tree.nodes[node.drawn].id, node.q, grammar_first, accepted);
         } else {
             id = common_sampler_sample(gsmpl, ctx, idx0 + v, grammar_first);
+        }
+        if (check_nonfinite && common_sampler_sampled_nonfinite(gsmpl)) {
+            return {};
         }
 
         if (entropy) {
