@@ -545,6 +545,20 @@ void block_a_pair_to_shmem(block_a_pair blk, uint sub, uint buf_ib, uint loadr) 
     }
 }
 
+#ifdef A_PAIR_LOAD
+// blocks sub + 2 * j and sub + 2 * j + 1 of the superblock
+void block_a_pair_to_shmem_step(block_a_pair blk, uint sub, uint buf_ib, uint j, uint loadr) {
+    [[unroll]] for (uint i = 0; i < 2; i++) {
+        uvec2 v = (blk.qs >> (4 * i)) & 0x0F0F0F0F;
+#if defined(DATA_A_Q5_K)
+        v |= ((blk.qh >> (sub + 2 * j + i)) & 0x01010101) << 4;
+#endif
+        buf_a_qs[a_shmem_idx(buf_ib, 2 * j + i, loadr * 2)    ] = v.x;
+        buf_a_qs[a_shmem_idx(buf_ib, 2 * j + i, loadr * 2 + 1)] = v.y;
+    }
+}
+#endif
+
 uvec4 block_a_load_header(uint ib) {
     const uint ib_k = ib / SUPERBLOCK_STEP;
     return uvec4(packFloat2x16(data_a_packed32[ib_k].dm), data_a_packed32[ib_k].scales[0], data_a_packed32[ib_k].scales[1], data_a_packed32[ib_k].scales[2]);
@@ -558,8 +572,12 @@ void block_a_header_to_shmem(uvec4 header, uint buf_ib, uint loadr) {
         const uvec3 s = header.yzw >> (8 * (sub & 3));
         const uint sc_val = sub < 4 ? (s.x & 0x3Fu) : ((s.z & 0x0Fu) | ((s.x >> 2) & 0x30u));
         const uint mn_val = sub < 4 ? (s.y & 0x3Fu) : (((s.z >> 4) & 0x0Fu) | ((s.y >> 2) & 0x30u));
+#ifdef A_PAIR_LOAD
+        buf_a_dm[sub * BM + buf_ib] = vec2(dm.x * float(sc_val), -(dm.y * float(mn_val)));
+#else
         buf_a_ds[sub * BM + buf_ib] = dm.x * float(sc_val);
         buf_a_min[buf_ib * MIN_K + min_slot + sub] = float16_t(-(dm.y * float(mn_val)));
+#endif
     }
 }
 #endif
@@ -631,7 +649,23 @@ void clear_b_min(uint buf_ib, uint loadr) {
 #define B_COL_USED(col) true
 #endif
 
-#ifdef A_HEADER
+#if defined(A_PAIR_LOAD)
+const bool A_PAIR = true;
+#define PREFETCH_A_PAIR(blk)                                                                    \
+            [[unroll]] for (uint j = 0; j < BK_STEP / 2; j++) {                                 \
+                pre_a_pair[li * (BK_STEP / 2) + j] = block_a_load_pair(ib + 2 * j, loadr_a);    \
+            }                                                                                   \
+            if (((blk) / BK) % SUPERBLOCK_STEP == 0) {                                          \
+                pre_a_header[li] = block_a_load_header(ib);                                     \
+            }
+#define STORE_A_PAIR(blk)                                                                       \
+            [[unroll]] for (uint j = 0; j < BK_STEP / 2; j++) {                                 \
+                block_a_pair_to_shmem_step(pre_a_pair[li * (BK_STEP / 2) + j], ((blk) / BK) % SUPERBLOCK_STEP, buf_ib, j, loadr_a); \
+            }                                                                                   \
+            if (((blk) / BK) % SUPERBLOCK_STEP == 0) {                                          \
+                block_a_header_to_shmem(pre_a_header[li], buf_ib, loadr_a);                     \
+            }
+#elif defined(A_HEADER)
 const bool A_PAIR = XE2;
 #define PREFETCH_A_PAIR(blk)                                                                    \
             if (A_PAIR) {                                                                       \
