@@ -287,6 +287,17 @@ static void test_replay_healthy(testing & t) {
 }
 
 // a backend with the name of the ROCm one and a single device, which nobody uses
+// the smaller margin for the last checkpoints of a chat, never above the one that is set
+static void test_chat_margin(testing & t) {
+    server_prompt_cache cache(0, 0);
+    set_world(cache, INT64_C(600)*1024*1024, INT64_C(1536)*1024*1024);
+    t.assert_true("short of RAM", (server_host_ram_missing(1) > 0) == guard_on);
+    t.assert_equal("room for the chat",    (int64_t) 0, server_host_ram_missing(0, SERVER_HOST_RAM_MARGIN_CHAT));
+    t.assert_true("not without an end", (server_host_ram_missing(100*1024*1024, SERVER_HOST_RAM_MARGIN_CHAT) > 0) == guard_on);
+    set_world(cache, 1000, 100);
+    t.assert_equal("a smaller margin stays", (int64_t) 0, server_host_ram_missing(900, SERVER_HOST_RAM_MARGIN_CHAT));
+}
+
 static void register_rocm() {
     static ggml_backend_reg    reg = {};
     static ggml_backend_device dev = {};
@@ -335,6 +346,7 @@ int main(int argc, char ** argv) {
     t.test("next stays",        test_next_stays);
     t.test("no room",           test_no_room);
     t.test("shared checkpoint", test_shared_checkpoint);
+    t.test("margin for a chat", test_chat_margin);
     t.test("pool",              test_pool);
     t.test("replay",            test_replay);
     t.test("replay healthy",    test_replay_healthy);

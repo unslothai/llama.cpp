@@ -18,7 +18,11 @@
 int64_t server_host_ram_room();
 
 // bytes missing to hold `need` more and keep the margin free, 0 if there is room, if the room is unknown or if the check is off
-int64_t server_host_ram_missing(size_t need);
+// margin_max: a smaller margin than the default for what a chat cannot do without, -1 = the default
+int64_t server_host_ram_missing(size_t need, int64_t margin_max = -1);
+
+// the margin for the last checkpoints of a chat, see make_checkpoint_room() in server-context.cpp
+static constexpr int64_t SERVER_HOST_RAM_MARGIN_CHAT = INT64_C(512)*1024*1024;
 
 // for tests: what server_host_ram_missing() reads, and its margin in bytes (negative: the default)
 extern int64_t (*server_host_ram_room_fn)();
