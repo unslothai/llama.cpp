@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "mmvq-wide.h"
 #include "common-arch.cuh"
 #include "common-context.cuh"
@@ -31,6 +33,7 @@
 #include "quantize-types.cuh"
 #include "gated-norm.cuh"
 #include "qsa-topk-sparse.cuh"
+#include "qsa-step.cuh"
 #include "rope.cuh"
 #include "set-rows.cuh"
 #include "snake.cuh"
@@ -3776,6 +3779,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (cgraph->nodes[i]->op == GGML_OP_TOP_K_MASK && ggml_cuda_qsa_topk_sparse_plan(*cuda_ctx, cgraph, i)) {
         return 0;
+    }
+
+    if (int n = ggml_cuda_try_fuse_qsa_index(*cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_qsa_select(*cuda_ctx, cgraph, i)) {
+        return n;
     }
 
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
