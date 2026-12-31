@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-model-loader.h"
 
 #include "llama-q4u.h"
@@ -5,11 +7,13 @@
 #include "ggml-alloc.h"
 #include "ggml.h"
 #include "gguf.h"
+#include "llama-ext.h"
 #include "llama-hparams.h"
 #include "llama.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
@@ -1932,27 +1936,6 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
-// MemAvailable in bytes (Linux), -1 when unknown
-static int64_t llama_host_mem_available() {
-#if defined(__linux__)
-    FILE * f = fopen("/proc/meminfo", "r");
-    if (f == nullptr) {
-        return -1;
-    }
-    char line[256];
-    int64_t kb = -1;
-    while (fgets(line, sizeof(line), f) != nullptr) {
-        if (sscanf(line, "MemAvailable: %" SCNd64 " kB", &kb) == 1) {
-            break;
-        }
-    }
-    fclose(f);
-    return kb < 0 ? -1 : kb * 1024;
-#else
-    return -1;
-#endif
-}
-
 // uploads a uniform Q4_K tensor as Q4_U
 static void q4u_upload(ggml_tensor * cur, const uint8_t * data) {
     const int64_t nu       = cur->ne[0]/256;
@@ -1998,8 +1981,21 @@ bool llama_model_loader::load_all_data(
 
     // ROCm: copying straight from the mapping pins its pages, and when free RAM is below the weights hipMemcpyAsync hangs; pinned staging buffers avoid that
     // LLAMA_LOAD_MMAP_STAGED: 0 = off, 1 = any device with host buffers and events, unset = ROCm only when available RAM < mapped device tensors + 2 GiB
-    const char * mmap_staged_env = getenv("LLAMA_LOAD_MMAP_STAGED");
-    const int mmap_staged_mode = mmap_staged_env ? atoi(mmap_staged_env) : -1;
+    int mmap_staged_mode = -1;
+    if (const char * mmap_staged_env = getenv("LLAMA_LOAD_MMAP_STAGED")) {
+        const std::string v = mmap_staged_env;
+        if (v == "0" || v == "off" || v == "false") {
+            mmap_staged_mode = 0;
+        } else if (v == "1" || v == "on" || v == "true") {
+            mmap_staged_mode = 1;
+        } else {
+            // load_all_data runs once per buffer context, warn once
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                LLAMA_LOG_WARN("%s: ignoring LLAMA_LOAD_MMAP_STAGED=%s, expected 0 or 1\n", __func__, mmap_staged_env);
+            }
+        }
+    }
 
     // Buffer size: balance between memory usage and I/O efficiency
     const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment
@@ -2011,7 +2007,8 @@ bool llama_model_loader::load_all_data(
     size_t buffer_idx = 0; // buffer to use for async loads
     ggml_backend_dev_t upload_dev = nullptr;
     ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
-        if (check_tensors || (use_mmap && mmap_staged_mode == 0)) {
+        // mmap validates from the mapping, so only the file-read path needs async uploads off for check_tensors
+        if (use_mmap ? mmap_staged_mode == 0 : check_tensors) {
             return nullptr;
         }
         // Async uploads from pinned memory to GPU memory; with mmap bufs[0] is usually the mapping, so take a device default buffer
@@ -2057,14 +2054,14 @@ bool llama_model_loader::load_all_data(
             if (dev_bytes == 0) {
                 return nullptr;
             }
-            // unknown available RAM (e.g. Windows) stages: the safe path
-            const int64_t avail = llama_host_mem_available();
-            if (avail >= 0 && (size_t) avail >= dev_bytes + ((size_t) 2 << 30)) {
+            // free RAM, on Linux capped by the limits of a container. 0 = unknown: stages, the safe path
+            const uint64_t avail = llama_moe_cache_available_memory();
+            if (avail >= dev_bytes + (UINT64_C(2) << 30)) {
                 LLAMA_LOG_INFO("%s: %s: mapped device tensors %.2f GiB, available RAM %.2f GiB: direct uploads\n", func,
                     ggml_backend_dev_name(dev), dev_bytes/1073741824.0, avail/1073741824.0);
                 return nullptr;
             }
-            if (avail < 0) {
+            if (avail == 0) {
                 LLAMA_LOG_INFO("%s: %s: mapped device tensors %.2f GiB, available RAM unknown: staged uploads\n", func,
                     ggml_backend_dev_name(dev), dev_bytes/1073741824.0);
             } else {

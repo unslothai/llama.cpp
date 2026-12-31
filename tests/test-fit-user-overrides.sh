@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# --fit with user tensor overrides (-ot): the fit keeps them as constraints and places the rest around them instead of aborting,
+# --fit with user tensor overrides (-ot, --cpu-moe): the fit keeps them as constraints and places the rest around them instead of aborting,
 # LLAMA_FIT_USER_OVERRIDES=0 restores the abort. Runs on the CPU only: a local rpc-server stands in for a small GPU, its reported
 # memory faked with an LD_PRELOAD sysconf shim, so the fit has to move layers off the device.
 #
@@ -81,6 +81,46 @@ w.write_tensors_to_file()
 w.close()
 EOF
 
+# a tiny random MoE (12 layers, ~50 MiB of dense F32 weights and 12 MiB of experts), for --cpu-moe with --moe-cache-mib auto
+PYTHONPATH="$ROOT/gguf-py" python3 - "$TMP/moe.gguf" <<'EOF' || { echo "FAIL: cannot write the MoE test model"; exit 1; }
+import sys
+import numpy as np
+import gguf
+
+n_embd, n_ff, n_layer, n_vocab, n_head, n_expert = 512, 128, 12, 256, 8, 2
+w = gguf.GGUFWriter(sys.argv[1], "llama")
+w.add_context_length(4096)
+w.add_embedding_length(n_embd)
+w.add_block_count(n_layer)
+w.add_feed_forward_length(n_ff)
+w.add_head_count(n_head)
+w.add_head_count_kv(n_head)
+w.add_rope_dimension_count(n_embd // n_head)
+w.add_layer_norm_rms_eps(1e-5)
+w.add_vocab_size(n_vocab)
+w.add_expert_count(n_expert)
+w.add_expert_used_count(1)
+w.add_tokenizer_model("none")
+rng = np.random.default_rng(0)
+t = lambda *shape: (rng.standard_normal(shape) * 0.02).astype(np.float32)
+w.add_tensor("token_embd.weight", t(n_vocab, n_embd))
+w.add_tensor("output_norm.weight", np.ones(n_embd, dtype=np.float32))
+w.add_tensor("output.weight", t(n_vocab, n_embd))
+for i in range(n_layer):
+    w.add_tensor(f"blk.{i}.attn_norm.weight", np.ones(n_embd, dtype=np.float32))
+    for n in ("attn_q", "attn_k", "attn_v", "attn_output"):
+        w.add_tensor(f"blk.{i}.{n}.weight", t(n_embd, n_embd))
+    w.add_tensor(f"blk.{i}.ffn_norm.weight", np.ones(n_embd, dtype=np.float32))
+    w.add_tensor(f"blk.{i}.ffn_gate_inp.weight", t(n_expert, n_embd))
+    w.add_tensor(f"blk.{i}.ffn_gate_exps.weight", t(n_expert, n_ff, n_embd))
+    w.add_tensor(f"blk.{i}.ffn_up_exps.weight", t(n_expert, n_ff, n_embd))
+    w.add_tensor(f"blk.{i}.ffn_down_exps.weight", t(n_expert, n_embd, n_ff))
+w.write_header_to_file()
+w.write_kv_data_to_file()
+w.write_tensors_to_file()
+w.close()
+EOF
+
 # start_rpc MEM_MIB LOG: starts an rpc-server with MEM_MIB of reported memory on a free port, sets PORT and the pid in RPC_PID
 start_rpc() {
     local try
@@ -110,7 +150,7 @@ fit() { # fit NAME ENV... -- ARGS...: runs llama-fit-params, output in $TMP/NAME
     local envs=()
     while [ "$1" != "--" ]; do envs+=("$1"); shift; done
     shift
-    env "${envs[@]}" "$FIT" -m "$TMP/tiny.gguf" -c 512 -t 2 -v --rpc "127.0.0.1:$PORT" --fit on "$@" > "$TMP/$name.log" 2>&1
+    env "${envs[@]}" "$FIT" -m "${MODEL:-$TMP/tiny.gguf}" -c 512 -t 2 -v --rpc "127.0.0.1:$PORT" --fit on "$@" > "$TMP/$name.log" 2>&1
     rc=$?
 }
 check() { # check NAME COND MESSAGE
@@ -167,6 +207,17 @@ check ot_too_big '[ $rc != 0 ] && grep -q "the tensor overrides set by the user 
 # kill switch: the old abort
 fit kill LLAMA_FIT_USER_OVERRIDES=0 -- -ot 'blk\.0\.ffn_down\.weight=CPU'
 check kill '[ $rc != 0 ] && grep -q "tensor_buft_overrides already set by user, abort" "$TMP/kill.log"' "LLAMA_FIT_USER_OVERRIDES=0 restores the abort"
+
+# --cpu-moe with --moe-cache-mib auto, dense weights too large for the device: the fit keeps --cpu-moe and moves layers, as without auto
+MODEL=$TMP/moe.gguf
+fit cmoe_auto -- --cpu-moe --moe-cache-mib auto
+check cmoe_auto '[ $rc = 0 ] && ! grep -q "already set by user" "$TMP/cmoe_auto.log"' "--cpu-moe with --moe-cache-mib auto does not abort the fit"
+check cmoe_auto '[ -n "$(ngl cmoe_auto)" ] && [ "$(ngl cmoe_auto)" -ge 0 ] && [ "$(ngl cmoe_auto)" -lt 13 ]' "it moves layers (-ngl $(ngl cmoe_auto))"
+n_bad=$(grep -E 'tensor blk\.[0-9]+\.ffn_(gate|up|down)_exps.* buffer type overridden to' "$TMP/cmoe_auto.log" | grep -vc 'overridden to CPU')
+check cmoe_auto 'grep -q "ffn_gate_exps.* buffer type overridden to CPU" "$TMP/cmoe_auto.log" && [ "$n_bad" = 0 ]' "every expert stays on the CPU"
+fit cmoe -- --cpu-moe
+check cmoe '[ $rc = 0 ] && [ "$(ngl cmoe)" = "$(ngl cmoe_auto)" ]' "the same layers as without auto (-ngl $(ngl cmoe))"
+MODEL=
 
 [ $fails = 0 ] && echo "all passed" || echo "$fails failed"
 exit $((fails != 0))
