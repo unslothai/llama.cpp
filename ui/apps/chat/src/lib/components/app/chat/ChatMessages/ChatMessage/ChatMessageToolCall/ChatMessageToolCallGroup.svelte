@@ -4,14 +4,17 @@
 	// now ("Reading package.json"). Images the calls produced show as small
 	// thumbnails under it. Expanding it lists each call as its own row.
 
-	import { describeToolActivity, summarizeToolCalls } from './parsers/tool-call-phrasing';
 	import ToolCallElapsed from './ToolCallElapsed.svelte';
-	import { CollapsibleContentBlock } from '#lib/components/app/index.ts';
-	import { ScrollCarousel } from '#lib/components/app/index.ts';
+	import {
+		ChatAttachmentsGalleryImage,
+		CollapsibleContentBlock,
+		ScrollCarousel
+	} from '#lib/components/app/index.ts';
 	import { ScrollCarouselVariant } from '#lib/enums/index.ts';
-	import { mediaGalleryStore, settingsStore } from '#lib/stores/index.ts';
+	import { settingsStore } from '#lib/stores/index.ts';
 	import type { AgenticSection } from '#lib/types/index.ts';
 	import { imageExtras, toolCallShownArg } from '#lib/utils/index.ts';
+	import { describeToolActivity, summarizeToolCalls } from '#lib/utils/tool-call-phrasing.ts';
 	import type { Snippet } from 'svelte';
 	import { fade } from 'svelte/transition';
 
@@ -20,8 +23,10 @@
 		open: boolean;
 		isStreaming: boolean;
 		executingToolCallId?: string | null;
-		/** Task start (ms since epoch) for the live timer, or null for none. */
+		/** Start of the group's loop (ms since epoch), or null for no timer. */
 		elapsedStartedAt?: number | null;
+		/** End of the group's loop (ms since epoch), or null while it runs. */
+		elapsedEndedAt?: number | null;
 		/**
 		 * What the server is doing while the reply waits on it ( "Processing 40%",
 		 * "Loading weights" ), shown as the live title when this is the last row.
@@ -33,6 +38,7 @@
 
 	let {
 		children,
+		elapsedEndedAt = null,
 		elapsedStartedAt = null,
 		executingToolCallId,
 		isStreaming,
@@ -54,7 +60,7 @@
 </script>
 
 <div class="tool-call-group min-w-0">
-	<CollapsibleContentBlock inlineChevron {onToggle} {open} shimmerTitle={Boolean(activity)}>
+	<CollapsibleContentBlock {onToggle} {open} pinnedChevron shimmerTitle={Boolean(activity)}>
 		{#snippet titleSnippet()}
 			<span class="flex min-w-0 items-baseline gap-x-2">
 				<!-- collapsed, the summary steps back behind the answer; a live title keeps its shimmer -->
@@ -65,9 +71,9 @@
 			</span>
 		{/snippet}
 
-		{#snippet titleSuffix()}
+		{#snippet trailing()}
 			{#if elapsedStartedAt !== null}
-				<ToolCallElapsed startedAt={elapsedStartedAt} />
+				<ToolCallElapsed endedAt={elapsedEndedAt} startedAt={elapsedStartedAt} />
 			{/if}
 		{/snippet}
 
@@ -83,19 +89,11 @@
 		<div transition:fade={{ duration: 150 }} class="tool-call-media">
 			<ScrollCarousel gapSize="2" variant={ScrollCarouselVariant.CENTER}>
 				{#each images as image, i (i)}
-					<button
-						aria-label={image.name ? `Preview ${image.name}` : 'Preview image'}
+					<ChatAttachmentsGalleryImage
 						class="h-16 shrink-0 overflow-hidden rounded-md border border-border/60 transition-opacity hover:opacity-80"
-						onclick={() => mediaGalleryStore.show(image)}
-						type="button"
-					>
-						<img
-							alt=""
-							class="h-full w-auto max-w-60 object-cover"
-							loading="lazy"
-							src={image.base64Url}
-						/>
-					</button>
+						{image}
+						imageClass="h-full w-auto max-w-60 object-cover"
+					/>
 				{/each}
 			</ScrollCarousel>
 		</div>
