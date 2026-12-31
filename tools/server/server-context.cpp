@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -8598,6 +8600,14 @@ private:
             if (writer == nullptr || !slot.is_processing() || slot.preempt_is_out() || !slot.task ||
                     (slot.state != SLOT_STATE_STARTED && slot.state != SLOT_STATE_PROCESSING_PROMPT) ||
                     slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME || !writer->can_batch_with(slot)) {
+                continue;
+            }
+            // Match batch construction: a held prompt cannot use a step of its own.
+            static const bool skip_held = [] {
+                const char * v = getenv("LLAMA_SERVER_WRITE_SKIP_HELD");
+                return !v || atoi(v) != 0;
+            }();
+            if (write_share.pct > 0 && skip_held && preempt_held(slot)) {
                 continue;
             }
             // a slot that has not started yet keeps the prefix its cache shares with the prompt
