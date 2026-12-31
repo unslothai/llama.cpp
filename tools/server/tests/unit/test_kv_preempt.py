@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import threading
 import time
 import pytest
@@ -245,3 +247,29 @@ def test_kv_preempt_keeps_the_chat_that_ended(cache_idle_slots):
         assert res.body["timings"]["prompt_n"] <= 16
     else:
         assert res.body["timings"]["prompt_n"] == len(prompt)
+
+
+# a paused stream is silent for as long as the others need, its client has to be told: the notices are those of a parked slot
+def test_kv_preempt_tells_a_streaming_client():
+    server.start()
+
+    def read_stream(_):
+        url = f"http://{server.server_host}:{server.server_port}/completion"
+        body = {"prompt": "A", "n_predict": 100, "stream": True, "ignore_eos": True}
+        with requests.post(url, json=body, stream=True, timeout=120) as res:
+            assert res.status_code == 200
+            return [line.decode() for line in res.iter_lines() if line]
+
+    streams = parallel_function_calls([(read_stream, (i,)) for i in range(N_SLOTS)])
+
+    assert get_preempt_metrics()["kv_preemptions_total"] > 0
+    told = [[line for line in lines if line.startswith(": ") and "keepalive" not in line] for lines in streams]
+    assert any(told)
+    for lines, notices in zip(streams, told):
+        assert notices == [": preempted", ": resumed", ": recomputed"] * (len(notices) // 3)
+        assert not any("error" in line for line in lines)
+        # nothing is written between the two notices
+        for i, line in enumerate(lines):
+            if line == ": preempted":
+                after = next(x for x in lines[i + 1:] if x != ": preempt-keepalive")
+                assert after == ": resumed"

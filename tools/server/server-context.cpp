@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -8100,6 +8102,8 @@ private:
                 slot.preempt_tokens.clear();
                 slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
 
+                send_preempt_notice(slot, false, true);
+
                 if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
@@ -9824,6 +9828,16 @@ private:
         // cells shared with another slot (see copy_prefix_to) stay with it, only the cells of this request are freed
         // prompt_clear() ends the sharing, the recompute fills cells of its own
         victim->prompt_clear();
+        // a pause can last as long as the reply of another chat: tell a streaming client, as for a parked slot
+        // a request that is paused again while it recomputes its tokens has been told already
+        if (victim->state != SLOT_STATE_PREEMPTED) {
+            if (!victim->wait_notified) {
+                send_preempt_notice(*victim, true);
+            }
+            victim->wait_notified = false;
+            victim->t_wait_us     = 0;
+        }
+
         victim->state         = SLOT_STATE_PREEMPTED;
         victim->preempt_epoch = n_slot_release;
 
