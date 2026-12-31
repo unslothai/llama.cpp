@@ -801,4 +801,5 @@ if (TARGET gguf-model-data)
 endif()
 
 # the shader file and the kernel builder of the Vulkan backend: header only, no GPU and no Vulkan needed
+llama_build_and_test(test-vk-defaults.cpp)
 llama_build_and_test(test-vk-kernels.cpp)

@@ -1,4 +1,6 @@
 #version 450
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_debug_printf : enable
 #extension GL_KHR_shader_subgroup_basic : enable
@@ -29,6 +31,7 @@ layout (push_constant) uniform parameter {
     uint nrows;
     uint first_pass;
     uint last_pass;
+    uint k1_mode;
 } p;
 
 // pairs of (gid, value)
@@ -82,10 +85,18 @@ void topk(const uint row) {
             if (tid < s) {
                 ivec2 a = dst_row[tid];
                 ivec2 b = dst_row[tid + s];
-                // compare as floats: the bit patterns of negative values
-                // order the other way as integers
-                if (a.x >= p.orig_ncols ||
-                    b.x < p.orig_ncols && intBitsToFloat(b.y) > intBitsToFloat(a.y)) {
+                float av = intBitsToFloat(a.y);
+                float bv = intBitsToFloat(b.y);
+                bool take_b = bv > av;
+                if (p.k1_mode > 1u && bv == av) {
+                    // argmax.comp visits a lane in increasing index order,
+                    // then reduces lanes by halving strides (bit-reversed priority).
+                    uint mask = p.k1_mode - 2u;
+                    uint la = bitfieldReverse(uint(a.x) & mask);
+                    uint lb = bitfieldReverse(uint(b.x) & mask);
+                    take_b = lb < la || (lb == la && b.x < a.x);
+                }
+                if (a.x >= p.orig_ncols || (b.x < p.orig_ncols && take_b)) {
                     dst_row[tid] = b;
                 }
             }

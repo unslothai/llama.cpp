@@ -1,4 +1,6 @@
 #version 450
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #extension GL_EXT_control_flow_attributes : enable
 
 #include "types.glsl"
@@ -23,6 +25,7 @@ layout (push_constant) uniform parameter {
     uint nrows;
     uint first_pass;
     uint last_pass;
+    uint k1_mode;
 } p;
 
 // pairs of (gid, value)
@@ -51,8 +54,18 @@ void topk(bool needs_bounds_check, const uint row) {
             if (col < s) {
                 ivec2 a = dst_row[col];
                 ivec2 b = dst_row[col + s];
-                if (a.x >= p.orig_ncols ||
-                    b.x < p.orig_ncols && b.y > a.y) {
+                float av = intBitsToFloat(a.y);
+                float bv = intBitsToFloat(b.y);
+                bool take_b = p.k1_mode == 0u ? b.y > a.y : bv > av;
+                if (p.k1_mode > 1u && bv == av) {
+                    // argmax.comp visits a lane in increasing index order,
+                    // then reduces lanes by halving strides (bit-reversed priority).
+                    uint mask = p.k1_mode - 2u;
+                    uint la = bitfieldReverse(uint(a.x) & mask);
+                    uint lb = bitfieldReverse(uint(b.x) & mask);
+                    take_b = lb < la || (lb == la && b.x < a.x);
+                }
+                if (a.x >= p.orig_ncols || (b.x < p.orig_ncols && take_b)) {
                     dst_row[col] = b;
                 }
             }
