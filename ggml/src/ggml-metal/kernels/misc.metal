@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 kernel void kernel_argmax_f32(
@@ -252,7 +254,7 @@ constant bool FC_pad_circular [[function_constant(FC_PAD + 0)]];
 
 // circular means on a torus, so the coordinates wrap around
 static inline int32_t wrap_around(int32_t coord, int32_t size) {
-    return (coord + size) % size;
+    return ((coord % size) + size) % size;
 }
 
 kernel void kernel_pad_f32(
