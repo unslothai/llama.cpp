@@ -8450,6 +8450,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+    test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 8, 128, 200, 2)); // GGML_METAL_GDN_BLOCKS=1 writes into the cache
 
     // prompt-sized MUL_MAT_ID weight scale + expert reduction (GGML_CUDA_MOE_SCALE_REDUCE): per-expert, per-row-and-expert
     // and scalar scales, a Gemma 4 sized Q8_0 case, broadcast router weights (not fused) and a decode-sized batch

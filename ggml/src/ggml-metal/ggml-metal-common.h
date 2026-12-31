@@ -57,6 +57,11 @@ bool ggml_metal_op_mul_mat_use_fwht (const struct ggml_tensor * op, size_t max_t
 bool ggml_metal_op_mul_mat_use_mm   (const struct ggml_tensor * op, bool has_simdgroup_mm);
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm);
 
+// GGML_METAL_GDN_BLOCKS=N (default off): a GATED_DELTA_NET of a prompt runs in blocks of 16 tokens on the matrix units (M5, A19 and
+// OS 26.2). From N tokens on, 1 = from 128, -1 = from 16
+// returns the number of tokens, 0 = off
+int64_t ggml_metal_gdn_blocks_min(void);
+
 // GGML_METAL_CONV_ROWS=N (default off): the short convolution of the recurrent layers of a prompt reads the token rows as they are,
 // without the CONCAT or CONT that transposes them first. From N tokens on, 1 = from 128, -1 = from 32, the least the kernel takes
 // returns the number of tokens, 0 = off

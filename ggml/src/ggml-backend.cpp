@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // Note: porting this file to C++ is a work in progress
 
 #ifdef _WIN32
@@ -4688,6 +4690,7 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
         case GGML_OP_TOP_K:
         case GGML_OP_ARGMAX:
         case GGML_OP_CONV_2D:
+        case GGML_OP_GATED_DELTA_NET:
             return true;
         default:
             return false;
