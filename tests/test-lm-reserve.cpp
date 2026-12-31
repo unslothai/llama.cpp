@@ -203,6 +203,25 @@ int main() {
         const size_t ht = llama_lm_grow_headroom(200*MiB, 75*MiB, 512*MiB, 128*MiB, true);
         check("tight headroom unchanged", llama_lm_grow_headroom_capped(ht, 75*MiB, 128*MiB, true, 1), ht);
     }
+    // a lent context after a growth (NemoChonk, 24 GB): compute buffers 1278 MiB, 1786 MiB at the logical context, 1632 MiB of staging
+    // slots. The group of 4 took 1632 + (1725 - 1278) = 2079 MiB: with less free memory it must not form with staging slots
+    {
+        const size_t took = (1632 + 1725 - 1278)*MiB;
+        auto need = [](size_t c_log, int k, bool pf) {
+            const size_t want = llama_lm_lent_base(1278*MiB, c_log, pf) + (pf ? 1632*MiB : 0) + (size_t) (k - 1)*15*MiB;
+            return llama_lm_group_need(want, 1278*MiB, 512*MiB, 128*MiB, true);
+        };
+        check("lent: counted from the current buffers the group seems to fit", need(0, 4, true) < took, 1);
+        for (int k = 2; k <= 4; k++) {
+            check("lent: a group with staging slots asks for what it takes", need(1786*MiB, k, true) >= took, 1);
+        }
+        check("lent: the group without staging slots is unchanged", need(1786*MiB, 4, false), need(0, 4, false));
+        // as without lending: buffers of 1786 MiB and 508 MiB less free
+        const size_t unlent = llama_lm_group_need((1786 + 1632 + 45)*MiB, 1786*MiB, 512*MiB, 128*MiB, true);
+        check("lent: the same decision as without lending", need(1786*MiB, 4, true), unlent + 508*MiB);
+        check("not lent", llama_lm_lent_base(1278*MiB, 0, true), 1278*MiB);
+        check("grown past the logical size", llama_lm_lent_base(1900*MiB, 1786*MiB, true), 1900*MiB);
+    }
     // the kill switch and a forced floor: a fixed floor is never capped (LLAMA_MOE_LAYER_MAJOR_RESERVE_AUTO=0 restores v1)
     check("cap fixed floor", llama_lm_grow_headroom_capped(llama_lm_grow_headroom(475*MiB, 8*MiB, 512*MiB, 128*MiB, false), 8*MiB, 128*MiB, false, 1),
         512*MiB);
