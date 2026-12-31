@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import http.client
 import pytest
 import requests
@@ -78,6 +80,37 @@ def test_completion_stream(prompt: str, n_predict: int, re_content: str, n_promp
             assert len(data["tokens"]) > 0
             assert all(type(tok) == int for tok in data["tokens"])
             content += data["content"]
+
+
+def test_completion_prompt_only():
+    server.start()
+    req = {"prompt": "Once upon a time", "cache_prompt": True, "return_tokens": True, "temperature": 0}
+    native = server.make_request("POST", "/completion", data={**req, "n_predict": 0})
+    assert native.status_code == 200
+    assert native.body["tokens_evaluated"] > 0
+    assert native.body["tokens_cached"] == native.body["tokens_evaluated"]
+    assert native.body["tokens_predicted"] == 0
+    assert native.body["tokens"] == [] and native.body["content"] == ""
+    assert native.body["stop_type"] == "limit"
+
+    for stream in (False, True):
+        body = {**req, "max_tokens": 0, "stream": stream}
+        if stream:
+            chunks = list(server.make_stream_request("POST", "/v1/completions", data=body))
+        else:
+            res = server.make_request("POST", "/v1/completions", data=body)
+            assert res.status_code == 200
+            chunks = [res.body]
+        assert len(chunks) == 1
+        assert chunks[0]["choices"][0]["text"] == ""
+        assert chunks[0]["choices"][0]["finish_reason"] == "length"
+        usage = chunks[0]["usage"]
+        assert usage["completion_tokens"] == 0
+        assert usage["total_tokens"] == usage["prompt_tokens"] > 0
+
+    one = server.make_request("POST", "/completion", data={**req, "n_predict": 1})
+    assert one.status_code == 200
+    assert one.body["tokens_predicted"] == 1
 
 
 def test_completion_stream_vs_non_stream():
