@@ -1258,6 +1258,25 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // rows whose blocks do not fill the last round of 32 lanes (GGML_METAL_MV_LANES=1)
+    for (ggml_type type : {GGML_TYPE_NVFP4, GGML_TYPE_MXFP4, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS,
+                           GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
+        for (int64_t k : {768, 1152, 2304, 2560}) {
+            if (k % ggml_blck_size(type) != 0) {
+                continue;
+            }
+            for (int64_t m : {512, 1001}) {
+                test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 4, 2, false, m, 3, k));
+            }
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1001, 1, k, {1, 1}, {1, 1}));
+        }
+    }
+    // experts of NVFP4 and MXFP4 in long prompts (GGML_METAL_MM_ID_NAX=1 GGML_METAL_MM_ID_NAX_FP4=1)
+    for (ggml_type type : {GGML_TYPE_NVFP4, GGML_TYPE_MXFP4}) {
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, 2304, 512, 1152));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, true,   320, 300, 2304));
+    }
+
     std::default_random_engine rng(0);
     for (ggml_type type : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type));
