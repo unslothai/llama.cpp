@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #define HIP_ENABLE_WARP_SYNC_BUILTINS 1
@@ -59,6 +61,7 @@ typedef uint64_t ggml_cuda_thread_mask_t;
 #define cudaDeviceSynchronize hipDeviceSynchronize
 #define cudaError_t hipError_t
 #define CUresult hipError_t
+#define CUDA_SUCCESS hipSuccess
 #define cudaErrorMemoryAllocation hipErrorOutOfMemory
 #define CUDA_ERROR_OUT_OF_MEMORY hipErrorOutOfMemory
 #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled

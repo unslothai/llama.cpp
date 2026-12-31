@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -6904,7 +6906,8 @@ private:
                     const auto n_tokens_prev = batch.size();
 
                     // TODO: maybe move branch to outside of this loop in the future
-                    if (slot.state == SLOT_STATE_STARTED) {
+                    const bool just_started = slot.state == SLOT_STATE_STARTED;
+                    if (just_started) {
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -7232,6 +7235,18 @@ private:
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
                     slot.mem.seq_rm(slot.id, p0, -1);
+
+                    // KV lending: between two requests the KV can go back to a smaller step (LLAMA_KV_LEND_SHRINK), and an expert cache that a
+                    // failed growth left small gets its size back
+                    if (just_started && batch.size() == 0 &&
+                            std::none_of(slots.begin(), slots.end(), [&](const server_slot & s) { return s.id != slot.id && s.is_processing(); })) {
+                        llama_kv_lend_trim(ctx_tgt, slot.task->n_tokens() - slot.prompt.n_tokens());
+                    }
+
+                    // KV lending: the rest of a long prompt can grow the KV in one step (LLAMA_KV_LEND_GROW_ONCE)
+                    if (slot.task->n_tokens() > slot.prompt.n_tokens()) {
+                        llama_kv_lend_prepare(ctx_tgt, slot.task->n_tokens() - slot.prompt.n_tokens());
+                    }
 
                     if (p0 == 0) {
                         slot.shares_cells = false;

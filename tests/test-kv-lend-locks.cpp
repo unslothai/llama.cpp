@@ -5,6 +5,9 @@
 //   - LLAMA_KV_LEND_KEEP_LOCKS=0 (the control) locks them again at each growth;
 //   - when the lock cannot be handed over, or the new cache gets no mapping, the growth works as before;
 //   - a growth that finds no device memory leaves nothing locked either;
+//   - LLAMA_KV_LEND_SHRINK: the KV of a new chat goes back to its first step, and that does not lock them again either;
+//   - a MoE cache that a failed growth left small gets its size back at the start of a request, once there is memory again, not before and
+//     not inside a reply (LLAMA_KV_LEND_CACHE_RETRY=0, the control: it stays small until the next growth);
 //   - the logits are bit-identical in every case.
 #define main test_moe_cache_loop_logits_main
 #include "test-moe-cache-loop-logits.cpp"
@@ -206,6 +209,7 @@ struct outcome {
     size_t n_lock = 0, n_unlock = 0; // page locks made and given back, from the load to the end
     int    n_load = 0;               // calls of host_map up to the first decode
     size_t n_lookup = 0;
+    size_t n_shrink = 0;
     bool   ok = true;
 };
 
@@ -217,9 +221,12 @@ static size_t count(const std::string & s, const char * what) {
     return n;
 }
 
-static outcome run(llama_model * model, size_t cache, bool lend, const char * keep, int refuse_at = -1, int refuse_n = 0, long free_kib = LONG_MAX) {
+static outcome run(llama_model * model, size_t cache, bool lend, const char * keep, bool once = false, int refuse_at = -1, int refuse_n = 0, long free_kib = LONG_MAX, bool back = false) {
     lend ? setenv("LLAMA_KV_LEND", "256", 1) : unsetenv("LLAMA_KV_LEND");
     keep ? setenv("LLAMA_KV_LEND_KEEP_LOCKS", keep, 1) : unsetenv("LLAMA_KV_LEND_KEEP_LOCKS");
+    once ? setenv("LLAMA_KV_LEND_GROW_ONCE", "1", 1) : unsetenv("LLAMA_KV_LEND_GROW_ONCE");
+    back ? setenv("LLAMA_KV_LEND_KEEP",   "1", 1) : unsetenv("LLAMA_KV_LEND_KEEP"); // the mock maps no chunks: the cache is made again each time
+    back ? setenv("LLAMA_KV_LEND_SHRINK", "1", 1) : unsetenv("LLAMA_KV_LEND_SHRINK");
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = 4096;
     cp.n_batch         = 192;
@@ -252,6 +259,9 @@ static outcome run(llama_model * model, size_t cache, bool lend, const char * ke
         for (int pos = 0; pos < n_total && res.ok; ) {
             const int n_left = (pos < 900 ? 900 : n_total) - pos;
             const int n = pos < 900 ? std::min(n_left, 192) : std::min(n_left, pos % 5 == 0 ? 120 : 1 + (int) (gen() % 8));
+            if (pos == 0 && once) {
+                llama_kv_lend_prepare(ctx.get(), 900);
+            }
             batch.n_tokens = 0;
             for (int i = 0; i < n; ++i) {
                 batch_add(batch, (llama_token) (((pos/300)*23 + gen() % 14) % std::min(n_vocab, 128)), pos + i);
@@ -263,12 +273,27 @@ static outcome run(llama_model * model, size_t cache, bool lend, const char * ke
             }
             pos += n;
         }
+        // two short new chats: the second one finds a short request before it
+        for (int chat = 0; chat < 2 && back && res.ok; ++chat) {
+            res.ok = llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1);
+            llama_kv_lend_trim(ctx.get(), 100);
+            batch.n_tokens = 0;
+            for (int i = 0; i < 100; ++i) {
+                batch_add(batch, (llama_token) (gen() % std::min(n_vocab, 128)), i);
+            }
+            res.ok = res.ok && llama_decode(ctx.get(), batch) == 0;
+            for (int i = 0; i < 100 && res.ok; ++i) {
+                const float * l = llama_get_logits_ith(ctx.get(), i);
+                res.logits.insert(res.logits.end(), l, l + n_vocab);
+            }
+        }
         llama_batch_free(batch);
     }
     g_cap        = SIZE_MAX;
     g_refuse_at  = -1;
     res.n_failed = count(g_log, "KV lend: growth failed");
     res.n_grow   = count(g_log, "KV lend: growth ") - res.n_failed;
+    res.n_shrink = count(g_log, "KV lend: shrink ");
     res.n_lock   = g_n_lock - lock0;
     res.n_unlock = g_n_unlock - unlock0;
     res.n_lookup = g_n_lookup - lookup0;
@@ -283,6 +308,8 @@ static void expect(bool ok, const char * what) {
         g_fail++;
     }
 }
+
+#include "test-kv-lend-retry.h"
 
 int main() {
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -353,19 +380,36 @@ int main() {
     show("lending, KEEP_LOCKS=0 (control)", ctl);
     expect(ctl.n_lock == 5*n_buf, "control: a lock at the load and at each of the 4 growths");
     // the first growth: n_buf calls to hold the locks, then n_buf of the new cache
-    const outcome no_hold = run(model.get(), cache, true, nullptr, 0, (int) n_buf);
+    const outcome no_hold = run(model.get(), cache, true, nullptr, false, 0, (int) n_buf);
     show("lending, the lock is not handed over", no_hold);
     expect(no_hold.n_grow == 4 && no_hold.n_lock == 2*n_buf, "locked again once, as before");
-    const outcome no_map = run(model.get(), cache, true, nullptr, (int) n_buf, 1);
+    const outcome no_map = run(model.get(), cache, true, nullptr, false, (int) n_buf, 1);
     show("lending, the new cache gets no mapping", no_map);
     expect(no_map.n_grow == 4 && no_map.logits.size() == ref.logits.size(), "the chat goes on");
     size_t n_failed = 0;
     for (long free_kib = 512; free_kib >= -3584; free_kib -= 256) {
-        const outcome o = run(model.get(), cache, true, nullptr, -1, 0, free_kib);
+        const outcome o = run(model.get(), cache, true, nullptr, false, -1, 0, free_kib);
         show(("lending, " + std::to_string(free_kib) + " KiB of free device memory").c_str(), o);
         n_failed += o.n_failed;
     }
     expect(n_failed > 0, "no growth ran out of device memory");
+    test_retry(model.get(), cache, false);
+    expect(g_locks.empty() && g_n_bad == 0, "retry: memory is still page-locked, or was locked twice");
+    const outcome once = run(model.get(), cache, true, nullptr, true);
+    show("lending, LLAMA_KV_LEND_GROW_ONCE=1", once);
+    expect(once.n_grow == 3 && once.n_lock == n_buf, "one growth for the first prompt");
+    const outcome ref_back = run(model.get(), 0, false, nullptr, false, -1, 0, LONG_MAX, true);
+    for (const char * keep : { (const char *) nullptr, "0" }) {
+        const outcome o = run(model.get(), cache, true, keep, false, -1, 0, LONG_MAX, true);
+        printf("%-44s growths %zu, shrinks %zu, page locks made %zu, given back %zu, still held %zu, wrong %zu\n",
+            keep == nullptr ? "lending, LLAMA_KV_LEND_SHRINK=1" : "lending, SHRINK=1, KEEP_LOCKS=0 (control)",
+            o.n_grow, o.n_shrink, o.n_lock, o.n_unlock, g_locks.size(), g_n_bad);
+        expect(ref_back.logits.size() > ref.logits.size() && o.logits.size() == ref_back.logits.size() &&
+            memcmp(o.logits.data(), ref_back.logits.data(), o.logits.size()*sizeof(float)) == 0, "the logits differ after the way back");
+        expect(o.n_grow == 4 && o.n_shrink == 1, "4 growths and one way back");
+        expect(g_locks.empty() && o.n_lock == o.n_unlock && g_n_bad == 0, "memory is still page-locked, or was locked twice");
+        expect(keep == nullptr ? o.n_lock == n_buf : o.n_lock == 7*n_buf, "locks: one for the chat; control: twice at the load, one per growth, one for the way back");
+    }
     printf(g_fail == 0 ? "OK\n" : "FAIL: %d\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }
