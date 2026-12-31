@@ -11876,14 +11876,20 @@ static vk_fa_fp8_sel ggml_vk_fa_fp8_select(ggml_backend_vk_context * ctx, const 
 // The Windows 8060S has 32 KiB LDS. With aligned dense F16 KV and full
 // 16-wide head tiles, the ordinary CM1 shader never needs its 8 KiB kvsh.
 // On by default; GGML_VK_FA_DIRECT_512=0 keeps the stock shader selection.
-static void ggml_vk_try_direct_512(const vk_device& device, vk_fa_tuning_params& params, uint32_t n, uint32_t kv) {
-    static const bool enabled = [] {
+// GGML_VK_FA_DIRECT_512=2 also takes every number of heads and every Radeon with this driver.
+static int ggml_vk_fa_direct_512_mode() {
+    static const int mode = [] {
         const char * value = getenv("GGML_VK_FA_DIRECT_512");
-        return !(value && strcmp(value, "0") == 0);
+        return value && strcmp(value, "0") == 0 ? 0 : value && strcmp(value, "2") == 0 ? 2 : 1;
     }();
-    if (!enabled || params.path != FA_SCALAR || vk_instance.device_indices.size() != 1 ||
+    return mode;
+}
+
+static void ggml_vk_try_direct_512(const vk_device& device, vk_fa_tuning_params& params, uint32_t n, uint32_t kv) {
+    const int mode = ggml_vk_fa_direct_512_mode();
+    if (mode == 0 || params.path != FA_SCALAR || (mode != 2 && vk_instance.device_indices.size() != 1) ||
         device->vendor_id != VK_VENDOR_ID_AMD || device->driver_id != vk::DriverId::eAmdProprietary ||
-        !device->fp16 || !device->uma || !strstr(device->properties.deviceName.data(), "8060S") ||
+        !device->fp16 || (mode != 2 && (!device->uma || !strstr(device->properties.deviceName.data(), "8060S"))) ||
         device->properties.limits.maxComputeSharedMemorySize != 32768 || device->subgroup_size != 64 ||
         !device->coopmat1_fa_support || !device->coopmat_support_16x16x16_f32acc ||
         !device->coopmat_support_16x16x16_f16acc) {
@@ -12440,8 +12446,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     };
     // Check the final strides, including any existing KV transpose, before
     // selecting a shader with no clamped, gathered or dequantizing loads.
-    if (HSK == 512 && HSV == 512 && N >= 64 && KV >= 1024 && neq2 == 16 && nek2 == 2 && nev2 == 2 &&
-        f32acc && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+    if (HSK == 512 && HSV == 512 && N >= 64 && KV >= 1024 && ((neq2 == 16 && nek2 == 2 && nev2 == 2) || ggml_vk_fa_direct_512_mode() == 2) &&
+        f32acc && ((k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) || (ggml_vk_fa_direct_512_mode() == 2 && k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16)) &&
         !use_sparse && gqa_ratio == 1 && !use_kv_rows && !bias_bins && gqa_tok == 1 &&
         KV % 64 == 0 && ((q_stride_eff | k_stride | v_stride) & 7) == 0 &&
         ((nbk2_eff | nbv2_eff | nbk3_eff | nbv3_eff) & 7) == 0 &&

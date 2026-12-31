@@ -3098,6 +3098,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
                 GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
     }
 
+    // Prompts of the Gemma 4 family: Q heads / KV heads 8/1, 8/2, 16/1, 16/2, 32/4
+    for (auto h : { std::array<int64_t, 2>{ 1, 8 }, { 2, 4 }, { 1, 16 }, { 2, 8 }, { 4, 8 } }) {
+        for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, h[0], {h[1], 1}, 4096, 512, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+        }
+    }
+
     // A partial prefill batch with long KV fails the scalar attention check on Adreno 830.
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, 9216, 55, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
 
