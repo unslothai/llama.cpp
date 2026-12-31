@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "convert.cuh"
 
@@ -66,4 +68,9 @@ void ggml_cuda_op_moe_tail(ggml_backend_cuda_context & ctx,
                            const ggml_tensor *         gate_w,
                            const ggml_tensor *         x,
                            const ggml_tensor *         shexp,
-                           ggml_tensor *               dst);
+                           ggml_tensor *               dst,
+                           const ggml_tensor *         misses = nullptr); // the experts are experts + misses (two passes of the MoE cache)
+
+// the same with a gate value [1, n_tokens] that is ready: dst = reduce(hits [+ misses]) + shexp * sigmoid(gate)
+void ggml_cuda_op_moe_tail_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * hits, const ggml_tensor * misses, const ggml_tensor * expert_scale,
+                                const ggml_tensor * weights, const ggml_tensor * gate, const ggml_tensor * shexp, ggml_tensor * dst);
