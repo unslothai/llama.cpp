@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1103,6 +1105,7 @@ void process_shaders() {
     string_to_spv("ssm_scan_f32", "ssm_scan_cm2.comp", {}, true, false, true);
 
     string_to_spv("pending_kvg", "pending_kvg.comp", {});
+    string_to_spv("situ_f32", "situ.comp", {});
     string_to_spv("hc_post_norm_f32", "hc_post_norm.comp", {});
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
     string_to_spv("qk_rms_pair", "qk_rms_pair.comp", {});
