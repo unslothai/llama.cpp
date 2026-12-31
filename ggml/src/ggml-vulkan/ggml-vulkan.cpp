@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-fa-hot.h"
 #include "ggml-vulkan-common.h"
 #include <atomic>
@@ -5921,6 +5923,12 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->subgroup_size = subgroup_props.subgroupSize;
         device->subgroup_size_log2 = uint32_t(log2f(float(device->subgroup_size)));
         device->uma = device->properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu;
+#ifdef _WIN32
+        const char* GGML_VK_UMA_DEVICE_LOCAL = getenv("GGML_VK_UMA_DEVICE_LOCAL");
+        device->uma_device_local = GGML_VK_UMA_DEVICE_LOCAL != nullptr && atoi(GGML_VK_UMA_DEVICE_LOCAL) != 0 && device->uma && device->vendor_id == VK_VENDOR_ID_AMD;
+        // the inputs of each token otherwise wait for one submission per tensor when the CPU cannot write into the buffer
+        device->uma_async_inputs = device->uma_device_local && atoi(GGML_VK_UMA_DEVICE_LOCAL) == 2;
+#endif
         device->rebar = ggml_vk_has_rebar(device->physical_device);
         if (sm_builtins) {
             device->shader_core_count = sm_props.shaderSMCount;
@@ -21999,7 +22007,7 @@ static void ggml_backend_vk_device_get_props(ggml_backend_dev_t dev, struct ggml
         /* .buffer_from_host_ptr  = */ false,
         /* .events                = */ true,
         /* .mmap_support          = */ !ctx->is_integrated_gpu,
-        /* .fast_async_host_input = */ false,
+        /* .fast_async_host_input = */ vk_instance.devices[ctx->device] != nullptr && vk_instance.devices[ctx->device]->uma_async_inputs,
     };
 }
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "ggml-vulkan.h"
@@ -853,6 +855,8 @@ struct vk_device_struct {
     bool uma;
     bool rebar;
     bool prefer_host_memory;
+    bool uma_device_local = false;
+    bool uma_async_inputs = false;
     bool float_controls_rte_fp16;
     bool float_controls_denorm_preserve_fp16;
     bool subgroup_basic;
