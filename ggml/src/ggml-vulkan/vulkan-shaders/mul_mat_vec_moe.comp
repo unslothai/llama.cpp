@@ -1,5 +1,4 @@
 #version 450
-// SPDX-License-Identifier: AGPL-3.0-only
 
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
@@ -82,6 +81,10 @@ layout(binding = 2) writeonly buffer D { float data_d[]; };
 layout(binding = 3) readonly buffer W { float data_w[]; };  // the routing weights
 layout(binding = 4) readonly buffer A0 { A_TYPE data_a0[]; };
 layout(binding = 5) readonly buffer A1 { A_TYPE data_a1[]; };
+#if defined(A_TYPEV4)
+layout(binding = 4) readonly buffer A0V4 { A_TYPEV4 data_a0_v4[]; };
+layout(binding = 5) readonly buffer A1V4 { A_TYPEV4 data_a1_v4[]; };
+#endif
 #if defined(A_TYPE_PACKED16)
 layout(binding = 4) readonly buffer A0Packed16 { A_TYPE_PACKED16 data_a0_packed16[]; };
 layout(binding = 5) readonly buffer A1Packed16 { A_TYPE_PACKED16 data_a1_packed16[]; };
@@ -102,7 +105,7 @@ layout(binding = 9) readonly buffer Scale1 { float data_scale1[]; };
 const uint NO_OFFSET = 0xFFFFFFFFu;
 
 // With BIAS, every projection the kernel computes has its biases.
-float bias(const bool up, const int expert, const uint row) {
+float loadbias(const bool up, const int expert, const uint row) {
     if (!BIAS) {
         return 0.0;
     }
@@ -121,23 +124,26 @@ float wscale(const bool up, const int expert, const uint row) {
 
 // Instantiate a dot product for each weight binding, so each subgroup reads a fixed binding.
 #define data_a data_a0
+#define data_a_v4 data_a0_v4
 #define data_a_packed16 data_a0_packed16
 #define data_a_packed32 data_a0_packed32
 #define data_a_packed64 data_a0_packed64
 #include "mul_mat_vec_moe_dot.glsl"
 #undef data_a
+#undef data_a_v4
 #undef data_a_packed16
 #undef data_a_packed32
 #undef data_a_packed64
 
 #define data_a data_a1
+#define data_a_v4 data_a1_v4
 #define data_a_packed16 data_a1_packed16
 #define data_a_packed32 data_a1_packed32
 #define data_a_packed64 data_a1_packed64
 #define dequantize1 dequantize1_up
 #define dequantize dequantize_up
 #define dequantize4 dequantize4_up
-#define dequantize4_2aligned dequantize4_2aligned_up
+#define dequantize4_aligned dequantize4_aligned_up
 #define get_dm get_dm_up
 #define rows_dot_generic rows_dot_generic_up
 #define rows_dot rows_dot_up
@@ -145,7 +151,7 @@ float wscale(const bool up, const int expert, const uint row) {
 #undef rows_dot
 #undef rows_dot_generic
 #undef get_dm
-#undef dequantize4_2aligned
+#undef dequantize4_aligned
 #undef dequantize4
 #undef dequantize
 #undef dequantize1
@@ -179,7 +185,7 @@ void main() {
         float bias0[MAX_ROWS];
         [[unroll]] for (uint i = 0; i < ROWS; ++i) {
             scale0[i] = expert >= 0 ? wscale(false, expert, r0 + i) : 0.0;
-            bias0[i] = expert >= 0 ? bias(false, expert, r0 + i) : 0.0;
+            bias0[i] = expert >= 0 ? loadbias(false, expert, r0 + i) : 0.0;
         }
         if (expert >= 0) {
             rows_dot(p.a_offset0 + uint(expert) * p.nb02 + r0 * (K / QUANT_K), (tok * p.nb12 + e * p.nb11) / 4, lane, acc);
@@ -227,9 +233,9 @@ void main() {
     float bias0 = 0.0, bias1 = 0.0;
     if (expert >= 0 && first && lane < ROWS) {
         scale0 = wscale(false, expert, r0 + lane);
-        bias0 = bias(false, expert, r0 + lane);
+        bias0 = loadbias(false, expert, r0 + lane);
         scale1 = wscale(true, expert, r0 + lane);
-        bias1 = bias(true, expert, r0 + lane);
+        bias1 = loadbias(true, expert, r0 + lane);
     }
     if (expert >= 0) {
         const uint ib = uint(expert) * p.nb02 + r0 * (K / QUANT_K);
@@ -240,11 +246,15 @@ void main() {
             rows_dot(p.a_offset0 + ib, b_base, part * SG + lane, acc);
         }
     }
+    // MoltenVK/spirv-cross workaround for https://github.com/KhronosGroup/SPIRV-Cross/pull/2730
+    // Avoid the subgroupAdd getting sunk into the 'res' conditional/ternary
+    [[unroll]] for (uint i = 0; i < ROWS; ++i) {
+        acc[i] = subgroupAdd(acc[i]);
+    }
     float res = 0.0;
     [[unroll]] for (uint i = 0; i < ROWS; ++i) {
-        const float r = subgroupAdd(acc[i]);
         if (lane == i) {
-            res = r;
+            res = acc[i];
         }
     }
     // The other subgroups hand their dot products to the first one.

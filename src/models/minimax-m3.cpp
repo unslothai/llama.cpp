@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 #include "llama-kv-cache-msa.h"
 #include <algorithm>
@@ -116,6 +118,28 @@ static int64_t msa_tokens_per_chunk(int64_t per_token_elems, int64_t n_tokens) {
         return e ? std::max<int64_t>(1, atoll(e)) : (int64_t) INT32_MAX;
     }();
     return std::max<int64_t>(1, std::min<int64_t>(n_tokens, max_elems / std::max<int64_t>(1, per_token_elems)));
+}
+
+llama_memory_i * llama_model_minimax_m3::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // only sparse (MSA) layers carry an indexer key cache
+    llama_kv_cache::layer_filter_cb filter_idx =
+        [&](int32_t il) { return (uint32_t) il < hparams.n_layer() && hparams.is_indexer_full(il); };
+
+    return new llama_kv_cache_msa(
+            *this,
+            params.no_alloc,
+            params.type_k,
+            params.type_v,
+            !cparams.flash_attn,
+            cparams.offload_kqv,
+            cparams.kv_unified,
+            cparams.n_ctx_seq,
+            cparams.n_seq_max,
+            hparams.n_swa,
+            hparams.swa_type,
+            nullptr,
+            filter_idx,
+            nullptr);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_minimax_m3::build_arch_graph(const llm_graph_params & params) const {
