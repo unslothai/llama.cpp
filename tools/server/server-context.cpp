@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -5196,6 +5198,52 @@ private:
         return res;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+    // the most checkpoints that this slot may hold with the new one. LLAMA_SERVER_CKPT_TOTAL=N: all slots together hold at most N, so that a single chat can use
+    // what idle slots do not. The one idle for the longest time gives up its checkpoints first, each slot keeps 2. 0 (default): --ctx-checkpoints for each slot
+    int32_t ckpt_share(const server_slot & slot) {
+        static const int32_t n_total = [] { const char * e = getenv("LLAMA_SERVER_CKPT_TOTAL"); return e == nullptr ? 0 : std::max(atoi(e), 0); }();
+        constexpr int32_t n_min = 2;
+
+        const int32_t n_max = params_base.n_ctx_checkpoints;
+        if (n_total == 0 || n_max <= n_min) {
+            return n_max;
+        }
+
+        const auto count = [](const server_slot & s) { return (int32_t) s.prompt.forks.get_before(s.prompt.checkpoints).size(); };
+
+        const int32_t n_want = std::min(n_max, count(slot) + 1);
+        while (true) {
+            int32_t       n_others = 0;
+            server_slot * from     = nullptr;
+            for (auto & other : slots) {
+                if (other.id == slot.id) {
+                    continue;
+                }
+                const int32_t n = count(other);
+                n_others += n;
+                if (n > n_min && (from == nullptr || std::make_pair(other.is_processing(), other.t_last_used) < std::make_pair(from->is_processing(), from->t_last_used))) {
+                    from = &other;
+                }
+            }
+            if (n_others + n_want <= n_total || from == nullptr) {
+                return std::clamp(n_total - n_others, std::min(n_min, n_max), n_max);
+            }
+            auto & prompt = from->prompt;
+            const int32_t n_from = count(*from);
+            prompt.forks.make_room(prompt.checkpoints, prompt.n_tokens(), -1, from->n_ckpt_kept, params_base.checkpoint_min_step, n_from, [&](const server_ckpt_forks::before & cur, bool) {
+                SLT_TRC(*from, "gives a context checkpoint to slot %d (n_tokens = %" PRId64 ", size = %.3f MiB)\n", slot.id, cur.n_tokens, (float) cur.size / 1024 / 1024);
+            });
+            if (count(*from) >= n_from) {
+                return std::clamp(n_total - n_others, std::min(n_min, n_max), n_max); // not expected
+            }
+        }
+    }
+    // SPDX-SnippetEnd
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // data_tgt: the target state saved at an in-call cut (LLAMA_SERVER_CKPT_INCALL), else it is read from ctx_tgt now
     // extra: it is only made because the prompts part here
@@ -5229,7 +5277,7 @@ private:
         }
 
         if (!extra) {
-            forks.make_room(slot.prompt.checkpoints, n_tokens_new, id_task, slot.n_ckpt_kept, params_base.checkpoint_min_step, params_base.n_ctx_checkpoints, [&](const server_ckpt_forks::before & cur, bool full) {
+            forks.make_room(slot.prompt.checkpoints, n_tokens_new, id_task, slot.n_ckpt_kept, params_base.checkpoint_min_step, ckpt_share(slot), [&](const server_ckpt_forks::before & cur, bool full) {
                 SLT_TRC(slot, "%s (n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         full ? "erasing old context checkpoint" : "erasing context checkpoint too close to a later one", cur.n_tokens, (float) cur.size / 1024 / 1024);
             });
