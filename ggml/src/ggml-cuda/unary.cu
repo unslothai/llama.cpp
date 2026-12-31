@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
 
@@ -24,6 +29,9 @@ static __device__ __forceinline__ float op_gelu(float x) {
 static __device__ __forceinline__ float op_gelu_erf(float x) {
     const float SQRT_2_INV = 0.70710678118654752440084436210484f;
 
+    if (x < -5.5f) {
+        return 0.5f*x*erfcf(-x*SQRT_2_INV);
+    }
     return 0.5f*x*(1.0f + erff(x*SQRT_2_INV));
 }
 

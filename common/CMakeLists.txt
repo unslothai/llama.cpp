@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -194,4 +196,7 @@ target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
 if (CMAKE_SYSTEM_NAME MATCHES "AIX")
     # AIX's flock() function comes from libbsd.a
     target_link_libraries(${TARGET} PRIVATE -lbsd)
+elseif (CMAKE_SYSTEM_NAME MATCHES "OS400")
+    # IBM i PASE provides flock() in libutil.
+    target_link_libraries(${TARGET} PRIVATE util)
 endif()

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -93,6 +95,9 @@ struct llama_model_loader {
         // pass w to also record it, or nullptr to only ask
         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
 
+        // bytes of the tensors add() accepted, with or without w (a no_alloc measurement too): read on demand, never resident
+        size_t bytes = 0;
+
         bool any() const {
             return !ranges.empty();
         }
@@ -106,6 +111,16 @@ struct llama_model_loader {
 
             const auto it = ranges.find(idx);
             return it == ranges.end() ? none : it->second;
+        }
+
+        size_t n_bytes() const {
+            size_t res = 0;
+            for (const auto & it : ranges) {
+                for (const auto & range : it.second) {
+                    res += range.second - range.first;
+                }
+            }
+            return res;
         }
 
         // lazy tensors are gathered on the host, so no offload setting applies to them
