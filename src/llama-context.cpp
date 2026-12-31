@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-kv-cache-hot.h"
 #include "llama-logits-bsum.h"
@@ -8767,6 +8769,8 @@ uint64_t llama_state_seq_compat_id(const llama_context * ctx) {
 
 class llama_io_write_dummy : public llama_io_write_i {
 public:
+    bool in_process() const override { return true; }
+
     llama_io_write_dummy(bool skip_tensors) : skip_tensors(skip_tensors) {}
 
     void write(const void * /* src */, size_t size) override {
@@ -8793,6 +8797,8 @@ private:
 
 class llama_io_write_host : public llama_io_write_i {
 public:
+    bool in_process() const override { return true; }
+
     llama_io_write_host(
             uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
 
@@ -8866,6 +8872,8 @@ private:
 // what llama_io_write_host writes, but only the bytes [beg, end) of it
 class llama_io_write_part : public llama_io_write_i {
 public:
+    bool in_process() const override { return true; }
+
     llama_io_write_part(uint8_t * dst, size_t len, size_t beg, size_t end) : dst(dst), len(len), beg(beg), end(end) {}
 
     void write(const void * src, size_t size) override {
@@ -9561,6 +9569,8 @@ size_t llama_context::state_seq_set_data_once(llama_seq_id seq_id, const uint8_t
 // records the bytes state_write produces, with the tensor bytes left as regions to copy later (in-call checkpoints)
 class llama_io_write_record : public llama_io_write_i {
 public:
+    bool in_process() const override { return true; }
+
     llama_io_write_record(std::vector<uint8_t> & data, std::vector<llama_context::cut_region> & regions) : data(data), regions(regions) {}
 
     void write(const void * src, size_t size) override {
@@ -9589,6 +9599,8 @@ private:
 // used only when every region was copied)
 class llama_io_write_record_raw : public llama_io_write_i {
 public:
+    bool in_process() const override { return true; }
+
     explicit llama_io_write_record_raw(llama_context::cut_snap & cs) : cs(cs) {}
 
     void write(const void * src, size_t size) override {

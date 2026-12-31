@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include <cstddef>
@@ -15,6 +17,10 @@ public:
     virtual void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
 
     virtual bool layout_only() const { return false; }
+
+    // the bytes stay in this process: rows that hold nothing may be left out, see llama_memory_recurrent::state_write.
+    // Files are written in full, so that other builds can read them
+    virtual bool in_process() const { return false; }
 
     // bytes written so far
     virtual size_t n_bytes() = 0;
