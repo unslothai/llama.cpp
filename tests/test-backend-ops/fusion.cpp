@@ -1990,8 +1990,9 @@ struct test_situ_fuse : public test_case {
     const int64_t n_ff;
     const int64_t n_used;
     const int64_t n_tokens;
+    const int     variant; // 0: as in the models, the others must not be fused. 1: a result in between is read again, 2: a scale adds a bias
 
-    test_situ_fuse(int64_t n_ff, int64_t n_used, int64_t n_tokens) : n_ff(n_ff), n_used(n_used), n_tokens(n_tokens) {}
+    test_situ_fuse(int64_t n_ff, int64_t n_used, int64_t n_tokens, int variant = 0) : n_ff(n_ff), n_used(n_used), n_tokens(n_tokens), variant(variant) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -2001,7 +2002,7 @@ struct test_situ_fuse : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR3(n_ff, n_used, n_tokens);
+        return VARS_TO_STR4(n_ff, n_used, n_tokens, variant);
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -2011,11 +2012,15 @@ struct test_situ_fuse : public test_case {
         ggml_tensor * g = ggml_view_3d(ctx, x, n_ff, n_used, n_tokens, x->nb[1], x->nb[2], 0);
         ggml_tensor * u = ggml_view_3d(ctx, x, n_ff, n_used, n_tokens, x->nb[1], x->nb[2], n_ff*x->nb[0]);
 
-        ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, g, 1.0f/3.0f)), 3.0f);
+        ggml_tensor * mid = ggml_scale_bias(ctx, g, 1.0f/3.0f, variant == 2 ? 0.5f : 0.0f);
+        ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, mid), 3.0f);
         act = ggml_mul(ctx, act, ggml_sigmoid(ctx, g));
         u   = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, u, 1.0f/5.0f)), 5.0f);
 
         ggml_tensor * out = ggml_mul(ctx, act, u);
+        if (variant == 1) {
+            out = ggml_add(ctx, out, mid);
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -7510,11 +7515,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 256, 16, 1, 1 }, 0.25f, 0.0f, 2.0f, 0.0f, "lower"));
 
-    // SNAKE activation fusion: x + sin(a*x)^2 * inv_b
     test_cases.emplace_back(new test_situ_fuse(1152, 8,  1));
     test_cases.emplace_back(new test_situ_fuse(1152, 8, 33));
     test_cases.emplace_back(new test_situ_fuse(4096, 2,  5)); // more float4 than threads
     test_cases.emplace_back(new test_situ_fuse(  62, 3,  5)); // not a multiple of 4
+    test_cases.emplace_back(new test_situ_fuse(1152, 8,  3, 1));
+    test_cases.emplace_back(new test_situ_fuse(1152, 8,  3, 2));
+
+    // SNAKE activation fusion: x + sin(a*x)^2 * inv_b
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         test_cases.emplace_back(new test_snake_fuse(type, {   5,   7, 1, 1}));   // primes sub-block
         test_cases.emplace_back(new test_snake_fuse(type, {  33,  32, 1, 1}));   // boundary
