@@ -61,6 +61,7 @@ HEADER_UPSTREAM = """
         GGML_TYPE_COUNT = 3,
     };
 """
+FOOTER = "\n## License\n\nAGPLv3\n"
 OURS_PY = 'OWNED = ("unslothai/", "danielhanchen/")\nLIMIT = 7\n\n\ndef pin():\n    return OWNED\n'
 
 
@@ -71,6 +72,7 @@ def build_repo(tmp: str) -> str:
     git(up, "init", "-q", "-b", "master")
     write(up, "ggml/include/ggml.h", HEADER_BASE)
     write(up, "src/model.cpp", "int main(){return 0;}\n")
+    write(up, "README.md", "# title\n" + "text\n" * 9)
     write(up, ".github/workflows/ci.yml", "name: CI\n")
     git(up, "add", "-A"); git(up, "commit", "-qm", "base")
 
@@ -81,11 +83,15 @@ def build_repo(tmp: str) -> str:
     # upstream moves on: a new type, so a new COUNT
     write(up, "ggml/include/ggml.h", HEADER_UPSTREAM)
     write(up, "src/model.cpp", "int main(){return 1;}\n")
+    write(up, "README.md", "# new title\n" + "text\n" * 9)
     git(up, "add", "-A"); git(up, "commit", "-qm", "upstream: add Q4_0")
 
     # the fork customises only its own tree, and drops upstream CI
     write(fork, "scripts/unsloth/repin.py", OURS_PY)
     write(fork, ".github/workflows/unsloth-prebuilt.yml", "name: prebuilt\n")
+    write(fork, "README.md", "# title\n" + "text\n" * 9 + FOOTER)
+    write(fork, "scripts/unsloth/footer.md", FOOTER)
+    write(fork, "scripts/unsloth/upstream-sync.json", '{"footer_ok": {"README.md": "scripts/unsloth/footer.md"}}\n')
     os.remove(os.path.join(fork, ".github/workflows/ci.yml"))
     git(fork, "add", "-A"); git(fork, "commit", "-qm", "unsloth: our own CI and scripts")
     git(fork, "branch", "-f", "forkmaster", "HEAD")
@@ -95,7 +101,7 @@ def build_repo(tmp: str) -> str:
 
 def merge(fork: str, name: str) -> str:
     git(fork, "checkout", "-q", "-B", name, "forkmaster")
-    p = subprocess.run(["git", "merge", "--no-commit", "--no-ff", "upstream/master"],
+    p = subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "merge", "--no-commit", "--no-ff", "upstream/master"],
                        cwd=fork, capture_output=True, text=True)
     # the fork's deletion of upstream CI conflicts as modify/delete; keep it deleted
     conf = sh(fork, "git", "diff", "--name-only", "--diff-filter=U").split()
@@ -129,6 +135,10 @@ def main() -> int:
              lambda: write(fork, "scripts/unsloth/repin.py", OURS_PY + "# upstream reflow\n")),
             ("delete our file", "content",
              lambda: os.remove(os.path.join(fork, "scripts/unsloth/repin.py"))),
+            ("README without our footer", "content",
+             lambda: write(fork, "README.md", "# new title\n" + "text\n" * 9)),
+            ("README keeps text that upstream changed", "content",
+             lambda: write(fork, "README.md", "# title\n" + "text\n" * 9 + FOOTER)),
             ("renumber a published id", "c_enums",
              lambda: write(fork, "ggml/include/ggml.h",
                            HEADER_UPSTREAM.replace("GGML_TYPE_F16 = 1", "GGML_TYPE_F16 = 5"))),

@@ -46,372 +46,659 @@
     "inkling": {
       "owner": "unslothai#378",
       "checks": [
-        { "kind": "arch",       "arch": "inkling" },
-        { "kind": "backend-op", "op": "FLASH_ATTN_EXT_BANDED" },
-        { "kind": "mtmd",       "projector": "inkling" }
+        {
+          "kind": "arch",
+          "arch": "inkling"
+        },
+        {
+          "kind": "backend-op",
+          "op": "FLASH_ATTN_EXT_BANDED"
+        },
+        {
+          "kind": "mtmd",
+          "projector": "inkling"
+        }
       ]
     },
     "inkling2": {
       "owner": null,
       "checks": [
-        { "kind": "arch",       "arch": "inkling2" },
-        { "kind": "mtmd",       "projector": "inkling2v" }
+        {
+          "kind": "arch",
+          "arch": "inkling2"
+        },
+        {
+          "kind": "mtmd",
+          "projector": "inkling2v"
+        }
       ]
     },
     "inkling2-loop": {
       "owner": null,
       "checks": [
-        { "kind": "arch",       "arch": "inkling2_loop" }
+        {
+          "kind": "arch",
+          "arch": "inkling2_loop"
+        }
       ]
     },
     "inkling2-expert-scales": {
       "owner": null,
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "scale_gran=[12]" }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT_ID",
+          "params": "scale_gran=[12]"
+        }
       ]
     },
     "inkling2-banded-attn": {
       "owner": "unslothai#386",
       "checks": [
-        { "kind": "backend-op", "op": "FLASH_ATTN_EXT_BANDED", "params": "sinks=" }
+        {
+          "kind": "backend-op",
+          "op": "FLASH_ATTN_EXT_BANDED",
+          "params": "sinks="
+        }
       ]
     },
     "glm5next": {
       "owner": "unslothai#239",
       "checks": [
-        { "kind": "arch",       "arch": "glm5-next" },
-        { "kind": "backend-op", "op": "LIGHTNING_INDEXER" }
+        {
+          "kind": "arch",
+          "arch": "glm5-next"
+        },
+        {
+          "kind": "backend-op",
+          "op": "LIGHTNING_INDEXER"
+        }
       ]
     },
     "diffusion-gemma": {
       "owner": "ggml-org#24423",
       "checks": [
-        { "kind": "arch", "arch": "diffusion-gemma" }
+        {
+          "kind": "arch",
+          "arch": "diffusion-gemma"
+        }
       ]
     },
-    "muse-spark": { "owner": null, "checks": [ { "kind": "arch", "arch": "muse-spark" }, { "kind": "mtmd", "projector": "muse-spark-audio" } ] },
-    "flint": { "owner": null, "checks": [ { "kind": "arch", "arch": "flint" } ] },
-    "beam": { "owner": null, "checks": [ { "kind": "arch", "arch": "beam" } ] },
+    "muse-spark": {
+      "owner": null,
+      "checks": [
+        {
+          "kind": "arch",
+          "arch": "muse-spark"
+        },
+        {
+          "kind": "mtmd",
+          "projector": "muse-spark-audio"
+        }
+      ]
+    },
+    "flint": {
+      "owner": null,
+      "checks": [
+        {
+          "kind": "arch",
+          "arch": "flint"
+        }
+      ]
+    },
+    "beam": {
+      "owner": null,
+      "checks": [
+        {
+          "kind": "arch",
+          "arch": "beam"
+        }
+      ]
+    },
     "nemotron-3.5": {
       "owner": null,
       "checks": [
-        { "kind": "arch", "arch": "nemotron_h_moe" },
-        { "kind": "mtmd", "projector": "nemotron_omni" }
+        {
+          "kind": "arch",
+          "arch": "nemotron_h_moe"
+        },
+        {
+          "kind": "mtmd",
+          "projector": "nemotron_omni"
+        }
       ]
     },
     "kimi-k3": {
       "owner": "unslothai#70",
       "checks": [
-        { "kind": "arch", "arch": "kimi-k3" },
-        { "kind": "mtmd", "projector": "kimik3" }
+        {
+          "kind": "arch",
+          "arch": "kimi-k3"
+        },
+        {
+          "kind": "mtmd",
+          "projector": "kimik3"
+        }
       ]
     },
     "iq1-narrow-grids": {
       "owner": "unslothai#61",
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=iq1_xs" },
-        { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=iq1_xxs" },
-        { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=iq1_xxxs" }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT",
+          "params": "type_a=iq1_xs"
+        },
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT",
+          "params": "type_a=iq1_xxs"
+        },
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT",
+          "params": "type_a=iq1_xxxs"
+        }
       ]
     },
     "iq1m-mmq": {
       "owner": "unslothai#304",
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT",    "params": "type_a=iq1_m,type_b=f32,m=129," },
-        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "type_a=iq1_m,type_b=f32,n_mats=(256|512)," }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT",
+          "params": "type_a=iq1_m,type_b=f32,m=129,"
+        },
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT_ID",
+          "params": "type_a=iq1_m,type_b=f32,n_mats=(256|512),"
+        }
       ]
     },
     "qwen4-model": {
       "owner": null,
       "checks": [
-        { "kind": "arch", "arch": "qwen4exp" }
+        {
+          "kind": "arch",
+          "arch": "qwen4exp"
+        }
       ]
     },
     "qwen4exp-mtp": {
       "owner": "unslothai#240",
       "checks": [
-        { "kind": "arch",       "arch": "qwen4exp" },
-        { "kind": "backend-op", "op": "TOPK_QSA" }
+        {
+          "kind": "arch",
+          "arch": "qwen4exp"
+        },
+        {
+          "kind": "backend-op",
+          "op": "TOPK_QSA"
+        }
       ]
     },
     "cuda-moe-prompt": {
       "owner": "unslothai#264",
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "^(?!.*dup=1)" },
-        { "kind": "backend-op", "op": "GET_ROWS" }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT_ID",
+          "params": "^(?!.*dup=1)"
+        },
+        {
+          "kind": "backend-op",
+          "op": "GET_ROWS"
+        }
       ]
     },
     "projector-registry": {
       "owner": "unslothai#176",
       "checks": [
-        { "kind": "mtmd", "projector": "*" }
+        {
+          "kind": "mtmd",
+          "projector": "*"
+        }
       ]
     },
     "penalize-prompt": {
       "owner": "unslothai#283",
       "checks": [
-        { "kind": "penalize-prompt", "field": "penalize_prompt" }
+        {
+          "kind": "penalize-prompt",
+          "field": "penalize_prompt"
+        }
       ]
     },
     "deepseek41": {
       "owner": "unslothai#332",
       "checks": [
-        { "kind": "arch",       "arch": "deepseek41" },
-        { "kind": "backend-op", "op": "GET_ROWS", "params": "type=mxfp8" },
-        { "kind": "mtmd",       "projector": "deepseek41v" }
+        {
+          "kind": "arch",
+          "arch": "deepseek41"
+        },
+        {
+          "kind": "backend-op",
+          "op": "GET_ROWS",
+          "params": "type=mxfp8"
+        },
+        {
+          "kind": "mtmd",
+          "projector": "deepseek41v"
+        }
+      ]
+    },
+    "nemochonk": {
+      "owner": null,
+      "checks": [
+        {
+          "kind": "arch",
+          "arch": "nemochonk"
+        }
       ]
     },
     "minimax-m31": {
       "owner": "unslothai#320",
       "checks": [
-        { "kind": "arch", "arch": "minimax-m3" }
+        {
+          "kind": "arch",
+          "arch": "minimax-m3"
+        }
       ]
     },
     "cuda-mmvf-rows": {
       "owner": "unslothai#400",
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=bf16,type_b=f32" },
-        { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=f16,type_b=f32" }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT",
+          "params": "type_a=bf16,type_b=f32"
+        },
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT",
+          "params": "type_a=f16,type_b=f32"
+        }
       ]
     },
     "cuda-clip-rows-fusion": {
       "owner": null,
       "checks": [
-        { "kind": "backend-op", "op": "L2_CLIP" }
+        {
+          "kind": "backend-op",
+          "op": "L2_CLIP"
+        }
       ]
     },
     "cuda-situ-fusion": {
       "owner": null,
       "checks": [
-        { "kind": "backend-op", "op": "SITU" }
+        {
+          "kind": "backend-op",
+          "op": "SITU"
+        }
       ]
     },
     "cuda-concat-flat": {
       "owner": "unslothai#418",
       "checks": [
-        { "kind": "backend-op", "op": "CONCAT", "params": "ne_a=\\[3,1024,8,1\\]" }
+        {
+          "kind": "backend-op",
+          "op": "CONCAT",
+          "params": "ne_a=\\[3,1024,8,1\\]"
+        }
       ]
     },
     "cuda-blackwell-dc-decode": {
       "owner": "unslothai#415",
       "checks": [
-        { "kind": "backend-op", "op": "FLASH_ATTN_EXT", "params": "mask_heads=24" },
-        { "kind": "backend-op", "op": "MUL_MAT", "params": "m=384,n=8,k=2304" }
+        {
+          "kind": "backend-op",
+          "op": "FLASH_ATTN_EXT",
+          "params": "mask_heads=24"
+        },
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT",
+          "params": "m=384,n=8,k=2304"
+        }
       ]
     },
     "cuda-moe-vec-rows": {
       "owner": "unslothai#417",
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "type_a=nvfp4,type_b=f32,n_mats=16,n_used=8,b=0,m=25[68],n=[248],k=(1152|512)," }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT_ID",
+          "params": "type_a=nvfp4,type_b=f32,n_mats=16,n_used=8,b=0,m=25[68],n=[248],k=(1152|512),"
+        }
       ]
     },
     "cuda-short-conv-fusion": {
       "owner": "unslothai#411",
       "checks": [
-        { "kind": "backend-op", "op": "CONV_CHAIN_FUSE" }
+        {
+          "kind": "backend-op",
+          "op": "CONV_CHAIN_FUSE"
+        }
       ]
     },
     "cuda-short-conv-in-place": {
       "owner": null,
       "checks": [
-        { "kind": "backend-op", "op": "SHORT_CONV", "params": "in_place=1" }
+        {
+          "kind": "backend-op",
+          "op": "SHORT_CONV",
+          "params": "in_place=1"
+        }
       ]
     },
     "cuda-elem-fusions": {
       "owner": "unslothai#412",
       "checks": [
-        { "kind": "backend-op", "op": "TANH_MUL_ADDSUB_FUSE" },
-        { "kind": "backend-op", "op": "ROW_NORM_DIV_FUSE" },
-        { "kind": "backend-op", "op": "ADD_RMS_NORM_FUSE" }
+        {
+          "kind": "backend-op",
+          "op": "TANH_MUL_ADDSUB_FUSE"
+        },
+        {
+          "kind": "backend-op",
+          "op": "ROW_NORM_DIV_FUSE"
+        },
+        {
+          "kind": "backend-op",
+          "op": "ADD_RMS_NORM_FUSE"
+        }
       ]
     },
     "cuda-depth-mix-fusion": {
       "owner": "unslothai#414",
       "checks": [
-        { "kind": "backend-op", "op": "DEPTH_MIX_FUSE" }
+        {
+          "kind": "backend-op",
+          "op": "DEPTH_MIX_FUSE"
+        }
       ]
     },
     "cuda-rel-bias-fa-fusion": {
       "owner": null,
       "checks": [
-        { "kind": "backend-op", "op": "FLASH_ATTN_EXT" }
+        {
+          "kind": "backend-op",
+          "op": "FLASH_ATTN_EXT"
+        }
       ]
     },
     "cuda-q8-1-reuse": {
       "owner": "unslothai#416",
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT_SHARED_SRC1" }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT_SHARED_SRC1"
+        }
       ]
     },
     "moe-cache-shared-experts": {
-      "owner": "unslothai#421",
+      "owner": null,
       "checks": [
-        { "kind": "arch", "arch": "inkling2_loop" }
+        {
+          "kind": "arch",
+          "arch": "inkling2_loop"
+        }
       ]
     },
     "cuda-few-channel-mm": {
       "owner": "unslothai#460",
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=f32,type_b=f32,m=(1|2|16),n=(1|4|8),k=2304,bs=\\[(2|3|8|9),1\\],nr=\\[1,1\\]" },
-        { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=f32,type_b=f32,m=(1280|1024),n=24,k=16,bs=\\[1,1\\],nr=\\[(2|3|8),(1|2)\\]" }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT",
+          "params": "type_a=f32,type_b=f32,m=(1|2|16),n=(1|4|8),k=2304,bs=\\[(2|3|8|9),1\\],nr=\\[1,1\\]"
+        },
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT",
+          "params": "type_a=f32,type_b=f32,m=(1280|1024),n=24,k=16,bs=\\[1,1\\],nr=\\[(2|3|8),(1|2)\\]"
+        }
       ]
     },
     "cuda-fa-vec-masked-skip": {
       "owner": "unslothai#471",
       "checks": [
-        { "kind": "backend-op", "op": "FLASH_ATTN_EXT", "params": "masked_kv=" }
+        {
+          "kind": "backend-op",
+          "op": "FLASH_ATTN_EXT",
+          "params": "masked_kv="
+        }
       ]
     },
     "cuda-fa-sparse-quant-kv-rows": {
       "owner": "unslothai#501",
       "checks": [
-        { "kind": "backend-op", "op": "FLASH_ATTN_EXT", "params": "type_K=q[48]_0,type_V=q[48]_0,permute=\\[0,2,1,3\\],kv_view=0,v_is_view_of_k=0,n_kv_max=2048" }
+        {
+          "kind": "backend-op",
+          "op": "FLASH_ATTN_EXT",
+          "params": "type_K=q[48]_0,type_V=q[48]_0,permute=\\[0,2,1,3\\],kv_view=0,v_is_view_of_k=0,n_kv_max=2048"
+        }
       ]
     },
     "cuda-hc-mix-fused": {
       "owner": "unslothai#504",
       "checks": [
-        { "kind": "backend-op", "op": "HC_MIX_FUSED" }
+        {
+          "kind": "backend-op",
+          "op": "HC_MIX_FUSED"
+        }
       ]
     },
     "cuda-mmid-grouped-gemm": {
       "owner": "unslothai#510",
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "type_a=(f16|bf16),type_b=f32,n_mats=(512|256|128),n_used=(10|8),b=[01],m=(640|1280|2048|2560),n=(512|600|1024|2048|4096|8192)," }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT_ID",
+          "params": "type_a=(f16|bf16),type_b=f32,n_mats=(512|256|128),n_used=(10|8),b=[01],m=(640|1280|2048|2560),n=(512|600|1024|2048|4096|8192),"
+        }
       ]
     },
     "cuda-mmvq-row-bound": {
       "owner": "unslothai#511",
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "type_a=(q4_0|iq4_xs|q4_K|q8_0),type_b=f32,n_mats=(32|40),n_used=(16|32),b=[01],m=(66|70),n=[124],k=(1024|2048)," }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT_ID",
+          "params": "type_a=(q4_0|iq4_xs|q4_K|q8_0),type_b=f32,n_mats=(32|40),n_used=(16|32),b=[01],m=(66|70),n=[124],k=(1024|2048),"
+        }
       ]
     },
     "cuda-li-gather-rows": {
       "owner": "unslothai#515",
       "checks": [
-        { "kind": "backend-op", "op": "LIGHTNING_INDEXER_GATHER" }
+        {
+          "kind": "backend-op",
+          "op": "LIGHTNING_INDEXER_GATHER"
+        }
       ]
     },
     "cuda-topk-few-rows": {
       "owner": "unslothai#519",
       "checks": [
-        { "kind": "backend-op", "op": "TOP_K", "params": "ne=\\[(16387|32771|4099),[13],1,1\\]" }
+        {
+          "kind": "backend-op",
+          "op": "TOP_K",
+          "params": "ne=\\[(16387|32771|4099),[13],1,1\\]"
+        }
       ]
     },
     "cuda-qsa-topk-sparse-fa": {
       "owner": "unslothai#520",
       "checks": [
-        { "kind": "backend-op", "op": "QSA_TOPK_FA" }
+        {
+          "kind": "backend-op",
+          "op": "QSA_TOPK_FA"
+        }
       ]
     },
     "cuda-mmvq-multi": {
       "owner": "unslothai#523",
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT_VEC_MULTI" }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT_VEC_MULTI"
+        }
       ]
     },
     "cuda-gdn-conv-l2": {
       "owner": "unslothai#532",
       "checks": [
-        { "kind": "backend-op", "op": "GDN_CONV_L2" }
+        {
+          "kind": "backend-op",
+          "op": "GDN_CONV_L2"
+        }
       ]
     },
     "cuda-rms-norm-mul-gate": {
       "owner": "unslothai#534",
       "checks": [
-        { "kind": "backend-op", "op": "RMS_NORM_MUL_GATE" }
+        {
+          "kind": "backend-op",
+          "op": "RMS_NORM_MUL_GATE"
+        }
       ]
     },
     "cuda-gate-mul-add": {
       "owner": "unslothai#535",
       "checks": [
-        { "kind": "backend-op", "op": "GATE_MUL_ADD" }
+        {
+          "kind": "backend-op",
+          "op": "GATE_MUL_ADD"
+        }
       ]
     },
     "cuda-mmvq-f32-multi": {
       "owner": "unslothai#539",
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT_VEC_F32_MULTI" }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT_VEC_F32_MULTI"
+        }
       ]
-    }
- ,
+    },
     "cuda-mmid-large-n-mats": {
-      "owner": "unslothai#556",
+      "owner": null,
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "n_mats=6400," }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT_ID",
+          "params": "n_mats=6400,"
+        }
       ]
     },
     "cuda-mmvq-iq-exact-scale": {
       "owner": "unslothai#559",
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT_IQ_EXACT" }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT_IQ_EXACT"
+        }
       ]
     },
     "cuda-unary-q8-1-producer": {
       "owner": "unslothai#560",
       "checks": [
-        { "kind": "backend-op", "op": "PRODUCER_MMVQ" }
+        {
+          "kind": "backend-op",
+          "op": "PRODUCER_MMVQ"
+        }
       ]
     },
     "cuda-argmax-rows": {
       "owner": "unslothai#566",
       "checks": [
-        { "kind": "backend-op", "op": "ARGMAX_ROWS" }
+        {
+          "kind": "backend-op",
+          "op": "ARGMAX_ROWS"
+        }
       ]
     },
     "cuda-hc-mix2-cluster": {
       "owner": "unslothai#563",
       "checks": [
-        { "kind": "backend-op", "op": "HC_MIX2" }
+        {
+          "kind": "backend-op",
+          "op": "HC_MIX2"
+        }
       ]
     },
     "cuda-indexer-top-k": {
       "owner": "unslothai#568",
       "checks": [
-        { "kind": "backend-op", "op": "INDEXER_TOP_K" }
+        {
+          "kind": "backend-op",
+          "op": "INDEXER_TOP_K"
+        }
       ]
     },
     "cuda-router-topk-moe": {
       "owner": "unslothai#583",
       "checks": [
-        { "kind": "backend-op", "op": "ROUTER_TOPK_MOE" }
+        {
+          "kind": "backend-op",
+          "op": "ROUTER_TOPK_MOE"
+        }
       ]
     },
     "cuda-moe-tail": {
       "owner": "unslothai#584",
       "checks": [
-        { "kind": "backend-op", "op": "MOE_TAIL" }
+        {
+          "kind": "backend-op",
+          "op": "MOE_TAIL"
+        }
       ]
     },
     "cuda-fa-vec-gqa-share": {
       "owner": "unslothai#586",
       "checks": [
-        { "kind": "backend-op", "op": "FLASH_ATTN_EXT", "params": "hsk=128,hsv=128,nh=4,nr23=\\[6,[12]\\],kv=2048,nb=1,.*type_K=q8_0,type_V=q8_0" }
+        {
+          "kind": "backend-op",
+          "op": "FLASH_ATTN_EXT",
+          "params": "hsk=128,hsv=128,nh=4,nr23=\\[6,[12]\\],kv=2048,nb=1,.*type_K=q8_0,type_V=q8_0"
+        }
       ]
     },
     "metal-q4k-small-scale": {
       "owner": "unslothai#592",
       "checks": [
-        { "kind": "backend-op", "op": "GET_ROWS", "params": "type=q4_K,.*small_scale=1" }
+        {
+          "kind": "backend-op",
+          "op": "GET_ROWS",
+          "params": "type=q4_K,.*small_scale=1"
+        }
       ]
     },
     "vulkan-iq4nl-mmv": {
       "owner": "unslothai#599",
       "checks": [
-        { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=iq4_nl,type_b=f32,m=921[68],n=[158],k=2560" }
+        {
+          "kind": "backend-op",
+          "op": "MUL_MAT",
+          "params": "type_a=iq4_nl,type_b=f32,m=921[68],n=[158],k=2560"
+        }
       ]
     },
     "vulkan-moe-fusion": {
-      "owner": "unslothai#603",
+      "owner": null,
       "checks": [
-        { "kind": "backend-op", "op": "MOE_DOWN_SUM" }
+        {
+          "kind": "backend-op",
+          "op": "MOE_DOWN_SUM"
+        }
       ]
     }
   },
   "unchecked": {
-    "unslothai#573": "iterative splitter for the GPT4O pre-tokenizer expression with combining marks (GPT4O, Granite, Inkling 2), replacing a recursive std::regex that overflows the stack on long matches; covered by test-unicode and test-tokenizer-0 in the CPU gate, and there is no feature surface of its own to probe",
     "unslothai#447": "dist sampler softmax with the same arithmetic in fewer passes (bit-identical probabilities and sampled tokens); behaviour is covered by test-sampling, and there is no feature surface of its own to probe",
-    "unslothai#448": "batch-1 Q8_0 x F32 mat-vec on NVIDIA cc >= 10.0 only; covered by test-backend-ops MUL_MAT on a Blackwell device, and no pipeline runner has one",
+    "unslothai#448": "batch-1 Q8_0 x F32 mat-vec on NVIDIA cc 10.x, consumer Blackwell (cc 12.x) only with GGML_CUDA_MMVQ_F32_ACT=1; covered by test-backend-ops MUL_MAT on a Blackwell device, and no pipeline runner has one",
     "unslothai#431": "Metal FLASH_ATTN_EXT_BANDED (prefill, vec and split-KV decode) and inline-dequant quantized and mixed K/V FA kernels; needs a Metal device, and no runner in the pipeline has one. Covered by the macOS CI job (macos-15 and macos-26: test-backend-ops FLASH_ATTN_EXT_BANDED and FLASH_ATTN_EXT, a tiny Inkling 2 KLD against CPU on every cache type, banded engaged in the pinned tree only). The CPU and CUDA paths of the op belong to #386, so a backend-op check here would pass without this pin",
     "unslothai#95": "sampling penalties indexed by token id; behaviour is covered by test-sampling, and there is no feature surface of its own to probe",
     "unslothai#149": "once-per-process HIP warning when GGML_CUDA_ENABLE_UNIFIED_MEMORY is on (=0 parsing is upstream since ggml-org#30327); needs a HIP host, and no runner in the pipeline has one",
@@ -447,12 +734,9 @@
     "unslothai#494": "llama-server defaults MTP drafts to 2 for the Qwen4-35B-A3B shape; a server default with no arch, backend-op or mtmd surface",
     "unslothai#497": "JSON schema false subschemas for items, properties and anyOf; covered by the ctests test-json-schema-to-grammar and test-json-schema, and there is no feature surface of its own to probe",
     "unslothai#498": "the default thread count is capped at the CPUs this process may use (affinity and cgroup quota); a host-environment default with no arch, backend-op or mtmd surface",
-    "unslothai#502": "multi-stream KV caches are written per stream when a layer tensor exceeds 4 GiB; it only engages with a very large unified KV cache on a GPU host, which the pipeline does not have",
-    "unslothai#259": "the MoE cache hit rate in the perf output and in llama-server /metrics; the counters only move with a MoE cache on a GPU (--moe-cache-mib), and no runner in the pipeline has one",
-    "unslothai#321": "--fit grows the ubatch of a MoE model into the device memory left after the fit (-fitu off or an explicit -ub keeps the default); it only acts with --fit on a GPU, and no runner in the pipeline has one. The flag parsing is covered by test-arg-parser",
+    "unslothai#502": "a KV layer the device cannot write in one SET_ROWS (over the backend's single-op size, e.g. Vulkan 4 GiB at 1M x4 DeepSeek-V4) stays in system memory with a warning instead of aborting at load (LLAMA_KV_HOST_FALLBACK=0 / LLAMA_KV_MERGED_WRITE_CHECK=0 off); only engages on very large KV caches, which the pipeline does not have",
     "unslothai#492": "mapped tensors are uploaded through pinned staging buffers on ROCm when available RAM is below the mapped device tensors (LLAMA_LOAD_MMAP_STAGED); a load path that needs a ROCm device, and no runner in the pipeline has one",
     "unslothai#495": "the tensors copied to a device are unmapped after an mmap load (LLAMA_MMAP_UNMAP_DEVICE=0 keeps them); it only engages when weights are uploaded to a GPU, and no runner in the pipeline has one",
-    "unslothai#544": "Qwen4-35B-A3B DFlash2 drafters read the next layer's block input (the hyper-connection mixed rows) instead of the stream mean, and the DFlash converter accepts a Qwen4 target; only draft acceptance moves, since every draft is verified against the target, and with no drafter loaded no tap is built. LLAMA_DFLASH2_HC_MEAN=1 restores the stream mean (=0 forces the mixed rows on other qwen4exp models). An end-to-end check needs a qwen4exp target plus a DFlash2 drafter GGUF and a GPU host the pipeline does not have; the qwen4exp graph itself stays covered by the qwen4-model arch check",
     "unslothai#499": "Metal qwen4exp decode kernels (short-row Q8_0 / Q5_K mat-vec, fused hyper-connection, norm and gated delta net steps); needs a Metal device, and no runner in the pipeline has one. Covered by the PR's test-backend-ops cases (MUL_MV_SCALE_SILU, MUL_MV_HC_PRE, HC_POST_NORM_MUL, HC_TAIL, NORM_MUL_SIGMUL, QSA_SELECT and the gated delta net step) on macOS. Those cases are plain ggml graphs that CPU and CUDA also run, so a backend-op check here would pass without this pin",
     "unslothai#508": "CUDA mul_mat_vec_f keeps four BF16 weight loads in flight (same arithmetic and results); covered by the cuda-mmvf-rows MUL_MAT bf16 x f32 cases on CUDA, and no pipeline runner has a GPU",
     "unslothai#512": "CUDA single-column MMVQ uses 2 rows per block on Turing only (cc 7.5); covered by test-backend-ops MUL_MAT on CUDA, and no pipeline runner has a Turing GPU",
@@ -488,18 +772,15 @@
     "unslothai#569": "ggml-alloc in-place reuse of view parents can be turned off per backend; Metal and Vulkan turn it off from graph_optimize (GGML_ALLOC_VIEW_REUSE=1 forces the reuse everywhere, =0 turns it off everywhere), CPU, CUDA and HIP are unchanged; covered by the test-alloc case the PR adds, and the Metal and Vulkan effect needs a device no pipeline runner has",
     "unslothai#588": "small decodes (at most 16 output rows in one ubatch) keep the logits rows on the device and copy only a device top-k (k = 136 from the server) plus a row sum; common_sampler takes those candidates only when they settle the k best unambiguously, else it reads the full row (LLAMA_LOGITS_TOPK=0 turns it off, on by default only for CUDA logits); no new op, it is a graph and context path that needs a GPU output device, which no pipeline runner has",
     "unslothai#589": "the scheduler hands the small host inputs of a split to the CUDA backend in one call, packed into a pinned staging buffer and scattered by one kernel (GGML_SCHED_INPUT_BATCH=0 / GGML_CUDA_INPUT_BATCH=0 turn it off; on by default in CUDA builds only, single GPU only); graph inputs are byte-identical and it needs a CUDA device, which no pipeline runner has",
-    "unslothai#591": "greedy DSpark drafts with a Markov context head are read from h_nextn instead of a per-row draft sampler (LLAMA_DSPARK_GREEDY_ARGMAX=0 restores the sampler); same draft tokens, and it needs a DSpark drafter GGUF, which test-llama-archs does not build",
     "unslothai#593": "during CUDA graph capture, KV-length strided device copies (top-k index copy, same-type strided cpy) go through a copy kernel so cudaGraphExecUpdate succeeds (GGML_CUDA_CPY_GRAPH_KERNEL=0 restores cudaMemcpy2DAsync); outside capture and on HIP / MUSA nothing changes, and graph capture needs a CUDA device, which no pipeline runner has",
     "unslothai#596": "Vulkan uploads of pageable host tensors go through a bounded host-visible ring with one synchronize when it is full (on by default, 512 MiB, only for integrated AMD devices on Linux; GGML_VK_UPLOAD_RING_MIB=0 turns it off); same bytes reach the device, and it needs a Vulkan device, which no pipeline runner has",
     "unslothai#597": "Vulkan flash attention flip is opt-in on NVIDIA (GGML_VK_FA_FLIP=1 restores it), AMD RDNA3 / RDNA4 unchanged; a shader selection change only, observable with FLASH_ATTN_EXT on an NVIDIA Vulkan device, which no pipeline runner has",
     "unslothai#600": "Vulkan supports_op refuses FLASH_ATTN_EXT when the mask width differs from K's rows or the mask rows are padded, so the graph falls back to a backend that honours the mask strides; it only changes Vulkan op support, which needs a Vulkan device, which no pipeline runner has",
     "unslothai#601": "DSpark draft graphs look up every token of the block and take the anchor rows as a strided view instead of copying the anchor tokens first (LLAMA_DSPARK_ANCHOR_CONT=1 restores the copy); the rows are exact copies, and it needs a DSpark drafter GGUF, which test-llama-archs does not build",
-    "unslothai#605": "Vulkan command buffer capture and replay for repeated small graphs (off by default on AMD, opt-in GGML_VK_ENABLE_GRAPHS=1; GGML_VK_DISABLE_GRAPHS=1 turns it off elsewhere); a scheduling change with identical outputs and no feature surface the CPU or CUDA feature matrix can probe",
     "unslothai#606": "CUDA flash-attention sparse gather for 2-4 query speculative verify batches over f16 KV (GGML_CUDA_FA_SPARSE_BATCH=0 restores); same results as the dense path, covered by test-backend-ops FLASH_ATTN_EXT on CUDA, no feature surface of its own",
     "unslothai#607": "server skips the per-step speculative prompt copy when no drafter reads the prompt (LLAMA_SERVER_SPEC_PROMPT_COPY=1 restores); a host-side copy elision with identical tokens, runtime-unobservable to the feature matrix",
     "unslothai#608": "--lora-scaled and --control-vector-scaled split at the last colon so Windows drive-letter paths parse; argument parsing only, covered by test-arg-parser in the CPU gate",
-    "unslothai#610": "CUDA keep-alive that holds multi-GPU splits out of the Windows idle clock state (GGML_CUDA_KEEPALIVE); hardware and OS specific, no output change to probe",
-    "unslothai#611": "CUDA mul_mat_vec_f one warp per row for short BF16 rows (GGML_CUDA_MMVF_BF16_WARP_ROWS=0 restores); kernel selection covered by test-backend-ops MUL_MAT on CUDA, no feature surface of its own",
+    "unslothai#610": "CUDA keep-alive that holds multi-GPU splits out of the idle clock state, off by default on every OS (GGML_CUDA_KEEPALIVE=1 opt-in); hardware and OS specific, no output change to probe",
     "unslothai#612": "CUDA fusion of the Gemma 4 FFN tail norms into one kernel (GGML_CUDA_FUSE_NORM_JOIN=0 restores); a GPU-only fusion with no feature surface the CPU feature matrix can probe",
     "unslothai#613": "CUDA fused GDN conv state kernel for prompt batches (GGML_CUDA_SSM_CONV_FUSE_PREFILL=0 restores); covered by test-backend-ops SSM_CONV on CUDA, no feature surface of its own",
     "unslothai#614": "MTP device h-rows: the row upload and the reader wait are queued on the device (LLAMA_MTP_ASYNC_HROWS=0 restores); a synchronisation change with identical tokens, runtime-unobservable",
@@ -515,7 +796,6 @@
     "unslothai#624": "Vulkan writes pageable uploads directly into host-visible device buffers, default on for discrete AMD on Linux only (GGML_VK_DIRECT_HOST_WRITE=0 off, =1 force), extends unslothai#596; upload path only, not reachable on CPU",
     "unslothai#625": "MoE cache prefers the in-graph lookup to the device lookup on one GPU (LLAMA_MOE_CACHE_PREFER_IN_GRAPH=0 or LLAMA_MOE_CACHE_DEVICE=1 restore, GGML_CUDA_GRAPH_CHUNK_JOIN=0 restores the graph cut rule), extends unslothai#251; GPU only",
     "unslothai#626": "Metal FLASH_ATTN_EXT accepts the Inkling 2 indexed relative bias (GGML_METAL_FA_INDEXED_BIAS=0 refuses it again), extends unslothai#431; Metal only, covered by test-backend-ops FLASH_ATTN_EXT on Metal",
-    "unslothai#627": "HIP tile flash attention reads q4_0 / q8_0 K/V directly, default on RDNA4 only (GGML_CUDA_FA_TILE_QUANT=0 off, =1 force elsewhere); covered by test-backend-ops FLASH_ATTN_EXT on HIP, not reachable on CPU",
     "unslothai#628": "resident KV window for the Qwen4 QSA layers, off by default (--kv-resident N / LLAMA_ARG_KV_RESIDENT opt-in, LLAMA_KV_RESIDENT=0 disables); covered by tests/test-kv-resident.cpp, no arch-level feature surface while it is off",
     "unslothai#629": "AVX2 Q8_K activation conversion on the CPU, byte-identical (GGML_CPU_AVX2_Q8_K=0 restores); same bytes as the scalar path, no feature surface of its own",
     "unslothai#631": "sampler shortlists penalized top-k rows from raw logits instead of scanning the full vocab (LLAMA_PENALTY_SCAN=0 restores); identical tokens and probabilities, runtime-unobservable",
@@ -531,12 +811,11 @@
     "unslothai#644": "llama-server wakes the yield worker only when a task waits (LLAMA_SERVER_LAZY_YIELD=0 restores); a scheduling change with identical text, runtime-unobservable",
     "unslothai#645": "keeps the full MTP draft head when the target is partially offloaded (LLAMA_MTP_DRAFT_HEAD_PARTIAL=1 restores the restricted copy), extends unslothai#538; placement only, needs a GPU fit to engage",
     "unslothai#646": "HIP gfx1201 BF16 K=320 hyper-connection up rows with four waves per workgroup, off by default (GGML_HIP_HC_UP_320=1 opt-in); hardware specific, not reachable on CPU or NVIDIA CUDA",
-    "unslothai#647": "Vulkan fuses SCALE and SiLU into the Qwen4 HC down matvec on RDNA3/4, off by default (GGML_VK_HC_DOWN_SILU=1 opt-in); hardware specific Vulkan fusion",
     "unslothai#648": "CUDA flash attention kernel for the 3-token GQA-6 D=256 verify that keeps Q8_0 K/V compressed, off by default (GGML_CUDA_FA_Q8_VERIFY6=1 opt-in); CUDA only kernel path",
     "unslothai#649": "grammar-constrained sampling scores only the top logit ranges, off by default (LLAMA_GRAMMAR_TILES=1 opt-in), extends unslothai#643; identical tokens, runtime-unobservable",
     "unslothai#650": "CUDA QSA top_k_rows with a counting sort in shared memory, default on below Ada (GGML_CUDA_TOP_K_ROWS_COUNT=0 off, =1 force); bit-identical, covered by test-backend-ops on CUDA",
     "unslothai#651": "layer-major MoE cache prompts under llama-server with MTP, DFlash and backend samplers (LLAMA_MOE_LAYER_MAJOR_SERVER=0 restores), extends unslothai#517 and unslothai#553; identical text, needs a GPU MoE cache to engage",
-    "unslothai#652": "the layer-major group borrows the compute buffers of idle draft contexts (LLAMA_MOE_LAYER_MAJOR_LEND=0 restores), extends unslothai#651; memory placement only, needs a GPU MoE cache to engage",
+    "unslothai#652": "the layer-major group borrows the compute buffers of idle draft contexts (LLAMA_MOE_LAYER_MAJOR_LEND=0 restores; LLAMA_MOE_LAYER_MAJOR_LEND_RETRY=1 opts into one lend retry on an alloc failure before splitting), extends unslothai#651; memory placement only, needs a GPU MoE cache to engage",
     "unslothai#653": "Vulkan fuses the Qwen4 recurrent Q/K RMS_NORM+SCALE pair into one dispatch on RDNA3/4, off by default (GGML_VK_QK_RMS_PAIR=1 opt-in); hardware specific Vulkan fusion",
     "unslothai#654": "CPU one-token MUL_MAT_ID local input prep, off by default (GGML_CPU_MMID_LOCAL=1 opt-in); identical results, runtime-unobservable while off",
     "unslothai#655": "fit tries one fewer prompt pass over host experts after the weights load, off by default (LLAMA_FIT_FEWER_PASSES=1 opt-in), extends unslothai#321; needs a GPU fit to engage",
@@ -548,13 +827,379 @@
     "unslothai#661": "CUDA processes the two Gemma D512 KV heads serially with one F16 conversion buffer, off by default (GGML_CUDA_FA_SERIAL_KV=1 opt-in), extends unslothai#657; CUDA only memory change",
     "unslothai#662": "the scheduler places the device copy of a large shared flash attention mask with the split inputs, off by default (GGML_SCHED_EARLY_FA_MASK=1 opt-in); allocation order only, runtime-unobservable while off",
     "unslothai#663": "Vulkan reads the Qwen4 GDN pending rows in place and batches the replay stores during MTP verify on RDNA3/4, off by default (GGML_VK_GDN_PENDING=1 opt-in); hardware specific",
-    "unslothai#664": "Vulkan produces both Qwen4 recurrent gates in the beta/alpha projection matvec on RDNA3/4, off by default (GGML_VK_GDN_BETA_GATE=1 opt-in); hardware specific",
     "unslothai#665": "Vulkan fuses the Qwen4 HC post gate with the next weighted RMS norm on RDNA3/4, off by default (GGML_VK_HC_POST_NORM=1 opt-in); hardware specific",
     "unslothai#666": "Inkling MoE cache uploads its missed down experts on the shared copy queue after the slot map, off by default (LLAMA_MOE_CACHE_INKLING_DMA=1 opt-in), extends unslothai#660; transfer overlap only, GPU only",
     "unslothai#667": "routed down experts of a spilled MoE prompt ubatch upload on a copy stream during the gate/up matmul, off by default (LLAMA_MOE_PROMPT_DOWN_DMA=1 opt-in), extends unslothai#659; transfer overlap only, GPU only",
-    "unslothai#668": "first routed up experts of a spilled MoE prompt ubatch upload on a copy stream into a small private buffer during the gate matmul, off by default (LLAMA_MOE_PROMPT_UP_DMA=1 opt-in), extends unslothai#659; transfer overlap only, GPU only",
+    "unslothai#668": "first routed up experts of a spilled MoE prompt ubatch upload on a copy stream into a small private buffer during the gate matmul, off by default (LLAMA_MOE_PROMPT_UP_DMA=1 opt-in; LLAMA_MOE_PROMPT_STAGE_ANY=1 extends it to any 3-bank or fused gate_up MoE layer), extends unslothai#659; transfer overlap only, GPU only",
     "unslothai#669": "ggml-alloc packs the Qwen3.8 Q/gate projection pair before the temporary weight copies on a single CUDA device with a host buffer, off by default (GGML_ALLOC_PACK_Q=1 opt-in); allocation placement only, numerics unchanged",
     "unslothai#670": "Qwen4 QSA k-pool generation tags reused across batch contexts, on by default (LLAMA_QSA_KPOOL_REUSE=0 turns it off); byte-identical output, covered by its own test-qsa-kpool-reuse, and there is no feature surface of its own to probe",
-    "unslothai#671": "CUDA MoE cache copies the misses of few-token lookups with a small fixed grid, off by default (GGML_CUDA_MOE_COMPACT_FETCH=1 opt-in), extends unslothai#268; transfer path only with identical text, GPU only"
+    "unslothai#671": "CUDA MoE cache copies the misses of few-token lookups with a small fixed grid, off by default (GGML_CUDA_MOE_COMPACT_FETCH=1 opt-in), extends unslothai#268; transfer path only with identical text, GPU only",
+    "unslothai#697": "ggml_gallocr_release keeps the CPU and pinned host compute buffers and the layer-major fit sums count only device buffers, on by default (GGML_GALLOCR_RELEASE_HOST=1 frees the host buffers again), stacked on unslothai#652; allocation placement only, text identical on the RTX 5070 Ti, and there is no feature surface of its own to probe",
+    "unslothai#698": "layer-major MoE cache prompt host preparation (warm input arena, direct host embedding rows, run-based SWA mask fill), off by default (LLAMA_LM_HOST_FAST=1 opt-in), on unslothai#651 merged with unslothai#332; host-side only with identical text, engagement shows as the 'LLAMA_LM_HOST_FAST=1 active' log line",
+    "unslothai#675": "CUDA fuses the qwen4exp prompt hyper-connection post, norm and q8_1 quantization, off by default (GGML_CUDA_HC_PROMPT_FUSE=1 opt-in); bit-exact, GPU only",
+    "unslothai#676": "the restricted MTP draft head reads its rows in place from the output head, opt-in with LLAMA_MTP_DRAFT_HEAD_VIEW=1 (unslothai#780 makes it the default for the dense Qwen3.5 family), on unslothai#645; memory layout only with identical text",
+    "unslothai#678": "compact 1D position mask for single-sequence causal flash attention, off by default (LLAMA_FA_POS_MASK=1 opt-in); engagement shows as its log line at the first real ubatch",
+    "unslothai#681": "Vulkan fuses the Qwen4 HC up-projection with the gated HC pre-mix into one shader on RDNA3/4, off by default (GGML_VK_HC_UP_PRE=1 opt-in); Vulkan RDNA only",
+    "unslothai#682": "DFlash2 fused grouped dynamic conv as one internal op, off by default (LLAMA_DFLASH2_CONV_FUSE=1 opt-in); output bit-identical, DFlash2 drafter only",
+    "unslothai#683": "DFlash2 restricted draft head through zero-copy row views, off by default (LLAMA_DFLASH2_HEAD_VIEW=1 opt-in); memory layout only with identical text",
+    "unslothai#688": "CUDA MMQ stream-K fixup kernel, off by default (GGML_CUDA_MMQ_FIXUP_FAST=1 opt-in); GPU only",
+    "unslothai#689": "ggml-cpu barrierless local MUL_MAT_ID input prep for all expert types, off by default (GGML_CPU_MMID_LOCAL_WIDE=1 opt-in), on unslothai#654; same results, no feature surface of its own to probe",
+    "unslothai#674": "llama-server overlaps the MTP catch-up and h_nextn readback with the target verify, off by default (LLAMA_MTP_OVERLAP_TARGET=1 opt-in); scheduling only, MTP draft path, no feature surface of its own to probe; merges the pinned unslothai#588 head and keeps the unslothai#614 read line as it is",
+    "unslothai#673": "Vulkan fuses the Qwen4 replay window update, short conv and SiLU into one shader on RDNA3/4, off by default (GGML_VK_CONV_REPLAY=1 opt-in); identical text and draft counts on the R9700, Vulkan RDNA only; merges the pinned unslothai#665 head",
+    "unslothai#680": "CUDA applies the MUL_MAT_ID weight scale inside the MoE expert reduction, off by default (GGML_CUDA_MOE_SCALE_REDUCE=1 opt-in); identical text, GPU only; merges the pinned unslothai#675 head",
+    "unslothai#685": "Vulkan fuses the Qwen4 shared-expert gate MUL_MAT+SIGMOID+MUL+ADD into one single-subgroup shader, off by default (GGML_VK_SHEXP_GATE_ADD=1 opt-in); bit-exact on the R9700, Vulkan only; merges the pinned unslothai#681 head and runs its pass from the unslothai#681 graph_optimize entry",
+    "unslothai#684": "qwen4exp compact QSA pool range mask and chunked indexer scoring, off by default (LLAMA_QSA_COMPACT_INDEXER=1 opt-in); smaller compute buffer, no feature surface of its own to probe; merges the pinned unslothai#585 head, and the host all-fit mask is skipped while the compact indexer is on",
+    "unslothai#693": "Vulkan IQ3_S/IQ3_XXS mul_mm loads LOAD_VEC_A=8 packed16 values (upstream shader change, GGML_VK_DISABLE_IQ3_LOAD_VEC8=1 restores LOAD_VEC_A=4); bit-identical results on W6800 / 7900 XTX RADV, Vulkan only, no feature surface of its own to probe",
+    "unslothai#700": "KV cache packs indexed KV rows and the causal mask in one pass, off by default (LLAMA_KV_ROW_PACK=1 opt-in); identical text, no feature surface of its own to probe",
+    "unslothai#701": "CUDA shares one Q8_0 weight load across the paired DSpark hidden and conditioning mat-vecs, off by default (opt-in env); byte-identical Inkling output, GPU only",
+    "unslothai#702": "CUDA stages the selected kv-resident rows in VRAM before sparse flash attention, off by default (GGML_CUDA_KV_RESIDENT_GATHER=1 opt-in), on the kv-resident pin; GPU only",
+    "unslothai#705": "layer-major MoE groups release back to the first-reserve compute buffer size; the grow floor (512 MiB default on GPUs of 15 GiB and more, 0 below) is kept only as headroom after a group that fits, capped near what that group needs (at least the pools' reserve), a group that would split retries with lent memory first (LEND_RETRY, on by default with the adaptive floor; LLAMA_MOE_LAYER_MAJOR_LEND_RETRY=0 off), and the MoE cache reserve is measured at load from what the largest group needs (layer-major reserve auto v2; LLAMA_MOE_LAYER_MAJOR_RESERVE_AUTO=0 restores the fixed floor, LLAMA_MOE_LAYER_MAJOR_RELEASE_TO_RESERVE=0 / LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB=0 off); memory policy on a GPU with a MoE cache, which no runner in the pipeline has; covered by test-lm-reserve and test-lm-grow-floor",
+    "unslothai#706": "a draft context shares its compute buffers with the target, off by default (LLAMA_SHARE_COMPUTE_BUFFERS=1 opt-in), and revalidates shared chunks after a release; additive rework of unslothai#703; memory only, no feature surface of its own to probe",
+    "unslothai#708": "CUDA Gemma q8_0 KV decode window in the MMA flash attention kernel, off by default (GGML_CUDA_FA_Q8_INLINE=1 opt-in); identical greedy text on a 3090, GPU only",
+    "unslothai#723": "mlock available-RAM budget: --mlock locks only what fits under available RAM (pageable fallback when RLIMIT_MEMLOCK or free RAM is short, macOS wired-memory cap) and logs it instead of failing the load; load-path memory policy with no feature surface of its own to probe, gated on AMD CI gfx1151 Linux / Windows --mlock off/on arms",
+    "unslothai#726": "HIP creates the hipBLAS handle at backend init and every CUDA/HIP backend falls back to MMVF when the handle cannot be allocated, instead of aborting mid-decode (GGML_CUDA_BLAS_PREINIT=0 GGML_CUDA_BLAS_FALLBACK=0 restore the old behavior); only engages when GPU memory is exhausted, GPU only",
+    "unslothai#725": "llama-server ends a request whose sampling inputs turn non-finite (NaN / Inf logits) with an error and clears the slot instead of emitting garbage tokens (LLAMA_SERVER_NONFINITE_GUARD=0 off); covered by its CPU server tests, no feature surface of its own to probe",
+    "unslothai#729": "--fit load ladder restacked on the DeepSeek-V4 draft hookup: projector and draft spill to CPU, n_ubatch step-down, per-context overhead and draft split pricing, a failed fit measurement refuses the unfitted load (LLAMA_FIT_ERROR_REFUSE=0 off), iGPU reserve off by default; in a memory-limited container the host headroom counts reclaimable page cache (limit - (usage - inactive_file), as the kubelet does), so a mapped model no longer makes the fit refuse; logs \"fit ladder v1\"; only engages when the plan does not fit",
+    "unslothai#730": "DeepSeek-V4 compressed KV (CSA / HCA) shared across sequences in a unified cache with per-device mirrors under layer splits, about 4x less KV at 1M x4 (LLAMA_DSV4_UNIFIED_KV=0 off); needs a DeepSeek-V4 model with --kv-unified, which the pipeline does not run",
+    "unslothai#735": "llama-server parks a sequence's KV state in host RAM when the unified KV cache fills and restores it later, byte-exact for swap parks (opt-in with --preempt-ram, recompute parks only with --preempt-recompute; same change as unslothai#712, replayed onto the round 13 set); needs --kv-unified with several concurrent requests and a full pool, which the feature matrix does not run; covered by its CPU server and seq-state tests",
+    "unslothai#736": "DeepSeek-V4 on the unified row pools reports shared cells, so KV preemption (unslothai#735) can park a DeepSeek request instead of failing it (LLAMA_DSV4_PREEMPT_POOL=0 off, -DLLAMA_DSV4_NO_PREEMPT_POOL at build time); only read on the --preempt-ram path, and the runtime check needs a DeepSeek-V4 model and two concurrent requests, which the feature matrix does not run; covered by its CPU test and the server test",
+    "unslothai#750": "HIP/CUDA graph reuse also keys on the node source types, so a replayed graph never runs a MUL_MAT_ID captured for different src types (GGML_CUDA_GRAPH_SRC_TYPE_CHECK=0 off); correctness only, needs a HIP device and the bf16 MUL_MAT_ID test-backend-ops cases, which the feature matrix does not run; covered by test-backend-ops",
+    "unslothai#733": "speculative decoding extends a fully accepted model draft with a prompt lookup continuation, off by default (LLAMA_SPEC_EXTEND=N opt-in); needs a model drafter, which the feature matrix does not run; covered by test-speculative-extend (no model)",
+    "unslothai#734": "llama-server draws the token straight from the logits row for a plain dist sampler chain (same expf path and RNG stream as dist, declines for any other chain), on by default (LLAMA_SAMPLER_RAW_DRAW=0 / LLAMA_SAMPLER_RAW_GRAMMAR=0 off); host-side sampling with no feature surface of its own to probe; covered by test-sampling (raw draw equals dist on a 200058-token vocab)",
+    "unslothai#776": "NemoChonk GDP layers roll back a rejected MTP draft in place by replaying the recurrent state (LLAMA_NEMOCHONK_RS_ROLLBACK=0 restores the checkpoint path); needs a NemoChonk GGUF with MTP heads, which the feature matrix does not run; covered by test-llama-archs (rollback equals a decode without drafts) and the GATED_DELTA_NET replay cases of test-backend-ops",
+    "unslothai#777": "NemoChonk overlaps the MoE cache fills of its shortcut layers with the token mixer, off by default (LLAMA_NEMOCHONK_MOE_PREFETCH=1 opt-in); only acts with the MoE cache on a GPU, and no runner in the pipeline has a GPU",
+    "unslothai#790": "opt-in LLAMA_SPEC_REJECT_RNG_CARRY=1 (default off: the old behaviour); speculative rejection-stream carry across a checkpoint restore in llama-server, no op or arch surface to probe",
+    "unslothai#791": "min_p / top_p settled from a short candidate list (same sampled distribution); covered by test-sampling in the CPU gate, no feature surface of its own",
+    "unslothai#792": "AVX-512 VNNI route-4 path for repacked Q4_K MUL_MAT_ID on the CPU backend; test-backend-ops compares a backend against the CPU, so a CPU-only kernel has no reference to probe here",
+    "unslothai#793": "NemoChonk layer-major prompt pair-packs expert copies (scheduling only, same results); performance, no feature surface to probe",
+    "unslothai#794": "skips the last full-attention Q and attention for output-free Qwen3.5 rows; an output-equal graph change with no op or arch surface of its own to probe",
+    "unslothai#795": "keeps the checkpoint tail in the last layer-major prompt batch (llama-server scheduling, same outputs); covered by test-ubatch-cut, no op or arch surface",
+    "unslothai#796": "opt-in KV lend (LLAMA_KV_LEND) between target and draft contexts; covered by test-kv-lend in the CPU gate, no op or arch surface",
+    "unslothai#797": "opt-in GGML_CPU_REPACK_MMID_GEMM=1 (default off); CPU-only repacked MUL_MAT_ID gemm, no CPU reference to compare against",
+    "unslothai#799": "opt-in LLAMA_MOE_CPU_MISS=1 (default off); serves MoE cache misses through the in-graph host part, needs a GPU MoE cache to engage",
+    "unslothai#801": "HIP prompt down-DMA (performance, same results); ROCm only, which the nightly legs build but this probe set does not run",
+    "unslothai#802": "CPU flash-attention query tiles (exact); CPU-only path with no separate CPU reference in test-backend-ops",
+    "unslothai#803": "CPU AMX fixes (exact); needs an AMX host (Sapphire Rapids or newer), which the nightly CPU legs do not guarantee",
+    "unslothai#804": "CPU q4_K MUL_MAT_ID gemv-order gemm, off by default (GGML_CPU_REPACK_MMID_Q4K_EXACT=1); CPU-only path with no separate CPU reference in test-backend-ops",
+    "unslothai#781": "opt-in LLAMA_SERVER_CACHE_HYBRID_KEEP=1: hybrid slot kept in the prompt cache; covered by test-server-prompt-cache",
+    "unslothai#809": "looped layers share MoE cache slots and bindings; covered by test-moe-cache-loop-share",
+    "unslothai#810": "compiler workaround for the sparse flash attention mask with CUDA 12; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#811": "DeepSeek small-batch mask; covered by the llama-context KV cases and test-llama-archs, no surface of its own",
+    "unslothai#812": "zero padded K/V rows in CUDA flash attention; covered by the attention cases of test-backend-ops on a CUDA GPU; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#789": "opt-in GGML_CPU_FP4_ROWS4: 4-row FP4 x Q8_0 dot; CPU-only path with no separate CPU reference in test-backend-ops",
+    "unslothai#787": "opt-in LLAMA_MOE_CACHE_INGRAPH_MAPPED=1: in-graph lookup and async fill for mapped experts; needs a GPU MoE cache to engage",
+    "unslothai#788": "opt-in GGML_CUDA_MMQ_FEW_MULTI=1: one launch for sibling projections; covered by the fusion cases of test-backend-ops on a CUDA GPU; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#759": "keeps the all-fit QSA graph with LLAMA_QSA_COMPACT_INDEXER=1; covered by test-qsa-compact-indexer, no op surface of its own",
+    "unslothai#760": "opt-in LLAMA_FA_POS_MASK_ROWS=1: compact position mask over kv_rows slices; covered by test-fa-pos-mask-rows",
+    "unslothai#761": "opt-in LLAMA_INKLING_BANDED_CAUSAL_SEQS=1: banded attention without the mask over several sequences; covered by test-flash-attn-banded-causal-seqs",
+    "unslothai#762": "opt-in GGML_CUDA_MOE_REDUCE_INPLACE=1: the weighted expert product reuses the expert outputs; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#764": "device argmax chain attached again after a backend_sampling request; covered by test-server-argmax-reattach, no op or arch surface",
+    "unslothai#813": "hadamard input op independent of n_tokens; covered by test-kv-cache, no op surface of its own",
+    "unslothai#720": "opt-in LLAMA_MOE_PROMPT_LEND=1: expert cache slots lent to layer-major prompt groups; covered by test-moe-cache-lend, no op or arch surface",
+    "unslothai#766": "opt-in LLAMA_SERVER_CKPT_INCALL: context checkpoints inside one decode call; covered by test-ckpt-incall, no op or arch surface",
+    "unslothai#767": "DeepSeek-V4.1 prompt prune keeps the rows before in-call checkpoint cuts; covered by test-ckpt-incall, no op or arch surface",
+    "unslothai#545": "qwen4exp pooled indexer keys scored in place during decode (CUDA graph fusion, same results); GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#780": "MTP draft head read in place: the default for the dense Qwen3.5 family (LLAMA_MTP_DRAFT_HEAD_VIEW=0 = copy), opt-in for NemoChonk (LLAMA_MTP_DRAFT_HEAD_NEMOCHONK=1); covered by test-draft-head-view",
+    "unslothai#878": "prompt progress of a stream counts decoded rows only; covered by the server tests, no op or arch surface",
+    "unslothai#879": "a sliding-window chat shorter than the window keeps its live state; covered by test-server-component",
+    "unslothai#785": "HIP graphs stay off under unified memory; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#742": "short-row matrix-vector kernels for RDNA4; covered by the op tests on that card; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#880": "opt-in GGML_CUDA_HOST_SYNC=block: the CPU sleeps while a ROCm card computes; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#881": "Metal: tiles of 32 rows for 17 to 64 rows in the M5 matrix product; covered by the MUL_MAT op tests on a Mac",
+    "unslothai#882": "CUDA: groups of mat-vecs on one input run by default on RTX 30 and RTX 40 cards, GGML_CUDA_MMVQ_GROUP decides when it is set; covered by test-backend-ops MUL_MAT_GROUP on a card and by the speed gate",
+    "unslothai#883": "a rejected draft can be taken back with three or more users; covered by test-llama-context",
+    "unslothai#884": "a prompt that waits behind other prompts gets a notice after 2 seconds; covered by the server tests",
+    "unslothai#885": "a rejected draft keeps its sliding window beside other users; covered by test-llama-context and test-batch-alloc",
+    "unslothai#886": "opt-in LLAMA_SERVER_CKPT_MIN_SPAN: no extra prompt pass for a checkpoint that saves little; covered by the server tests",
+    "unslothai#887": "prompt cache and checkpoints stop growing when the RAM runs low; covered by test-server-host-ram",
+    "unslothai#718": "Gemma-4 attention tail fused for up to 16 rows on RDNA3 and RDNA4; covered by the GEMMA4_ATTN_TAIL op tests on that card",
+    "unslothai#888": "opt-in GGML_HIP_FA_WMMA_512: head-512 prompt attention also on RDNA3.5; covered by test-fa-wmma512",
+    "unslothai#889": "opt-in GGML_HIP_FA_512_GROUP: grouped head-512 prompt attention on RDNA4; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#890": "opt-in LLAMA_MOE_PROMPT_STAGE_LOOP: the down experts of looped layers are uploaded early; covered by test-moe-cache-loop-stage",
+    "unslothai#891": "opt-in GGML_CUDA_MMQ_PIPE_ID_IQ3 and _IQ2: these weights in the pipelined expert product; covered by the op tests on a card",
+    "unslothai#892": "opt-in LLAMA_SWA_KV_MAX: sliding-window attention reads only the cells in the window; no new op, tested on ROCm only",
+    "unslothai#893": "Metal: matrix-vector products stay inside the weight when the last row group is not full; covered by the MUL_MAT op tests on a Mac",
+    "unslothai#894": "Metal, M5 family by default: query heads that share keys and values run together in one matrix product; covered by the FLASH_ATTN_EXT op tests on a Mac",
+    "unslothai#895": "Metal, M5 family by default: the short MTP draft head is read in place; covered by op tests on a Mac",
+    "unslothai#896": "opt-in LLAMA_PROMPT_ONE_PASS_MIN: long prompts in one pass; off by default",
+    "unslothai#897": "opt-in LLAMA_MOE_PROMPT_CPU: uncached experts with few tokens run on the CPU; off by default",
+    "unslothai#898": "on CUDA the smallest expert cache counts the experts of a looped layer once; covered by test-moe-cache-loop-logits",
+    "unslothai#899": "on CUDA graphs of small ubatches are kept with the MoE cache too; covered by test-moe-cache-kept-graphs, LLAMA_GRAPH_SMALL_CACHE_MOE=0 turns it off",
+    "unslothai#900": "the search for a free cell of the one-key indexer cache goes on where it stopped; acts only with LLAMA_QSA_POOL_INPLACE=1",
+    "unslothai#901": "the pool lists of the Qwen4 index are kept between graphs, LLAMA_QSA_POOL_LISTS_KEEP=0 turns it off; covered by tests/test-qsa-pool-lists.sh",
+    "unslothai#902": "CUDA: K of the sparse Qwen4 layers is written in the rope kernel again; seen in the launch gate of the release, LLAMA_QSA_SELECT_LATE=0 turns it off",
+    "unslothai#903": "Vulkan: unused shared arrays of the cooperative matrix flash attention keep 16 bytes; covered by test-backend-ops FLASH_ATTN_EXT",
+    "unslothai#904": "off by default: LLAMA_KV_LEND_DRAFT=1, the MTP draft context takes its compute buffers when it computes first; covered by test-kv-lend-keep",
+    "unslothai#905": "off by default: LLAMA_DFLASH2_SEND_MAX=N sends at most N drafted tokens to the target, one log line at start",
+    "unslothai#906": "off by default: LLAMA_SERVER_WRITE_SHARE keeps chats writing beside a long prompt; covered by test-server-step-plan",
+    "unslothai#907": "off by default: LLAMA_SERVER_PROMPT_SHARE shares the prompt steps between waiting prompts; covered by test-server-step-plan and test_prompt_share.py",
+    "unslothai#908": "--swa-full keeps the cells outside the window; covered by tools/server/tests/unit/test_swa_full.py",
+    "unslothai#909": "CPU weights stay mapped when their repacked copies do not fit in RAM; covered by test-fit-host-budget",
+    "unslothai#910": "the Qwen3.5 MTP block stops after its K/V in prompts; text LLAMA_MTP_KV_ONLY_Q35 in libllama",
+    "unslothai#911": "no host rows for sampler values that no graph returns, rows of one draft allocated at load; covered by test-output-reserve",
+    "unslothai#913": "off by default: GGML_VK_SITU=1, Vulkan runs the activation of Inkling 2 in one dispatch; covered by test-backend-ops SITU",
+    "unslothai#914": "off by default: LLAMA_MOE_CACHE_MAP_FIT=1 page-locks or copies mapped experts only if 4 GiB of RAM stay free",
+    "unslothai#915": "ROCm on gfx1151: the exact value sums of the head size 512 prompt kernel are kept in its output; covered by test-backend-ops FLASH_ATTN_EXT on a card",
+    "unslothai#916": "off by default: GGML_HIP_MMVQ_WIDE, mat-vec with 32 values per lane on RDNA4 for a few columns; one log line when LLAMA_SWA_KV_MAX is active",
+    "unslothai#917": "the memory of a checkpoint is allocated before the server waits for the device; two lines in server-context.cpp",
+    "unslothai#918": "on CUDA a server with one slot reads only the cells of the sliding window in short steps, LLAMA_SWA_KV_MAX=0 turns it off, 1 turns it on for other backends; covered by tests/llama-context/cases-kv.cpp and tests/test-swa-rows-default.cpp",
+    "unslothai#919": "opt-in --preempt-ram: a chat is parked in RAM when the context is full; covered by the server tests",
+    "unslothai#920": "a log line says whether Qwen4's pooled indexer keys are read in place; test-qsa-view-device also runs with 4 slots and prints a hash of the logits, it needs a Vulkan device",
+    "unslothai#921": "the drafter of Inkling 2 takes the softmax of its whole layer table instead of one row that Vulkan on Intel under Windows refuses; needs a Vulkan device with 64 byte offsets, which no pipeline runner has",
+    "unslothai#924": "ROCm on RDNA3: the masked value fix of #912 is out again, its test names the rounding as a known error; covered by test-flash-attn-causal on a card",
+    "unslothai#925": "LLAMA_SWA_KV_MAX is off by default again; covered by tests/test-swa-rows-default.cpp",
+    "unslothai#926": "CUDA: Qwen4 with an expert cache writes as fast as in b13656-mix-852f67f again; the sparse layers store K with a second kernel, LLAMA_QSA_SELECT_LATE=1 writes it in the rope kernel",
+    "unslothai#927": "a sliding-window chat shorter than the window goes back to a checkpoint again, LLAMA_SERVER_SWA_LIVE_REUSE=1 keeps its live state; covered by test-server-component",
+    "unslothai#928": "a Gemma 4 reply that opens a thinking channel and closes it without a name is read as no reasoning, not as an error; covered by test-chat",
+    "unslothai#929": "a K/V cache that grows or shrinks under LLAMA_KV_LEND reads the logits rows and the expert routing of the last decode before it frees the compute buffers they are in",
+    "unslothai#868": "server crash with an embedding batch and drafting without a draft model; covered by the server tests, no op or arch surface",
+    "unslothai#869": "a refused draft rollback ends one request, not the server; covered by the server tests",
+    "unslothai#870": "drafts that do not fit the batch are cut, the server no longer aborts; covered by tools/server/tests/unit/test_spec_small_batch.py",
+    "unslothai#871": "the random stream is kept after rejected drafts; covered by tools/server/tests/unit/test_spec_reject_rng_carry.py",
+    "unslothai#872": "a pending seq_cp is carried out before a state is saved or loaded; covered by test-state-seq-cp and test_seq_cp_state.py",
+    "unslothai#873": "Vulkan: softmax over more than 16384 columns keeps the row maximum; covered by test-backend-ops SOFT_MAX",
+    "unslothai#874": "Vulkan: a one row ADD stays next to the RMS_NORM that reads it; covered by test-backend-ops ADD_RMS_NORM",
+    "unslothai#875": "LLAMA_SERVER_UTF8_TAIL=0 is the old behaviour; a stream that ends inside a character sends its complete characters, shown by a replay of real vocabulary pieces",
+    "unslothai#876": "Qwen4's indexer reads its pooled keys through a view only where the device can score it, else it gathers them; LLAMA_QSA_VIEW_CHECK=0 skips the question; needs a Vulkan device, which no pipeline runner has (test-qsa-view-device)",
+    "unslothai#866": "CUDA and ROCm: a MUL_MAT that runs early no longer shares memory with the scratch of a norm; covered by test-convert-scratch-alloc on a card",
+    "unslothai#867": "CUDA: groups of mat-vecs on one input run only with GGML_CUDA_MMVQ_GROUP=1; text GGML_CUDA_MMVQ_GROUP in libggml-cuda, covered by test-backend-ops MUL_MAT_GROUP on a card and by the speed gate",
+    "unslothai#805": "opt-in LLAMA_MOE_CACHE_EARLY_RESIDENT=1: experts already in the cache are computed right after the router; covered by test-moe-early-resident",
+    "unslothai#847": "opt-in LLAMA_LAZY_LOOKAHEAD=1 and LLAMA_LAZY_READ_ONCE=1: background reads of a lazily mapped lookup table; no op or arch surface, no test in the tree",
+    "unslothai#848": "opt-in LLAMA_QSA_POOL_INPLACE=1: one indexer key per KV cell for Qwen4; off by default, logits compared by hand",
+    "unslothai#849": "an idle chat goes to the prompt cache before its cells are taken; covered by the server tests, no op or arch surface",
+    "unslothai#850": "held-back text at the end of a stream and stop strings before a split character; covered by the server tests, no op or arch surface",
+    "unslothai#851": "the replies of one request get the drafter's state too; covered by the server tests, no op or arch surface",
+    "unslothai#852": "stop reason and full text at the end of the context with a drafter; covered by the server tests, no op or arch surface",
+    "unslothai#853": "one log line when saving a sequence state is slow (LLAMA_STATE_TRACE_MS); no op or arch surface",
+    "unslothai#854": "opt-in LLAMA_KV_LEND_KEEP, _STEP, _SHRINK: the expert cache stays when lent KV memory grows or shrinks; covered by test-kv-lend-keep and test-kv-lend-locks",
+    "unslothai#855": "opt-in GGML_HIP_MOE_FFN_WMMA: routed experts of prompts in fp16 on RDNA4; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#856": "opt-in GGML_HIP_GDN_CHUNK16: gated delta net of prompts on RDNA4; covered by the op tests on that card; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#857": "opt-in GGML_HIP_HC_UPMIX: prompt hyper-connections in one launch on RDNA4; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#858": "opt-in: one bit per cell in the selection mask of Qwen4 prompts; the kernel needs an RDNA4 card",
+    "unslothai#859": "opt-in: expert router and indexer of prompts in fp16 on RDNA4; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#860": "opt-in GGML_HIP_PROMPT_GFX11: the same prompt kernels on RDNA3 and RDNA3.5; checked in emulation only",
+    "unslothai#861": "opt-in GGML_HIP_MMQ_F16_WMMA: fp16 prompt products on RDNA3 and RDNA3.5; covered by the MUL_MAT cases of test-backend-ops on that card",
+    "unslothai#862": "GGML_CUDA_FA_VEC_Q (on, 0 = off): decode kernel for q8_0 and q4_0 K/V; covered by the FLASH_ATTN_EXT cases of test-backend-ops on a CUDA GPU; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#779": "opt-in LLAMA_MOE_LAYER_MAJOR_STRIDE=1: layer-major prompt groups over several batches; covered by test-ubatch-stride",
+    "unslothai#756": "GGML_CUDA_MMQ_PIPE: pipelined Q8_0 MMQ product; covered by the MUL_MAT cases of test-backend-ops on a CUDA GPU; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#757": "GGML_CUDA_MMQ_PIPE_ID: pipelined MUL_MAT_ID expert product; covered by the MUL_MAT_ID cases of test-backend-ops on a CUDA GPU; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#814": "opt-in GGML_CUDA_FA_Q8_VERIFY6_LIST; CUDA flash attention for draft-verify batches; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#815": "opt-in GGML_CUDA_GDN_PREFILL_24; CUDA prompt kernel; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#816": "opt-in LLAMA_FA_UNIFIED_MASK=1; no test of its own, off by default",
+    "unslothai#817": "opt-in GGML_CPU_Q8_THREE=1; CPU-only path with no separate CPU reference in test-backend-ops",
+    "unslothai#784": "opt-in GGML_HIP_HC_PROMPT_FUSE=1: the gate is covered by test-hc-prompt-gate, the kernel by the fusion cases of test-backend-ops on RDNA; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#786": "GGML_CUDA_MOE_REDUCE_COL_GRID: expert reduction on a column-block grid; covered by the fusion cases of test-backend-ops on a CUDA GPU; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#819": "64-bit destination offset in the fused ROPE + SET_ROWS; covered by test-rope-set-rows-large on a GPU with room for it; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#820": "opt-in LLAMA_KV_RESIDENT_DSA=1: resident KV window for NemoChonk; covered by test-kv-resident-dsa",
+    "unslothai#754": "Vulkan head-512 flash attention shader for AMD (GGML_VK_FA_DIRECT_512=0 = off); needs that GPU",
+    "unslothai#821": "opt-in LLAMA_MOE_CPU_POOL=1: worker pool for the CPU share of the MoE cache; covered by test-moe-host-pool",
+    "unslothai#822": "opt-in GGML_HIP_MMVQ_MULTI=1 and GGML_HIP_MMVQ_DENSE_UNROLL=8; covered by the MUL_MAT and fusion cases of test-backend-ops on a ROCm GPU; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#823": "opt-in GGML_CPU_MOE_ONE_PASS=1: one job for the CPU experts of a small batch; covered by test-cpu-moe-one-pass",
+    "unslothai#824": "opt-in GGML_CPU_REPACK_Q51=1: packed Q5_1 expert banks; covered by test-cpu-repack-q51",
+    "unslothai#826": "GGML_CUDA_HOST_MAILBOX (on, 0 = off): CPU calls of the MoE cache through a mailbox; covered by test-moe-cache-ops on a CUDA GPU; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#827": "opt-in GGML_CPU_FA_V4=1: CPU flash attention over four value rows; covered by test-cpu-fa-v4",
+    "unslothai#828": "sliding-window KV cells restored after the trial of a batch; covered by test-kv-swa-prepare-holes and test-llama-archs --swa-batch, no op surface",
+    "unslothai#829": "the layer-major batch cap counts the MTP rows at their real width; covered by test-lm-batch-cap",
+    "unslothai#830": "Vulkan Q/K RMS pair in a graph with all layers; the kernel is covered by the QK_RMS_PAIR cases of test-backend-ops on a Vulkan GPU; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#719": "GGML_HIP_FA_WMMA_512: WMMA flash attention for head-512 prompt tiles, off by default; the dispatch is covered by test-fa-wmma512, the kernel by the attention cases of test-backend-ops on RDNA; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#831": "the CPU share of the MoE cache looks at the CPUs the process may use (LLAMA_MOE_CPU_LIMIT=0 = off); covered by test-cpu-limit",
+    "unslothai#832": "looped MoE layers read the seeded slots in the same prompt batch and copy cached experts on the card (LLAMA_MOE_CACHE_LOOP_COPY=0 = off); covered by test-moe-cache-loop-logits, -copy, -no-copy",
+    "unslothai#833": "layer-major prompts copy the MTP rows that go through host memory with their real width (Qwen4, DeepSeek-V4); no test: the path needs a failed device buffer",
+    "unslothai#834": "LLAMA_MOE_CACHE_INGRAPH_MAPPED=1 (off by default) accepts mapped experts; the log line \"engaged for\" shows it on a CUDA card; test-moe-cache-ingraph-mapped covers which architectures the values 1 and 2 turn on",
+    "unslothai#835": "GGML_HIP_ALLOC_RETRY_MS (300, 0 = never): a failed HIP allocation is tried again for a short time after a free; no test: it needs a nearly full AMD card",
+    "unslothai#837": "HIP tile attention sums the values in FP32 across KV tiles (GGML_CUDA_FA_FP16_SUM=1 = old sum); covered by test-fattn-sum on a ROCm GPU",
+    "unslothai#836": "Vulkan RMS_NORM with more than 65,535 rows; covered by the RMS_NORM cases of test-backend-ops on a Vulkan device with that limit",
+    "unslothai#838": "the memory plan keeps the MoE router input apart from the top-k output, so both run as one kernel; covered by test-router-topk-alloc on a GPU",
+    "unslothai#839": "GGML_CUDA_GRAPH_OOM_FALLBACK (on, 0 = abort as before): a CUDA graph that finds no device memory runs without a capture; covered by test-cuda-graph-oom on a CUDA GPU",
+    "unslothai#840": "generated Vulkan shaders do not depend on the number of tokens; GGML_VK_CODEGEN_VERBOSE=1 prints no new codegen line for a second prompt length on a Vulkan device",
+    "unslothai#841": "LLAMA_KV_LEND_GROUP_STAGING (on, 0 = as before): with LLAMA_KV_LEND a prompt group with staging slots is sized as without lending; covered by test-lm-reserve and test-kv-lend-locks on the CPU",
+    "unslothai#842": "LLAMA_MOE_LAYER_MAJOR_GROW_MIB=0 lets a prompt group grow the compute buffers by up to 512 MiB, a negative value never; shown by the 32K prompt of Gemma-4 on a 16 GB card",
+    "unslothai#931": "GGML_CUDA_CACHE_OVERLAP (off, 1 = on): graph reordering around the fills of the MoE cache, never built for ROCm; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#932": "models with a logit softcap and a head size other than 128, 256 or 512 take the usual attention; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#933": "opt-in GGML_CUDA_MMQ_PIPE_EST=1: choice between two Q8_0 products; covered by the MUL_MAT cases of test-backend-ops on a CUDA GPU; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#934": "four waves for one prompt attention kernel on RDNA2; covered by the FLASH_ATTN_EXT cases of test-backend-ops on that card; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#935": "Q4_K and Q5_K scales are loaded without a row check on gfx1151 and gfx1201; covered by the MUL_MAT cases of test-backend-ops on those cards; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#936": "a state size that cannot be read is a failed save; covered by test-server-state-size-zero",
+    "unslothai#937": "opt-in GGML_HIP_FA_128_BANDED=1: matrix attention for prompts of Inkling 2 on RDNA3 and RDNA4; covered by test-flash-attn-window and FLASH_ATTN_EXT_BANDED on that card; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#938": "opt-in GGML_HIP_MOE_FFN_SITU=1: fused expert kernels for prompts of Inkling 2 on RDNA3 and RDNA4; covered by the MOE_FFN_SITU cases of test-backend-ops on that card; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#939": "RTX 30 and older keep the older q8_0 decode kernels where they are faster; covered by the FLASH_ATTN_EXT cases of test-backend-ops on such a card; GPU only, so the nightly CPU probe has nothing to run",
+    "unslothai#940": "a draft probability that is not finite keeps the target's token; covered by test-speculative-rejection-sampling",
+    "unslothai#941": "opt-in GGML_ALLOC_PLANS=1: up to 16 kept memory plans; covered by test-alloc",
+    "unslothai#942": "LLAMA_SERVER_SWA_LIVE_REUSE (on, 0 = off): live state of a chat shorter than the sliding window; covered by test-server-component",
+    "unslothai#943": "test only: an answer behind an unnamed thinking channel of Gemma 4, in the server tests",
+    "unslothai#944": "MTP heads of Qwen3.5 without matrices of their own, opt-in LLAMA_MTP_KV_WINDOW and LLAMA_MTP_PROMPT_TAIL; covered by test-kv-draft-window",
+    "unslothai#945": "LLAMA_LOGITS_ONCE (on for CUDA, 0 = off): the logits of a verify step are held once; covered by test-backend-sampler",
+    "unslothai#946": "opt-in LLAMA_SPEC_LONG_ROWS=N: long drafts of all chats share N rows; covered by test-speculative-extend",
+    "unslothai#947": "single tokens over a quantized cache with 4 query heads per K/V head keep the older Metal kernel on M5; needs that GPU",
+    "unslothai#948": "restores of parked chats, only with --preempt-ram; covered by test-kv-cache and the server tests",
+    "unslothai#949": "kept logits of a lent KV cache; covered by test-kv-lend-keep",
+    "unslothai#950": "GGML_METAL_FA_GQA_VERIFY8 (on, 0 = off): attention tiles of 32 rows for 8 tokens on M5; covered by the FLASH_ATTN_EXT cases of test-backend-ops on that GPU",
+    "unslothai#951": "GGML_METAL_TENSOR_SUB (on, 0 = off): whole sub-blocks of k-quant weights on M5; covered by the MUL_MAT cases of test-backend-ops on that GPU",
+    "unslothai#952": "the layer count of the memory fit and the cuBLAS workspace stay right on upstream b13689 and newer; nothing changes on older bases",
+    "unslothai#953": "a reply that does not parse is passed on as text; covered by test-chat and the server tests",
+    "unslothai#954": "LLAMA_CHAT_UNION_INTEGER, LLAMA_MUSE_XML_UNION and LLAMA_SERVER_CHECK_BIAS_IDS (on, 0 = off); covered by test-chat and the server tests",
+    "unslothai#955": "DFlash2 drafts of several chats with --spec-draft-adaptive; covered by test-dflash2-batch-lengths",
+    "unslothai#956": "LLAMA_SERVER_CKPT_KEEP_RESTORED (on, 0 = off): a restored context checkpoint is not copied again; covered by the server test test_checkpoint_restore",
+    "unslothai#957": "opt-in GGML_ALLOC_GLU_INPLACE=1; the default is covered by test-alloc",
+    "unslothai#960": "a graph that reads a tensor longer than the plan of the graph allocator keeps it gets a plan of its own, GGML_ALLOC_CHECK_GRAPH=0 turns the check off; covered by test-alloc",
+    "unslothai#961": "pictures of different width and height are not encoded together, MTMD_BATCH_CHECK_SHAPE=0 turns the check off; covered by the picture check of the release",
+    "unslothai#963": "a prompt group reads picture data as a host input, LLAMA_MOE_LAYER_MAJOR_EMBD_HOST=0 turns it off; covered by the picture check of the release (one 1920x1080 picture with the expert cache)",
+    "unslothai#965": "on without a switch: which expert ids a prompt group reads; in every launch of Studio they are the same ids as before",
+    "unslothai#966": "test program only, nothing in the server changes",
+    "unslothai#967": "test program only",
+    "unslothai#968": "one more exported function, no code changes",
+    "unslothai#969": "only PLaMo 2, which could not start without it; no other model reads this value",
+    "unslothai#970": "only PLaMo 2 (src/models/plamo2.cpp)",
+    "unslothai#971": "off by default: LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1",
+    "unslothai#972": "on, only for Mirostat 1, Mirostat 2 and adaptive-p with sampled drafts; ordinary sampling and temperature 0 take the same path as before (server tests)",
+    "unslothai#973": "on with LLAMA_KV_LEND, LLAMA_KV_LEND_GROW_ANY=1 = before",
+    "unslothai#974": "off by default: LLAMA_KV_RANGE=1",
+    "unslothai#975": "kept plans off by default: only with GGML_ALLOC_PLANS=1; the correction of the check that is always on is timed in the row of planchk",
+    "unslothai#976": "row 710 inside is on for Linux, LLAMA_STATE_POPULATE=0 = before; the save itself is off",
+    "unslothai#977": "off by default: --kv-window",
+    "unslothai#978": "off by default: LLAMA_SHARE_ENCODER_BUFFERS=1",
+    "unslothai#979": "on with LLAMA_KV_LEND_STEP, LLAMA_KV_LEND_REPLY_ROOM=0 = before",
+    "unslothai#980": "off by default: LLAMA_ROWS_AHEAD, LLAMA_MOE_PROMPT_KEEP, LLAMA_KQ_MASK_FAST; the small code changes without a switch give the same results",
+    "unslothai#981": "off by default: GGML_CUDA_HC_STEP_FUSE, GGML_CUDA_Q8_1_ONCE",
+    "unslothai#982": "off by default: LLAMA_RS_PENDING_FIRST, GGML_CUDA_GET_ROWS_JOIN",
+    "unslothai#983": "off by default: GGML_CUDA_CACHE_ASSIGN_QUICK=1, LLAMA_MOE_CACHE_IDS_IN_PLACE=1",
+    "unslothai#984": "off by default: GGML_CUDA_MOE_MISS_STREAM=1",
+    "unslothai#985": "off by default: GGML_CUDA_HC_PRE_FINE=1",
+    "unslothai#986": "off by default: GGML_CUDA_MOE_STEP_TAIL=1",
+    "unslothai#987": "off by default: GGML_HIP_STEP_FUSE=1, AMD only",
+    "unslothai#988": "off by default: LLAMA_DFLASH2_P_CUM",
+    "unslothai#989": "off by default: LLAMA_MOE_LAYER_MAJOR_LOOP=1",
+    "unslothai#990": "off by default: LLAMA_MOE_PROMPT_CHAIN=1, LLAMA_MOE_PROMPT_IDS_ONCE=1",
+    "unslothai#991": "off by default: LLAMA_MOE_EXPERTS_AT=1",
+    "unslothai#992": "off by default: LLAMA_MOE_PROMPT_CHAIN=1, now also on AMD",
+    "unslothai#993": "off by default: LLAMA_DFLASH_PROMPT_TAIL=1",
+    "unslothai#994": "test program only",
+    "unslothai#995": "a correction without a switch: every graph of a prompt group keeps the devices that the build chose",
+    "unslothai#996": "on for Vulkan, GGML_VK_PREPARE_KERNELS=0 = before; the shader file only with GGML_VK_KERNEL_CACHE_DIR",
+    "unslothai#997": "on, only for a Qwen4 picture that the micro-batch cuts, LLAMA_PLE_IMAGE_HISTORY=0 = before; text prompts take the same path",
+    "unslothai#998": "on, LLAMA_BATCH_EMBD_DEV=1 = the way of llama.cpp: only requests with pictures, text prompts take the same path",
+    "unslothai#999": "on, LLAMA_SERVER_MEDIA_ROOM=0, LLAMA_SERVER_MEDIA_LORA=0 and LLAMA_SERVER_MEDIA_LAST=1 = as before: only requests with pictures or sounds, text prompts take the same path",
+    "unslothai#1000": "comment lines and license files only",
+    "unslothai#1001": "a correction for the builds with clang (macOS, Linux arm64): the same machine code with g++",
+    "unslothai#1002": "a correction without a switch: only --split-mode tensor stops being refused, a device with a registry gives the same name as before",
+    "unslothai#1006": "off by default: only with LLAMA_MOE_EXPERTS_AT=1 and LLAMA_KV_LEND=1",
+    "unslothai#1007": "off by default: LLAMA_MOE_PROMPT_CHAIN_LAYER=1, together with LLAMA_MOE_PROMPT_CHAIN=1",
+    "unslothai#1008": "off by default: GGML_CUDA_QSA_INDEX_STEP=1, GGML_CUDA_QSA_STEP_SELECT=1",
+    "unslothai#1009": "one log line only",
+    "unslothai#1010": "test program only",
+    "unslothai#1011": "on, GGML_VK_WORKER_FALLBACK=0 = as before: only when the system refuses a thread; the kernels are then built when a step needs them",
+    "unslothai#1012": "off by default: LLAMA_Q4U=1, LLAMA_SPEC_TREE_N=32",
+    "unslothai#1013": "on without a switch for K and IQ types on AMD cards, same values bit for bit; limited to RDNA 2 and RDNA 4 two pull requests later",
+    "unslothai#1014": "on without a switch for Q6_K on RX 6000 cards, same values bit for bit",
+    "unslothai#1015": "limits the change of the K and IQ kernels to RDNA 2 and RDNA 4; RDNA 3 and 3.5 keep the kernels of the last release",
+    "unslothai#1016": "on, GGML_CPU_DOT_INIT=0 = read at the first use: the same values, read once before the workers start",
+    "unslothai#1017": "on in builds without OpenMP, GGML_CPU_WIDTH_GENERATIONS=0 = as before: how the pool counts its graphs",
+    "unslothai#1018": "off by default: GGML_VK_UMA_DEVICE_LOCAL=1 or 2, only AMD integrated GPUs under Windows",
+    "unslothai#1019": "a repair of LLAMA_ROWS_AHEAD=1, which is off by default",
+    "unslothai#1020": "on, LLAMA_SERVER_CACHE_SPEC_STATE=0 = as before: only with a drafter, after a chat came back from RAM, disk or a slot file",
+    "unslothai#1021": "on without a switch: only requests with a picture or sound longer than one batch; text prompts take the same path",
+    "unslothai#1022": "on, LLAMA_SERVER_VERIFY_ROW_GUARD=0 = as before: only with a drafter, one look at the candidates of each checked token",
+    "unslothai#1023": "on, LLAMA_SPEC_RESTORE_CONFIDENCE=0 = as before: only greedy and Mirostat requests after one with sampled drafts",
+    "unslothai#1024": "on without a switch: only when the system refuses a thread; the caller then does the work itself",
+    "unslothai#1025": "on, GGML_CPU_EXPERT_CHANNEL_GUARD=0 and GGML_CUDA_HOST_MAILBOX_FALLBACK=0 = as before: only experts on the CPU",
+    "unslothai#1026": "a repair of LLAMA_SERVER_IDLE_SAVE=1, which is off by default",
+    "unslothai#1027": "a repair of GGML_CUDA_CACHE_ASSIGN_QUICK=1, which is off by default, only in the build for older cards",
+    "unslothai#1028": "a repair of LLAMA_DFLASH2_P_CUM, which is off by default",
+    "unslothai#1029": "a repair of --kv-window, which is off by default",
+    "unslothai#1030": "a repair of GGML_VK_KERNEL_CACHE_DIR, which is off by default",
+    "unslothai#1031": "on, LLAMA_SERVER_ZERO_PREDICT=0 = as before: only requests that ask for 0 tokens",
+    "unslothai#1032": "on, LLAMA_SERVER_TOKEN_PIECES=0 = as before: only the lists of n_probs and return_tokens, the text is the same",
+    "unslothai#1033": "on, LLAMA_MOE_CACHE_READER_FALLBACK=0 = as before: only when the system refuses a thread at the start",
+    "unslothai#1034": "on without a switch: only JSON schemas with a minimum of 100 or more and no maximum, or with a quantifier in a pattern",
+    "unslothai#1035": "on, GGML_CUDA_QSA_OOM_RETRY=0 = as before: only when the card has no memory to record a graph",
+    "unslothai#1036": "on, LLAMA_REASONING_BUDGET_UTF8=0 = as before: only with a reasoning budget that ends inside a character",
+    "unslothai#1037": "on, LLAMA_SERVER_EARLY_INDENT=0 = as before: only streamed requests with n_indent above 0",
+    "unslothai#1038": "a line for the compiler only",
+    "unslothai#1039": "test programs only",
+    "unslothai#1040": "off by default: LLAMA_QSA_PROMPT_RANGE=1; a small part without a switch enters the cells of a prompt faster, with the same contents",
+    "unslothai#1041": "on in builds without OpenMP, GGML_CPU_POOL_RECOVER=0 = as before: only when the system refuses a thread or the memory for it",
+    "unslothai#1042": "on, LLAMA_SPEC_SEEDED_NGRAM=0 = as before: only requests with a fixed seed and an n-gram drafter in front of one that samples",
+    "unslothai#1043": "on, GGML_VK_SAVE_FALLBACK=0 = as before: only with GGML_VK_KERNEL_CACHE_DIR, when memory runs out",
+    "unslothai#1044": "a correction without a switch: only --split-mode tensor on a single device",
+    "unslothai#1045": "off by default: LLAMA_MOE_BORROW_VISITS=1",
+    "unslothai#1046": "off by default: GGML_HIP_FA_STEP_SKIP=1, AMD only",
+    "unslothai#1047": "on for ROCm, GGML_HIP_FREE_WAIT_MS=0 = as before: only allocations of 16 MiB or more after a large free",
+    "unslothai#1048": "a correction without a switch: only programs with two models in one process",
+    "unslothai#1049": "off by default: LLAMA_MMPROJ_VISIT=1, only with --no-mmproj-offload",
+    "unslothai#1050": "on without a switch, Metal: only models with a transposed convolution, such as vocoders and audio decoders; the same values",
+    "unslothai#1051": "on without a switch, Metal: only convolutions, such as image encoders, Whisper and vocoders; the same values",
+    "unslothai#1052": "on without a switch, Metal: copies between equal shapes; the same values",
+    "unslothai#1053": "on without a switch, Metal: only models with the snake activation, such as audio codecs; differs from the single operations by rounding",
+    "unslothai#1054": "off by default: GGML_CUDA_HC_UPMIX=1, 2 or 3, together with GGML_CUDA_HC_PROMPT_FUSE=1",
+    "unslothai#1055": "on for ROCm, GGML_CUDA_BLAS_PREINIT_COPY=1 = as before: only the queues that upload experts, 89 MiB less each",
+    "unslothai#1056": "on for ROCm, GGML_CUDA_BLAS_PREINIT_COPY=1 = as before: three more queues that only copy",
+    "unslothai#1057": "on for ROCm, GGML_HIP_FREE_WAIT_MS=0 = no wait at all: the wait is left out where 1 GiB stays free beside the new buffer",
+    "unslothai#1059": "no change at run time: a start value for GCC 11, and on Windows the CUDA word for always inline",
+    "unslothai#1061": "no change at run time: these cards never run the kernels, only the CUDA 12 build for older cards reads another text",
+    "unslothai#1063": "on, LLAMA_MUSE_XML_UNION=0 = every union with string is the string; covered by test-chat",
+    "unslothai#1064": "off by default: LLAMA_MOE_PROMPT_JOIN=2, only together with LLAMA_MOE_PROMPT_CHAIN_LAYER=1",
+    "unslothai#1065": "off by default: part of LLAMA_MOE_PROMPT_JOIN=2",
+    "unslothai#1066": "off by default: part of LLAMA_MOE_PROMPT_JOIN=2",
+    "unslothai#1067": "off by default: part of LLAMA_MOE_PROMPT_JOIN=2",
+    "unslothai#1068": "only with LLAMA_PROMPT_ONE_PASS_MIN, which is off by default",
+    "unslothai#1069": "off by default: LLAMA_MOE_PROMPT_PACE=1, together with LLAMA_MOE_PROMPT_CHAIN_LAYER=1; covered by test-prompt-pace",
+    "unslothai#1070": "off by default: LLAMA_MOE_PROMPT_CHAIN_MOVED=1, together with LLAMA_MOE_PROMPT_CHAIN_LAYER=1; covered by test-moe-prompt-moved",
+    "unslothai#1071": "off by default: LLAMA_MOE_PROMPT_CHAIN_MAPPED=1, together with LLAMA_MOE_PROMPT_CHAIN_LAYER=1; covered by test-moe-prompt-mapped",
+    "unslothai#1072": "a new setting, its default is the value of before (1000 ms)",
+    "unslothai#1073": "off by default: GGML_ALLOC_PLANS_COPIES=1; covered by test-alloc",
+    "unslothai#1074": "on with --kv-unified-preempt (default), comment lines in the stream only; covered by tools/server/tests/unit/test_kv_preempt.py",
+    "unslothai#1075": "on, LLAMA_SERVER_PREEMPT_DECODE_TIME=0 = as before: only when chats take turns because the context is full",
+    "unslothai#1076": "off by default: GGML_CUDA_KEEPALIVE_FILL=1; needs several CUDA cards",
+    "unslothai#1077": "only with GGML_HIP_LENDABLE=1, which is off by default",
+    "unslothai#1078": "on for AMD cards, GGML_VK_IQ4_NL_MMV=0 = upstream's shader; needs a Vulkan device, no pipeline runner has one",
+    "unslothai#1079": "only with LLAMA_MOE_PROMPT_LEND=1; covered by test-kv-lend-keep",
+    "unslothai#1080": "off by default: LLAMA_SERVER_PASS_PAUSED=1; covered by tools/server/tests/unit/test_kv_preempt.py",
+    "unslothai#1081": "off by default: GGML_METAL_FA_SPARSE_TENSOR=1; needs an M5 or A19 and macOS 26.2",
+    "unslothai#1083": "a repair without a switch; every Linux x64 package is checked with 54 small products before it is published",
+    "unslothai#1087": "always on for RDNA2, no switch; the other cards keep their code",
+    "unslothai#1088": "clang builds for Linux x64 only; covered by test-cpu-new-threads",
+    "unslothai#1089": "off by default: LLAMA_SERVER_PASS_PAUSED=1 together with --preempt-ram; covered by the server tests",
+    "unslothai#1090": "off by default: LLAMA_SERVER_PREEMPT_RESUME_ROOM=1 together with --preempt-ram; covered by the server tests",
+    "unslothai#1091": "always on for CUDA and ROCm; covered by test-top-k-order and test-backend-ops",
+    "unslothai#1092": "off by default: GGML_HIP_MMVQ_WIDE=1",
+    "unslothai#1093": "always on where the second stream is; GGML_CUDA_DISABLE_MIXER_STREAM=1 turns the stream off; covered by test-cuda-mixer-rot",
+    "unslothai#1094": "on, LLAMA_RS_STATE_SKIP_PENDING=0 = as before; covered by test-llama-archs",
+    "unslothai#1095": "off by default: two switches, M5 only",
+    "unslothai#1096": "off by default: GGML_METAL_FA_SPARSE_TENSOR=1",
+    "unslothai#1097": "off by default: GGML_METAL_CONV_ROWS=1",
+    "unslothai#1098": "off by default: GGML_METAL_GDN_BLOCKS=1",
+    "unslothai#1099": "always on: a fault; covered by test-backend-ops GATED_DELTA_NET",
+    "unslothai#1100": "off by default: GGML_HIP_FA_256_Q8=1 with GGML_HIP_FA_256_GROUP=1",
+    "unslothai#1101": "always on: runs only after a failed request; covered by the server test test_nonfinite_guard",
+    "unslothai#1102": "always on for products that ask for BF16 or F32 precision; covered by test-backend-ops MUL_MAT",
+    "unslothai#1103": "when the RAM is short each chat keeps its last two checkpoints; on by default, LLAMA_SERVER_RAM_KEEP_CKPT=0 gives the earlier way back; covered by test_ram_short.py and test-server-host-ram",
+    "unslothai#1104": "a chat that the prompt cache does not take stays in its slot; on by default, LLAMA_SERVER_RAM_KEEP_CKPT=0 gives the earlier way back; covered by test_cache_refused.py and test-server-host-ram",
+    "unslothai#1062": "on, LLAMA_SERVER_CKPT_FORK_MIN=0 = as before; covered by the server test test_checkpoint_fork",
+    "unslothai#1085": "off by default: LLAMA_QSA_PROMPT_GROUP and GGML_VK_MOE_SUM; covered by test-qsa-groups",
+    "unslothai#1106": "on for ROCm on Linux, GGML_HIP_STAGED_COPY=0 = as before; covered by test-staged-copy on a real card",
+    "unslothai#1107": "always on for AMD cards: a fault; covered by test-backend-ops FLASH_ATTN_EXT on a real card",
+    "unslothai#1117": "always on with the checkpoints kept under short RAM; LLAMA_SERVER_RAM_KEEP_CKPT=0 gives the earlier way back; covered by test-server-host-ram",
+    "unslothai#1118": "on, LLAMA_SERVER_CACHE_KEEP_CKPT=0 = as before; covered by test-server-prompt-cache",
+    "unslothai#1119": "on, LLAMA_SERVER_CACHE_KEEP_CKPT=0 and LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before, LLAMA_SERVER_CACHE_DISK_EVICT=0 for the disk part; covered by test-server-prompt-cache and test_cache_disk.py",
+    "unslothai#1120": "on, LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before; covered by test-server-host-ram",
+    "unslothai#1121": "on for CUDA, LLAMA_QSA_ALLFIT_MAX_TOKENS=0 = as before; covered by test-qsa-allfit-limit",
+    "unslothai#1122": "on for AMD cards on Linux, GGML_VK_FREE_WAIT_MS=0 = as before; covered by test-vk-free-wait on a real card",
+    "unslothai#1123": "on for RTX 20 and newer, attention without a mask also for RDNA3 and RDNA4; GGML_CUDA_FA_VALUE_SUM=f16 = long texts as before; covered by test-backend-ops FLASH_ATTN_EXT",
+    "unslothai#1124": "always on: a fault; covered by test-backend-ops TOPK_MOE",
+    "unslothai#1125": "always on: at most 256 MiB are pinned at a time; covered by test-backend-tensor",
+    "unslothai#1126": "always on for cards before compute capability 6.1; the crash needs such a card",
+    "unslothai#1127": "always on for cards before Turing; measured on a GTX 1080 Ti",
+    "unslothai#1128": "on, LLAMA_CPU_HYBRID_TOPOLOGY=0 = as before; covered by test-cpu-hybrid-cores",
+    "unslothai#1129": "on, LLAMA_FIT_USER_OVERRIDES=0 = as before; covered by tests/test-fit-user-overrides.sh",
+    "unslothai#1130": "on, --fit-ubatch off = no growth; measured on an R9700",
+    "unslothai#1131": "on for Windows, GGML_CUDA_GRAPH_OOM_TRY=0 = as before; covered by test-cuda-graph-oom",
+    "unslothai#1132": "off by default: LLAMA_KV_LEND_SKIP_REFUSED=1; covered by test-kv-lend-step",
+    "unslothai#1133": "on, only with LLAMA_SERVER_WRITE_SHARE, LLAMA_SERVER_WRITE_SKIP_HELD=0 = as before; covered by the server test test_preempt_progress",
+    "unslothai#1134": "on, LLAMA_STATE_HUGE_STALL=0 = as before; covered by test-state-alloc-stall",
+    "unslothai#1135": "on for AMD, GGML_VK_ARGMAX_TOPK=0 = as before; covered by test-vk-defaults and test-backend-ops",
+    "unslothai#1136": "off by default: LLAMA_MOE_CACHE_PIN_MAX_MIB; covered by test-moe-early-resident",
+    "unslothai#1137": "on for Vulkan cards, LLAMA_INKLING_SHARE_CHUNK_MASK=0 = as before; the slices need a context that the tests do not have",
+    "unslothai#1138": "always on: a step that the card cannot do goes to the processor; covered by test-backend-ops MUL_MAT_PREC_ACC_BF16",
+    "unslothai#1139": "tests only"
   }
 }

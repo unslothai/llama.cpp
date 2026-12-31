@@ -315,7 +315,9 @@ def main() -> int:
     ref = args.ref or f"refs/tags/{tag}"
     source_repo = args.source_repo
     base_tag = args.base_tag or tag
-    pr_set = json.loads(args.pr_set)
+    # The resolve step leaves the url out to keep the list short; the manifest names it.
+    pr_set = [{**{k: p[k] for k in ("repo", "number", "sha")}, "url": f"https://github.com/{p['repo']}/pull/{p['number']}/commits/{p['sha']}", **p}
+              for p in json.loads(args.pr_set)]
     # Upstream release assets exist only for a vanilla build of an upstream tag
     # (a mix build's merged tree exists in no repo, only in its release assets).
     is_upstream_release = source_repo == UPSTREAM_REPO and ref == f"refs/tags/{tag}" and not pr_set

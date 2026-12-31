@@ -39,6 +39,8 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ship_licenses import own_files
+
 # Force C locale so tool output (readelf/otool) is not localized.
 _C_ENV = {**os.environ, "LC_ALL": "C", "LANG": "C"}
 
@@ -166,7 +168,7 @@ class WindowsStrategy(PlatformStrategy):
     # No portable readelf/otool equivalent; the project's own DLLs live beside
     # the binaries in build/bin/Release, so bundle those by name convention.
     # libomp: the Windows arm64 CPU bundle is a clang build with GGML_OPENMP=ON
-    # and carries the VS LLVM redist's libomp140.aarch64.dll beside the binaries.
+    # and carries LLVM's libomp.dll (GGML_OPENMP_FETCH) beside the binaries.
     # ggml-cpu.dll imports it by name, so a curated bundle built from that tree
     # (the arm64 CUDA leg) has to keep it or nothing in the bundle loads.
     LOCAL_DLL_PREFIXES = ("ggml", "llama", "mtmd", "libomp")
@@ -304,14 +306,22 @@ def write_metadata(stage: Path, strategy: PlatformStrategy, cfg: dict, sms: list
     licenses = [f"Third-party licenses bundled with this llama.cpp prebuilt ({cfg['tag']}).",
                 f"Source: https://github.com/{cfg['source_repo']} @ {cfg['commit']}", ""]
     src = Path(cfg["src_dir"])
-    if (src / "LICENSE").is_file():
-        licenses += ["=== llama.cpp LICENSE ===", (src / "LICENSE").read_text(), ""]
+    own_files(src, stage)
+    licenses += ["=== llama.cpp LICENSE ===", (src / "LICENSE").read_text(encoding="utf-8"), ""]
     lic_dir = src / "licenses"
     if lic_dir.is_dir():
         for lic in sorted(lic_dir.glob("*")):
             if lic.is_file():
-                licenses += [f"=== {lic.name} ===", lic.read_text(), ""]
-    (stage / "THIRD_PARTY_LICENSES.txt").write_text("\n".join(licenses))
+                licenses += [f"=== {lic.name} ===", lic.read_text(encoding="utf-8"), ""]
+    # Written by linux_host_libs.py for a library it added beside the build's own.
+    added = Path(cfg["bin_dir"]) / "THIRD_PARTY_LICENSES.txt"
+    if added.is_file():
+        licenses += [added.read_text(encoding="utf-8"), ""]
+    # A bundle composed from the Windows CPU bundle ships that build's libomp.dll.
+    omp_license = Path(cfg["bin_dir"]) / "LICENSE-LLVM-OpenMP"
+    if omp_license.is_file():
+        licenses += ["=== LLVM OpenMP (libomp) ===", omp_license.read_text(encoding="utf-8"), ""]
+    (stage / "THIRD_PARTY_LICENSES.txt").write_text("\n".join(licenses), encoding="utf-8")
 
     info = {
         "upstream_tag": cfg["tag"],
@@ -345,7 +355,7 @@ def write_metadata(stage: Path, strategy: PlatformStrategy, cfg: dict, sms: list
         info["cuda_runtime_bundled"] = runtime["bundled"]
         info["cuda_runtime_libraries"] = runtime["libraries"]
         info["cuda_runtime"] = runtime["text"]
-    (stage / "UNSLOTH_PREBUILT_INFO.json").write_text(json.dumps(info, indent=2))
+    (stage / "UNSLOTH_PREBUILT_INFO.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
 
     build_info = [
         f"llama.cpp version: {cfg['tag']}",
@@ -380,10 +390,10 @@ def write_metadata(stage: Path, strategy: PlatformStrategy, cfg: dict, sms: list
     # Written by the resolve step only when it built an older base than the newest aged tag (pick_base.py).
     fallback = Path(cfg["src_dir"]) / "UNSLOTH_BASE_FALLBACK.txt"
     if fallback.is_file():
-        build_info.append(f"base-tag fallback: {fallback.read_text().strip()}")
+        build_info.append(f"base-tag fallback: {fallback.read_text(encoding='utf-8').strip()}")
     if runtime:
         build_info.append(f"cuda runtime: {runtime['text']}")
-    (stage / "BUILD_INFO.txt").write_text("\n".join(build_info) + "\n")
+    (stage / "BUILD_INFO.txt").write_text("\n".join(build_info) + "\n", encoding="utf-8")
 
 
 def read_config() -> dict:

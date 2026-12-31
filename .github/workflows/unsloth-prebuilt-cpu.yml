@@ -87,6 +87,14 @@ jobs:
           mkdir -p src
           tar -xzf "srcpkg/llama.cpp-source-${{ inputs.tag }}.tar.gz" -C src --strip-components=1
 
+      # linux_host_libs.py; the source tarball carries no scripts/unsloth.
+      - name: Checkout build tooling (this repo)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          path: tooling
+          sparse-checkout: scripts/unsloth
+          persist-credentials: false
+
       - name: Install build dependencies
         run: |
           set -eux
@@ -119,7 +127,7 @@ jobs:
       - name: ccache
         # Best-effort; see the verification in Configure ccache below.
         continue-on-error: true
-        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
         with:
           key: cpu-linux-${{ matrix.arch }}-${{ inputs.tag }}
           restore-keys: |
@@ -226,7 +234,10 @@ jobs:
         run: |
           set -eux
           ASSET="app-${{ inputs.tag }}-linux-${{ matrix.arch }}-cpu.tar.gz"
-          cp src/LICENSE src/build/bin/
+          python3 tooling/scripts/unsloth/ship_licenses.py src src/build/bin ${{ matrix.arch == 'arm64' && '--debian libomp5-19' || '' }}
+          # A plain Ubuntu has no libgomp.so.1 (OpenMP): ship it, and fail on any other library it lacks.
+          python3 tooling/scripts/unsloth/linux_host_libs.py add src/build/bin
+          python3 tooling/scripts/unsloth/linux_host_libs.py check src/build/bin
           mkdir -p dist
           (cd src/build/bin && tar -czf "${GITHUB_WORKSPACE}/dist/${ASSET}" .)
           ls -la dist
@@ -294,7 +305,7 @@ jobs:
 
       - name: ccache (Vulkan)
         continue-on-error: true
-        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
         with:
           key: vulkan-linux-${{ matrix.arch }}-${{ inputs.tag }}
           restore-keys: |
@@ -366,8 +377,9 @@ jobs:
         working-directory: src
         run: |
           set -eux
-          # Llama-cpp-binaries Vulkan wheel recipe. -Wno-deprecated-declarations: clang-19 + GCC 12 libstdc++
-          # flags get_temporary_buffer in std::stable_sort (failed 08-27); every other warning stays fatal.
+          # Clang-only noise, every other warning stays fatal: get_temporary_buffer in std::stable_sort (libstdc++ 12),
+          # and inner braces around the unions in upstream's Vulkan push constants (-Wno-error, because ggml adds -Wall
+          # after these flags and clang would switch a plain -Wno-missing-braces back on).
           cmake -S . -B build -G Ninja \
             -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF \
             -DCMAKE_BUILD_TYPE=Release \
@@ -377,7 +389,7 @@ jobs:
             -DGGML_RPC=ON \
             -DGGML_VULKAN=ON \
             -DLLAMA_FATAL_WARNINGS=ON \
-            -DCMAKE_CXX_FLAGS=-Wno-deprecated-declarations \
+            "-DCMAKE_CXX_FLAGS=-Wno-deprecated-declarations -Wno-error=missing-braces" \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_TOOLS=ON \
@@ -423,7 +435,9 @@ jobs:
         run: |
           set -eux
           ASSET="app-${{ inputs.tag }}-linux-${{ matrix.arch }}-vulkan.tar.gz"
-          cp src/LICENSE src/build/bin/
+          python3 tooling/scripts/unsloth/ship_licenses.py src src/build/bin ${{ matrix.arch == 'arm64' && '--debian libomp5-19' || '' }}
+          python3 tooling/scripts/unsloth/linux_host_libs.py add src/build/bin
+          python3 tooling/scripts/unsloth/linux_host_libs.py check src/build/bin
           mkdir -p dist
           (cd src/build/bin && tar -czf "${GITHUB_WORKSPACE}/dist/${ASSET}" .)
           ls -la dist
@@ -473,8 +487,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x64,   vcvars: x64,         omp_arch: x86_64,  cpu_variants: 'ON' }
-          - { arch: arm64, vcvars: amd64_arm64, omp_arch: aarch64, cpu_variants: 'OFF' }
+          - { arch: x64,   vcvars: x64,         cpu_variants: 'ON' }
+          - { arch: arm64, vcvars: amd64_arm64, cpu_variants: 'OFF' }
     defaults:
       run:
         shell: pwsh
@@ -498,7 +512,7 @@ jobs:
       - name: ccache
         # Best-effort; see the verification in Configure ccache below.
         continue-on-error: true
-        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
         with:
           key: cpu-windows-${{ matrix.arch }}-${{ inputs.tag }}
           restore-keys: |
@@ -584,6 +598,7 @@ jobs:
       # fan-out). vcvarsall sets the env (incl. the amd64_arm64 cross toolchain),
       # so this runs in cmd. CMAKE_ARGS mirrors upstream's env.CMAKE_ARGS and
       # builds the full tool + server set (no --target), matching the macOS bins.
+      # GGML_OPENMP_FETCH ships LLVM's libomp.dll and its license (ggml-org/llama.cpp#26678).
       - name: Build
         working-directory: src
         shell: cmd
@@ -598,6 +613,7 @@ jobs:
             -DGGML_BACKEND_DL=ON ^
             -DGGML_CPU_ALL_VARIANTS=${{ matrix.cpu_variants }} ^
             -DGGML_OPENMP=ON ^
+            -DGGML_OPENMP_FETCH=ON ^
             -DGGML_RPC=ON ^
             -DLLAMA_BUILD_TESTS=OFF ^
             -DLLAMA_BUILD_EXAMPLES=OFF ^
@@ -625,11 +641,7 @@ jobs:
           cmake --build build --config Release --target llama-diffusion-gemma-visual-server llama-diffusion-cli
           exit /b 0
 
-      # Ninja Multi-Config emits to build/bin/Release. Ship the OpenMP runtime
-      # (GGML_OPENMP=ON) from the VS LLVM redist -- exactly as upstream does --
-      # globbing the MSVC version dir so an image bump does not break the path.
-      # Sort newest-first: older toolsets' libomp lacks entry points current
-      # clang imports (__kmpc_dispatch_deinit -> STATUS_ENTRYPOINT_NOT_FOUND).
+      # Ninja Multi-Config emits to build/bin/Release.
       # The build legs extract a source tarball rather than checking this repo
       # out, so the signing action and its scripts are not on disk. Fetch just
       # .github into a subdirectory: a checkout at the workspace root would
@@ -638,7 +650,9 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
         with:
           path: signing-tooling
-          sparse-checkout: .github
+          sparse-checkout: |
+            .github
+            scripts/unsloth
           persist-credentials: false
 
       # Authenticode-sign before packaging. The Studio installer downloads these
@@ -661,14 +675,12 @@ jobs:
       - name: Package bundle (zip)
         run: |
           $rel = "src/build/bin/Release"
-          Copy-Item src/LICENSE $rel/
-          $redist = "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Redist\MSVC"
-          $omp = Get-ChildItem "$redist\*\debug_nonredist\${{ matrix.arch }}\Microsoft.VC*.OpenMP.LLVM\libomp140.${{ matrix.omp_arch }}.dll" -ErrorAction SilentlyContinue |
-            Sort-Object { [version]$_.Directory.Parent.Parent.Parent.Name } -Descending |
-            Select-Object -First 1
-          if (-not $omp) { Write-Error "libomp140.${{ matrix.omp_arch }}.dll not found in the VS LLVM redist"; exit 1 }
-          Write-Host "shipping OpenMP runtime: $($omp.FullName)"
-          Copy-Item $omp.FullName $rel/
+          python signing-tooling/scripts/unsloth/ship_licenses.py src $rel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The build put LLVM's libomp.dll and its license here; a bundle without them loads nothing.
+          foreach ($required in 'libomp.dll', 'LICENSE-LLVM-OpenMP') {
+            if (-not (Test-Path "$rel/$required")) { Write-Error "$required is missing from the build output"; exit 1 }
+          }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $asset = "app-${{ inputs.tag }}-windows-${{ matrix.arch }}-cpu.zip"
           Push-Location $rel
@@ -676,8 +688,8 @@ jobs:
           Pop-Location
           Get-ChildItem dist
 
-      # Smoke the packaged x64 bundle: launching an exe loads ggml-base and the
-      # picked libomp, so --version fails on a bad pick. timeout-minutes bounds
+      # Smoke the packaged x64 bundle: launching an exe loads ggml-base and
+      # libomp, so --version fails when either is unusable. timeout-minutes bounds
       # a loader hard-error that can block instead of exiting. arm64 is
       # cross-compiled and cannot run here.
       - name: Smoke test bundle (x64 only)
@@ -688,8 +700,7 @@ jobs:
           & "$rel\llama-server.exe" --version
           if ($LASTEXITCODE -ne 0) { Write-Error "llama-server --version failed: $LASTEXITCODE"; exit 1 }
 
-      # Verify the finished zip, not the build tree: packaging copies extra
-      # runtimes in afterwards, and only the archive shows what actually ships.
+      # Verify the finished zip, not the build tree: only the archive shows what actually ships.
       # Skipped on forks, which have no signing credentials and build unsigned.
       - name: Verify every binary in the bundle is signed
         if: ${{ steps.sign_windows.outputs.signed == 'true' }}

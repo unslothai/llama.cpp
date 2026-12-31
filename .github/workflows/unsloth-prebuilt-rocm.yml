@@ -282,6 +282,7 @@ jobs:
           # model loads crawl then TDR the driver (unslothai/unsloth#18563 on b12540-mix-c4017f9, built
           # on 10.3.0a20261114). Hold weekly/latest at the last nightly b12347-mix-241a0f3 shipped
           # until a newer one is verified on a multi-GPU Windows host. Linux uses ROCr and is unchanged.
+          # The prompt attention kernel for head size 256 took twice as long with a newer ROCm compiler (9.5 against 4.6 s on gfx1151): time it with the new nightly before this date moves.
           $windowsMaxNightly = "20261107"
           if ($cutoff -gt $windowsMaxNightly) {
             Write-Host "Windows ROCm held at nightly $windowsMaxNightly (multi-GPU PAL regression, unslothai/unsloth#18563)"
@@ -361,7 +362,7 @@ jobs:
     - name: ccache
       # Best-effort; see the verification in Configure ccache below.
       continue-on-error: true
-      uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
+      uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
       with:
         key: rocm-windows-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-${{ inputs.tag }}
         restore-keys: |
@@ -709,6 +710,13 @@ jobs:
         python kpack-tooling\scripts\unsloth\relocate_kpack.py --bundle llama.cpp\build\bin --kpack-src C:\opt\rocm\.kpack --archs "$env:MAPPED_TARGET"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+    # Warn only: Windows is held at nightly 20261107 (unslothai/unsloth#18563), which has no waits.
+    - name: Check the RX 9000 hipBLASLt kernels
+      if: ${{ (matrix.slice || 0) == 0 && matrix.gfx_target == 'gfx120X' }}
+      run: |
+        python kpack-tooling\scripts\unsloth\check_hipblaslt_waits.py --bundle llama.cpp\build\bin --warn
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
     - name: Check the bundle carries every ROCm DLL it imports
       if: ${{ (matrix.slice || 0) == 0 }}
       run: |
@@ -779,6 +787,7 @@ jobs:
       run: |
         set -eux
         ASSET="app-${{ inputs.tag }}-windows-x64-rocm-${{ matrix.gfx_target }}.zip"
+        python kpack-tooling/scripts/unsloth/ship_licenses.py llama.cpp llama.cpp/build/bin --rocm C:/opt/rocm
         mkdir -p dist
         (cd llama.cpp/build/bin && 7z a -tzip "${GITHUB_WORKSPACE}/dist/${ASSET}" .)
         ls -la dist
@@ -907,6 +916,7 @@ jobs:
             [ -n "$cutoff" ] || cutoff="$(TZ=America/Los_Angeles date -d "-$(( $(TZ=America/Los_Angeles date +%w) + 1 )) days" +%Y%m%d)"
             echo "Weekly pin: newest build dated on or before $cutoff (week of the last SF Sunday)"
             # TheRock 10.4.0a20261205 changed gfx120X output (Qwen4 mean KLD 0.012 vs 10.3.0a20261128, same source); hold until a newer nightly passes the release check.
+            # Also time the head size 256 prompt attention kernel before this date moves: a newer ROCm compiler took 9.5 s against 4.6 s on gfx1151.
             linux_max_nightly=20261128
             if [ "$cutoff" -gt "$linux_max_nightly" ]; then
               echo "Linux ROCm held at nightly $linux_max_nightly (gfx120X numerics change in 10.4.0a20261205)"
@@ -994,7 +1004,7 @@ jobs:
     - name: ccache
       # Best-effort; see the verification in Configure ccache below.
       continue-on-error: true
-      uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
+      uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
       with:
         key: rocm-linux-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-${{ inputs.tag }}
         restore-keys: |
@@ -1289,8 +1299,8 @@ jobs:
       run: |
         sudo apt-get -o Acquire::Retries=5 install -y patchelf
         cd llama.cpp/build/bin
-        # Set RPATH to $ORIGIN so all libraries (including the comgr stub loader) find deps locally
-        for file in *.so* llama-*; do
+        # Every file, not a list of names: `llama` and `ggml-rpc-server` were missed that way.
+        for file in *; do
           [ -f "$file" ] && [ ! -L "$file" ] && patchelf --set-rpath '$ORIGIN' "$file" 2>/dev/null || true
         done
 
@@ -1305,6 +1315,11 @@ jobs:
     # After patchelf, which can leave a second copy of the reference; rewrites every copy (unslothai/unsloth#13663).
     - name: Ship the rocBLAS kernel packs
       run: python3 kpack-tooling/scripts/unsloth/relocate_kpack.py --bundle llama.cpp/build/bin --kpack-src /opt/rocm/.kpack --archs "$MAPPED_TARGET"
+
+    # Catches an older ROCm in the bundle: hipBLASLt of 7.13 gives wrong 16-bit products on RX 9000 (ROCm/rocm-libraries#17314).
+    - name: Check the RX 9000 hipBLASLt kernels
+      if: ${{ matrix.gfx_target == 'gfx120X' }}
+      run: python3 kpack-tooling/scripts/unsloth/check_hipblaslt_waits.py --bundle llama.cpp/build/bin
 
     # Nothing links or dlopens these; the dependency check below fails if that changes.
     - name: Drop unused compiler libraries
@@ -1322,8 +1337,11 @@ jobs:
         bundle="$(pwd -P)"
         system='^((libc|libm|libdl|libpthread|librt|libstdc\+\+|libgcc_s)\.so\.[0-9]+|ld-linux-x86-64\.so\.2)$'
         bad=""
-        for file in *.so* llama-*; do
+        for file in *; do
           [ -f "$file" ] && [ ! -L "$file" ] || continue
+          rpath="$(patchelf --print-rpath "$file" 2>/dev/null)" || continue
+          # ldd cannot see this here: the linker's own RUNPATH is this very directory.
+          [ "$rpath" = '$ORIGIN' ] || bad+="$file: RUNPATH is '$rpath', not \$ORIGIN"$'\n'
           while read -r name arrow path _; do
             # vdso (and on some hosts the dynamic loader) is listed without "=>".
             [ "$arrow" = "=>" ] || continue
@@ -1341,6 +1359,15 @@ jobs:
         fi
         echo "every packaged library resolves inside the bundle or to the base C/C++ runtime"
 
+    - name: Start the programs that are not named llama-*
+      run: |
+        cd llama.cpp/build
+        # Moved away: the linker's RUNPATH names build/bin, where a program without $ORIGIN still starts.
+        mv bin moved
+        env -u LD_LIBRARY_PATH moved/llama --version
+        env -u LD_LIBRARY_PATH moved/ggml-rpc-server --help
+        mv moved bin
+
     - name: List build artifacts (including ROCm files)
       run: |
         cd llama.cpp/build/bin
@@ -1351,6 +1378,9 @@ jobs:
       run: |
         set -eux
         ASSET="app-${{ inputs.tag }}-linux-x64-rocm-${{ matrix.gfx_target }}.tar.gz"
+        sudo apt-get -o Acquire::Retries=5 -qq install -y --no-upgrade libatomic1 libbz2-1.0 libdrm-amdgpu1 libdrm2 libelf1 liblzma5 libnuma1 libzstd1 zlib1g >/dev/null
+        python3 kpack-tooling/scripts/unsloth/ship_licenses.py llama.cpp llama.cpp/build/bin --rocm /opt/rocm \
+          --debian libatomic1 libbz2-1.0 libdrm-amdgpu1 libdrm2 libelf1 liblzma5 libnuma1 libzstd1 zlib1g
         mkdir -p dist
         (cd llama.cpp/build/bin && tar -czf "${GITHUB_WORKSPACE}/dist/${ASSET}" .)
         ls -la dist

@@ -3,9 +3,9 @@
 # Fail if any PE inside a packaged Windows bundle is unsigned.
 #
 # This is the release gate. sign-windows-tree.ps1 signs the build output, but the
-# packaging steps copy extra files in afterwards (the OpenMP runtime out of the
-# Visual Studio redist tree, and the ROCm runtime DLLs out of the TheRock dist),
-# so the only place that can prove what actually ships is the finished zip.
+# packaging steps can copy extra files in afterwards (the ROCm runtime DLLs out of
+# the TheRock dist), so the only place that can prove what actually ships is the
+# finished zip.
 #
 # Runs against zips rather than directories on purpose: an unsigned file that
 # gets added between signing and packaging is invisible to any earlier check.

@@ -80,13 +80,22 @@ def make_repo():
     return d, pr_set, sha
 
 
-def run(repo, pr_set, *extra):
+def run_once(repo, pr_set, *extra):
     rep = repo / "r.json"
+    rep.unlink(missing_ok=True)
     p = subprocess.run([sys.executable, str(SCRIPT), "--root", str(repo),
                         "--pr-set", str(pr_set), "--base", "b1",
                         "--report", str(rep), *extra],
                        capture_output=True, text=True)
-    return p.returncode, (json.loads(rep.read_text()) if rep.exists() else {}), p.stderr
+    return p.returncode, rep.read_text() if rep.exists() else "{}", p.stdout, p.stderr
+
+
+def run(repo, pr_set, *extra):
+    """Every case runs in one process and in three; both must say exactly the same."""
+    one, many = (run_once(repo, pr_set, *extra, "--jobs", n) for n in ("1", "3"))
+    if one != many:
+        check("--jobs does not change the verdict, the report or the log", False, (one, many))
+    return one[0], json.loads(one[1]), one[3]
 
 
 # --- 1. an intact merge passes -------------------------------------------
@@ -452,6 +461,216 @@ d, ps = pin_repo({"ggml/include/ggml-rpc.h": RPC_V.format(mi=6, p=0)},
                                     "#if 0\n#define RPC_PROTO_PATCH_VERSION    1\n#else\n#define RPC_PROTO_PATCH_VERSION    0\n#endif\n"))
 rc, rep, err = run(d, ps)
 check("a PATCH bump only under #if 0 fails the pin", rc == 1 and "RPC_PROTO_PATCH_VERSION" in err, err)
+
+# --- a later pin that contains this one rewords its line --------------------
+OLD, NEW = "void build_inkling_with_banded_bias() { do_the_banded_thing(); }", "void build_inkling_with_banded_bias() { do_the_banded_thing(2); }"
+
+
+def two_pins(first_sha=None, by_merge=False, keep=False, side_removes=False):
+    """make_repo() plus pin 2 on top of pin 1; pin 2 rewords pin 1's line in a commit, or only in a merge."""
+    d, ps, sha = make_repo()
+    f = d / "src" / "inkling.cpp"
+    git(d, "checkout", "-qb", "pin2", "pin")
+    if first_sha == "newer":            # pin 2 holds an older head of pin 1 than the one in the set
+        git(d, "checkout", "-q", "pin"); (d / "src" / "more.cpp").write_text("void more_of_inkling() {}\n")
+        git(d, "add", "-A"); git(d, "commit", "-qm", "more"); sha = git(d, "rev-parse", "HEAD").stdout.strip()
+        git(d, "checkout", "-q", "pin2")
+    if by_merge:
+        git(d, "checkout", "-qb", "side", "b1" if side_removes else "pin2"); (d / "src" / "side.cpp").write_text("void side_of_pin_two() {}\n")
+        git(d, "add", "-A"); git(d, "commit", "-qm", "side")
+        if side_removes:                # the side branch never held pin 1, adds the same line itself and removes it again
+            f.write_text(OLD + "\n"); git(d, "add", "-A"); git(d, "commit", "-qm", "side adds the line")
+            f.unlink(); git(d, "add", "-A"); git(d, "commit", "-qm", "side removes the line")
+        git(d, "checkout", "-q", "pin2")
+        git(d, "merge", "-q", "--no-ff", "--no-commit", "side"); f.write_text(NEW + "\n")
+        git(d, "add", "-A"); git(d, "commit", "-qm", "merge side")
+    else:
+        f.write_text((OLD if keep else NEW) + "\nvoid pin_two_function() {}\n"); git(d, "add", "-A"); git(d, "commit", "-qm", "pin 2")
+    sha2 = git(d, "rev-parse", "HEAD").stdout.strip()
+    git(d, "checkout", "-q", "main"); git(d, "merge", "-q", "--no-edit", "pin"); git(d, "merge", "-q", "--no-ff", "--no-edit", "pin2")
+    f.write_text(f.read_text().replace(OLD, NEW))
+    ps.write_text(json.dumps({"prs": [f"https://github.com/unslothai/llama.cpp/pull/{n}/commits/{s}" for n, s in ((1, sha), (2, sha2))]}))
+    return d, ps
+
+
+def declare(lines, pin="unslothai#2", old="unslothai#1"):
+    f = Path(tempfile.mkdtemp(prefix="pcrep_")) / "pin-replacements.json"
+    f.write_text(json.dumps({"replacements": [{"pin": pin, "replaces": old, "lines": lines, "why": "test"}] if lines is not None else []}))
+    return ["--replacements", str(f)]
+
+
+d, ps = two_pins()
+rc, rep, err = run(d, ps, *declare(1))
+check("a declared line that a later pin on top reworded is not lost", rc == 0, err)
+check("and the report names that pin", rep["pins"][0]["replaced"][0][1] == "unslothai#2", rep)
+rc, rep, err = run(d, ps, *declare(None))
+check("the same line without a declaration fails", rc == 1 and "does not say so" in err, err)
+rc, rep, err = run(d, ps, *declare(0))
+check("more replaced lines than declared fail", rc == 1 and "a line was lost inside unslothai#2" in err, err)
+rc, rep, err = run(d, ps, *declare(2))
+check("fewer replaced lines than declared fail", rc == 1 and "out of date" in err, err)
+swap = json.loads(ps.read_text()); swap["prs"].reverse(); ps.write_text(json.dumps(swap))
+rc, rep, err = run(d, ps, *declare(1))
+check("a pin that comes earlier in the set explains nothing", rc == 1 and "FAIL unslothai#1" in err, err)
+d, ps = two_pins(keep=True)
+rc, rep, err = run(d, ps, *declare(1))
+check("a line the later pin still has was lost by the merge", rc == 1 and "FAIL unslothai#1" in err, err)
+d, ps = two_pins(by_merge=True)
+rc, rep, err = run(d, ps, *declare(1))
+check("a line that only a merge commit of the later pin dropped is lost", rc == 1 and "FAIL unslothai#1" in err, err)
+d, ps = two_pins(by_merge=True, side_removes=True)
+rc, rep, err = run(d, ps, *declare(1))
+check("a removal on a side branch that never held the earlier pin does not count", rc == 1 and "FAIL unslothai#1" in err, err)
+d, ps = two_pins(first_sha="newer")
+rc, rep, err = run(d, ps, *declare(1))
+check("a later pin with an older head of this one explains nothing", rc == 1 and "FAIL unslothai#1" in err, err)
+d, ps = two_pins()
+rc, rep, err = run(d, ps, *declare(1, old="unslothai#9"))
+check("a pair with a pin outside the set does not cover for one inside it", rc == 1 and "does not say so" in err and "#9" not in err, err)
+repo, pr_set, sha = make_repo()
+rc, rep, err = run(repo, pr_set, *declare(None))
+check("a set without replacements passes with an empty file", rc == 0 and rep["pins"][0]["replaced"] == [], err)
+rc, rep, err = run(repo, pr_set, *declare(3))
+check("a declared pair whose pins are not in the set is left alone", rc == 0, err)
+
+def file_gone(how):
+    d, ps, sha = make_repo()
+    f = d / "src" / "inkling.cpp"
+    git(d, "checkout", "-qb", "pin2", "pin"); (d / "src" / "two.cpp").write_text("void pin_two_function() {}\n")
+    if how == "commit":
+        f.unlink()
+    git(d, "add", "-A"); git(d, "commit", "-qm", "pin 2")
+    if how == "merge":
+        git(d, "checkout", "-qb", "side"); (d / "src" / "side.cpp").write_text("void side_of_pin_two() {}\n"); git(d, "add", "-A"); git(d, "commit", "-qm", "side")
+        git(d, "checkout", "-q", "pin2"); git(d, "merge", "-q", "--no-ff", "--no-commit", "side"); f.unlink(); git(d, "add", "-A"); git(d, "commit", "-qm", "merge side")
+    sha2 = git(d, "rev-parse", "HEAD").stdout.strip()
+    git(d, "checkout", "-q", "main"); git(d, "merge", "-q", "--no-edit", "pin"); git(d, "merge", "-q", "--no-ff", "--no-edit", "pin2")
+    f.unlink(missing_ok=True)
+    ps.write_text(json.dumps({"prs": [f"https://github.com/unslothai/llama.cpp/pull/{n}/commits/{s}" for n, s in ((1, sha), (2, sha2))]}))
+    return d, ps
+
+
+d, ps = file_gone("commit")
+rc, rep, err = run(d, ps, *declare(1))
+check("a declared file that a later pin deleted is not lost, it counts as one line", rc == 0, err)
+check("and the report names that pin and the file", rep["pins"][0]["replaced"][0][1:3] == ["unslothai#2", "src/inkling.cpp"], rep)
+rc, rep, err = run(d, ps, *declare(None))
+check("the same file without a declaration fails", rc == 1 and "does not say so" in err, err)
+swap = json.loads(ps.read_text()); swap["prs"].reverse(); ps.write_text(json.dumps(swap))
+rc, rep, err = run(d, ps, *declare(1))
+check("a pin that comes earlier in the set explains no deleted file", rc == 1 and "FAIL unslothai#1" in err, err)
+for how, what in (("lost", "a file the later pin still has was lost by the merge"), ("merge", "a file that only a merge commit of the later pin deleted is lost")):
+    d, ps = file_gone(how)
+    rc, rep, err = run(d, ps, *declare(1))
+    check(what, rc == 1 and "src/inkling.cpp is added by the pin and missing" in err, err)
+
+# --- a line of upstream that the pin's diff only lists again ----------------
+# The pin puts new functions before an upstream function, and git diff shows that function as added.
+OWN = "    int upstream_value = compute_upstream_value();"
+KEEP = f"void keep() {{\n{OWN}\n}}\n"
+BODY = "".join(f"void f() {{\n    call_number_{i}();\n}}\n" for i in range(3))
+
+
+def upstream_line(pin_copies_it, upstream_drops_it, other_pin=False, pin_text=None):
+    d = Path(tempfile.mkdtemp(prefix="pcu_"))
+    git(d, "init", "-q", "-b", "main")
+    (d / "a.cpp").write_text(KEEP + BODY)
+    git(d, "add", "-A"); git(d, "commit", "-qm", "root")
+    git(d, "checkout", "-qb", "pin")
+    (d / "a.cpp").write_text(pin_text or BODY + KEEP + (OWN + "\n" if pin_copies_it else ""))
+    git(d, "commit", "-qam", "pin")
+    shas = [git(d, "rev-parse", "HEAD").stdout.strip()]
+    git(d, "checkout", "-q", "main")
+    gone = KEEP.replace("compute_upstream_value", "read_it_from_the_batch")
+    if upstream_drops_it:
+        (d / "a.cpp").write_text(gone + BODY); git(d, "commit", "-qam", "upstream rewrote it")
+    git(d, "tag", "b1")
+    if other_pin:
+        git(d, "checkout", "-qb", "other", "b1"); (d / "a.cpp").write_text(gone + BODY); git(d, "commit", "-qam", "other pin")
+        shas.append(git(d, "rev-parse", "HEAD").stdout.strip())
+        git(d, "checkout", "-q", "main")
+    (d / "a.cpp").write_text(BODY + (gone if upstream_drops_it or other_pin else KEEP.replace(OWN, "    ;")))   # the merged tree
+    ps = Path(tempfile.mkdtemp(prefix="pcset_")) / "pr-set.json"
+    ps.write_text(json.dumps({"prs": [f"https://github.com/unslothai/llama.cpp/pull/{i}/commits/{s}" for i, s in enumerate(shas, 1)]}))
+    return run(d, ps)
+
+
+rc, rep, err = upstream_line(False, True)
+check("a line upstream wrote and upstream dropped is not the pin's loss", rc == 0, err)
+rc, rep, err = upstream_line(True, True)
+check("a copy the pin itself wrote is still owed", rc == 1 and "compute_upstream_value" in err, err)
+for how, text in (("moved into its own code", KEEP.replace(OWN + "\n", "") + BODY.replace("    call_number_1();", OWN)),
+                  ("indented anew", BODY + KEEP.replace(OWN, "    " + OWN))):
+    rc, rep, err = upstream_line(False, True, pin_text=text)
+    check(f"a line of upstream the pin {how} is still owed", rc == 1 and "compute_upstream_value" in err, err)
+rc, rep, err = upstream_line(False, False)
+check("a line the base tag still has and the merge lost is still a loss", rc == 1 and "compute_upstream_value" in err, err)
+rc, rep, err = upstream_line(False, False, other_pin=True)
+check("a line another pin dropped is still a loss", rc == 1 and "compute_upstream_value" in err, err)
+
+# --- a license file of master replaces the one a pin carries ---------------
+repo, pr_set, sha = make_repo()
+git(repo, "checkout", "-q", "pin")
+(repo / "licenses").mkdir()
+(repo / "licenses" / "README.md").write_text("the text that the pin has for the licenses\n")
+(repo / "licenses" / "other.md").write_text("another text that the pin has\n")
+git(repo, "add", "-A"); git(repo, "commit", "-qm", "license text")
+sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+git(repo, "checkout", "-q", "-B", "licensed", "b1"); git(repo, "merge", "-q", "--no-ff", "-m", "merge", "pin")
+pr_set.write_text(json.dumps({"prs": [f"https://github.com/unslothai/llama.cpp/pull/1/commits/{sha}"]}))
+previous = lambda: subprocess.run([sys.executable, str(SCRIPT.with_name("pin_contract_previous.py")), "--root", str(repo), "--pr-set", str(pr_set), "--base", "b1"],
+                                  capture_output=True, text=True).returncode
+(repo / "licenses" / "README.md").write_text("the text of master\n")
+rc, rep, err = run(repo, pr_set)
+check("the text of master may replace a license file of a pin", rc == 0 and previous() == 0, err)
+(repo / "licenses" / "other.md").write_text("changed\n")
+rc, rep, err = run(repo, pr_set)
+check("any other file beside it is still owed", rc == 1 and "licenses/other.md kept 0/1" in err and previous() == 1, err)
+git(repo, "checkout", "-q", "licenses/other.md")
+(repo / "licenses" / "README.md").unlink()
+rc, rep, err = run(repo, pr_set)
+check("a license file that is gone still fails", rc == 1 and "licenses/README.md is added by the pin and missing" in err and previous() == 1, err)
+
+# --- the parallel run and the shared object reader --------------------------
+repo, pr_set, sha = make_repo()
+fake = "f" * 40
+urls = [f"https://github.com/unslothai/llama.cpp/pull/{i}/commits/{s}" for i, s in ((8, fake), (1, sha), (9, fake))]
+pr_set.write_text(json.dumps({"prs": urls}))
+rc, rep, err = run(repo, pr_set)
+check("a pin whose commit does not exist fails and names it", rc == 1 and err.count(f"merge-base {fake} b1") == 2, err)
+check("the pins around it are still checked, in list order",
+      [p["pin"] for p in rep["pins"]] == ["unslothai#8", "unslothai#1", "unslothai#9"]
+      and [bool(p["problems"]) for p in rep["pins"]] == [True, False, True], rep)
+
+sys.path.insert(0, str(SCRIPT.parent))
+import pin_contract as pc  # noqa: E402
+
+lines = pc.Lines("  int alpha = 1;  \nfoo(int beta_value); // tail\n")
+check("Lines finds a whole line and a part of one, and nothing else",
+      "int alpha = 1;" in lines and "int beta_value);" in lines and "int gamma_value;" not in lines
+      and "int gamma_value;" not in lines)
+(repo / "crlf.txt").write_bytes(b"one\r\ntwo\rthree\n")
+(repo / "sub").mkdir()
+(repo / "sub" / "f.txt").write_text("x\n")
+git(repo, "add", "-A"); git(repo, "commit", "-qm", "odd files")
+for path in ("crlf.txt", "sub", "missing.txt", "src/llama-arch.h"):
+    check(f"text_at({path}) is what git show prints",
+          pc.text_at("HEAD", path, repo) == pc.git(["show", f"HEAD:{path}"], repo, check=False))
+
+g = pc.Graph([sha, fake], "b1", repo)
+check("the graph gives the same fork and the same history as git",
+      g.fork(sha) == git(repo, "merge-base", sha, "b1").stdout.strip()
+      and set(g.bit) == set(git(repo, "rev-list", sha, "^b1").stdout.split()) and fake not in g.known)
+# two merge bases: the graph must leave the choice to git
+git(repo, "checkout", "-qb", "side", "b1"); git(repo, "commit", "-q", "--allow-empty", "-m", "side")
+side = git(repo, "rev-parse", "HEAD").stdout.strip()
+git(repo, "checkout", "-qb", "base2", "b1"); git(repo, "commit", "-q", "--allow-empty", "-m", "base work")
+other = git(repo, "rev-parse", "HEAD").stdout.strip()
+git(repo, "merge", "-q", "--no-ff", "-m", "base takes side", side); git(repo, "tag", "b2")
+git(repo, "checkout", "-qb", "criss", side); git(repo, "merge", "-q", "--no-ff", "-m", "pin takes base work", other)
+criss = git(repo, "rev-parse", "HEAD").stdout.strip()
+check("a pin with two merge bases is left to git", pc.Graph([criss], "b2", repo).fork(criss) is None
+      and pc.fork_point(criss, "b2", repo) == git(repo, "merge-base", criss, "b2").stdout.strip())
 
 print()
 print(f"{len(FAILS)} failure(s)" + (": " + ", ".join(FAILS) if FAILS else ""))

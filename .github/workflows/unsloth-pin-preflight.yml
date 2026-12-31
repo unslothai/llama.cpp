@@ -19,6 +19,12 @@ on:
     paths:
       - scripts/unsloth/pr-set.json
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'ggml-org base tag b#### to check the pins on (blank = the newest aged tag, as the nightly picks it)'
+        default: ''
+        required: false
+        type: string
 
 permissions:
   # write, not read: the mirror step pushes refs/pins/<sha>. With read it
@@ -56,6 +62,8 @@ jobs:
 
       - name: Resolve base and dry-run the merges
         id: p
+        env:
+          REQ_TAG: ${{ inputs.tag }}
         run: |
           set -uo pipefail
           # Everything below reports through `status`/`details`, so a death
@@ -74,7 +82,10 @@ jobs:
           CUTOFF="$(date -u -d "-${AGE_H} hours" +%s)"
           # Same base tag the nightly resolves: newest aged b#### build.
           # Upstream marks those prerelease since 08-21, so match the tag shape.
-          BASE="$(gh_retry api 'repos/ggml-org/llama.cpp/releases?per_page=100' \
+          # A dispatch can name the tag the release will be built on instead (unsloth-prebuilt.yml -f tag=...).
+          BASE="$REQ_TAG"
+          [[ "$BASE" =~ ^(b[0-9]+)?$ ]] || { echo "refusing non-release tag '$BASE'" >&2; exit 1; }
+          [ -n "$BASE" ] || BASE="$(gh_retry api 'repos/ggml-org/llama.cpp/releases?per_page=100' \
             | jq -r --argjson cutoff "$CUTOFF" '[.[] | select(.draft==false) | select(.tag_name|test("^b[0-9]+$")) | select((.published_at|fromdateiso8601) <= $cutoff)] | max_by(.published_at|fromdateiso8601) | .tag_name')"
           if [ -z "$BASE" ] || [ "$BASE" = "null" ]; then
             echo "::warning::no aged upstream release found; skipping"
@@ -138,6 +149,7 @@ jobs:
 
           PROBLEMS=""
           MERGED=""
+          : > "${RUNNER_TEMP}/merges.log"
           while read -r url REQUIRED; do
             SRC="$(sed -E 's|https://github.com/([^/]+)/llama.cpp/pull/.*|\1|' <<<"$url")/llama.cpp"
             NUM="$(sed -E 's|.*/pull/([0-9]+)/commits/.*|\1|' <<<"$url")"
@@ -167,7 +179,7 @@ jobs:
             # Mirror resolve: a pure add/add is what the nightly will merge
             # automatically, so reporting it as a conflict here is a false
             # alarm. Anything additive_merge.py refuses is still a conflict.
-            if python3 ../scripts/unsloth/additive_merge.py >/dev/null 2>&1 \
+            if python3 ../scripts/unsloth/additive_merge.py >> "${RUNNER_TEMP}/merges.log" 2>/dev/null \
                  && [ -z "$(git diff --name-only --diff-filter=U)" ]; then
               git -c user.name=preflight -c user.email=preflight@local commit -q --no-edit
               echo "ok ${SRC}#${NUM} (additive resolve)"
@@ -195,6 +207,8 @@ jobs:
                           | "\(.url)\t\(if .required == null then true else .required end)"' \
                      ../scripts/unsloth/pr-set.json | tr '\t' ' ')
 
+          [ -n "$PROBLEMS" ] || python3 ../scripts/unsloth/additive_merge.py --stale "${RUNNER_TEMP}/merges.log"
+
           # Only when a pin actually merged. With no pins, or only optional closed ones, this tree is pristine upstream, and a finding there is not a pin problem to alert on. The nightly gates the same check on MERGED_PINS.
           if [ -z "$PROBLEMS" ] && [ -n "$MERGED" ]; then
             # Runs first, as in the nightly, so the checks below see the reconciled tree. Committed like the nightly does: the Metal job builds the archive of HEAD.
@@ -215,12 +229,16 @@ jobs:
               PROBLEMS="${PROBLEMS}- the merged tree builds, but \`scripts/unsloth/merge_checks.py\` found a resolution that is silently wrong. See the run log for file and line.\n"
             fi
 
+            if ! python3 ../scripts/unsloth/check_license_headers.py --root . --base "refs/tags/${BASE}" ; then
+              PROBLEMS="${PROBLEMS}- a new file of a pin has no license header, or a license line of an upstream file changed. See the run log for the file.\n"
+            fi
+
             # The other half of that question. merge_checks.py asks whether the
             # tree contains something wrong; this asks whether it still contains
             # what each pin carries. A pin that has rotted into a no-op, or an
             # arch registration a resolution quietly dropped, is invisible to
             # every other check here and to the compiler.
-            if ! python3 ../scripts/unsloth/pin_contract.py --root . --base "$BASE" \
+            if ! python3 ../scripts/unsloth/pin_contract.py --root . --base "$BASE" --jobs "$(nproc)" \
                  --pr-set ../scripts/unsloth/pr-set.json --report "${RUNNER_TEMP}/pin_contract.json" ; then
               PROBLEMS="${PROBLEMS}- the merged tree is missing code a pin carries. See the run log for the pin and file.\n"
             fi

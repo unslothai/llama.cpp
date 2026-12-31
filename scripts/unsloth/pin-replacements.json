@@ -1,0 +1,1510 @@
+{
+  "_doc": [
+    "Lines of an earlier pin that a later pin changes on purpose. pin_contract.py accepts a missing line only if",
+    "the later pin contains exactly the pinned commit, its own tree lacks the line, and the pair is listed here",
+    "with the right number of lines. A line that several pins carry counts once, for the first of them.",
+    "A whole file that the later pin deletes counts as one line."
+  ],
+  "replacements": [
+    {
+      "pin": "unslothai#854",
+      "replaces": "unslothai#720",
+      "lines": 15,
+      "why": "the lendable device buffer is also used for LLAMA_KV_LEND_KEEP and on AMD cards"
+    },
+    {
+      "pin": "unslothai#854",
+      "replaces": "unslothai#796",
+      "lines": 13,
+      "why": "a KV growth can keep the MoE cache, and the KV can shrink again"
+    },
+    {
+      "pin": "unslothai#854",
+      "replaces": "unslothai#622",
+      "lines": 4,
+      "why": "the MoE cache constructor takes can_resize (default false)"
+    },
+    {
+      "pin": "unslothai#854",
+      "replaces": "unslothai#705",
+      "lines": 1,
+      "why": "a call of the MoE cache constructor passes the new parameter"
+    },
+    {
+      "pin": "unslothai#866",
+      "replaces": "unslothai#523",
+      "lines": 1,
+      "why": "the check of a MUL_MAT that runs early also looks at the norm scratch of the nodes in between; the old conditions are all still there"
+    },
+    {
+      "pin": "unslothai#867",
+      "replaces": "unslothai#550",
+      "lines": 1,
+      "why": "the prefetch of a launch takes the row offsets of a group when it is one; a launch of one matrix computes the same address as before"
+    },
+    {
+      "pin": "unslothai#869",
+      "replaces": "unslothai#579",
+      "lines": 4,
+      "why": "taking back rejected draft tokens goes through one function that reports a refusal, so that only this request ends"
+    },
+    {
+      "pin": "unslothai#875",
+      "replaces": "unslothai#850",
+      "lines": 3,
+      "why": "the rule that sends the whole characters of the last piece now also covers streams without stop strings and replies that end with an end token; with stop strings at a limit it is as before"
+    },
+    {
+      "pin": "unslothai#882",
+      "replaces": "unslothai#867",
+      "lines": 1,
+      "why": "the same switch, but unset it now means on for compute capability 8.0 to 8.9 and off for all others; before, unset meant off everywhere"
+    },
+    {
+      "pin": "unslothai#885",
+      "replaces": "unslothai#883",
+      "lines": 4,
+      "why": "the loop that splits a batch again also takes the case of the sliding window, with the drafts last"
+    },
+    {
+      "pin": "unslothai#886",
+      "replaces": "unslothai#735",
+      "lines": 1,
+      "why": "the cut for a checkpoint is skipped when it saves less than LLAMA_SERVER_CKPT_MIN_SPAN"
+    },
+    {
+      "pin": "unslothai#887",
+      "replaces": "unslothai#766",
+      "lines": 1,
+      "why": "saving a prompt to the cache catches a failed allocation (function try block)"
+    },
+    {
+      "pin": "unslothai#718",
+      "replaces": "unslothai#616",
+      "lines": 21,
+      "why": "the Gemma-4 attention tail takes up to 16 rows instead of one, one row runs as before; its test gets the row count"
+    },
+    {
+      "pin": "unslothai#888",
+      "replaces": "unslothai#719",
+      "lines": 33,
+      "why": "head-512 prompt attention also for gfx115x and for every K/V type, from 8 query heads per K/V head; its test follows"
+    },
+    {
+      "pin": "unslothai#890",
+      "replaces": "unslothai#668",
+      "lines": 11,
+      "why": "the routed upload also runs for single ubatches (LLAMA_MOE_PROMPT_STAGE_LOOP), same path when it is off"
+    },
+    {
+      "pin": "unslothai#891",
+      "replaces": "unslothai#757",
+      "lines": 7,
+      "why": "the pipelined expert kernel gets room for the lookup tables of IQ3 and IQ2 weights"
+    },
+    {
+      "pin": "unslothai#896",
+      "replaces": "unslothai#251",
+      "lines": 4,
+      "why": "staging slots are freed by finished uploads instead of started ones, needed by the prompt pipeline"
+    },
+    {
+      "pin": "unslothai#896",
+      "replaces": "unslothai#517",
+      "lines": 1,
+      "why": "pieces of a layer group are planned by group (LLAMA_MOE_PROMPT_BY_MEMBER)"
+    },
+    {
+      "pin": "unslothai#896",
+      "replaces": "unslothai#795",
+      "lines": 1,
+      "why": "the balanced cuts are also on with one-pass prompts, same switch"
+    },
+    {
+      "pin": "unslothai#896",
+      "replaces": "unslothai#720",
+      "lines": 1,
+      "why": "the loan counts the bytes of each step before it adds them up"
+    },
+    {
+      "pin": "unslothai#896",
+      "replaces": "unslothai#854",
+      "lines": 1,
+      "why": "only a comment in a test: one more value of LLAMA_TEST_ONLY"
+    },
+    {
+      "pin": "unslothai#897",
+      "replaces": "unslothai#251",
+      "lines": 5,
+      "why": "the number of seeded slots is computed in one shared function, and the CPU share has inputs of its own"
+    },
+    {
+      "pin": "unslothai#897",
+      "replaces": "unslothai#517",
+      "lines": 1,
+      "why": "only experts that were staged are seeded into the cache"
+    },
+    {
+      "pin": "unslothai#897",
+      "replaces": "unslothai#706",
+      "lines": 3,
+      "why": "experts that the CPU computes are not counted for the cache"
+    },
+    {
+      "pin": "unslothai#897",
+      "replaces": "unslothai#896",
+      "lines": 4,
+      "why": "the prompt pipeline and the loan respect the CPU share"
+    },
+    {
+      "pin": "unslothai#898",
+      "replaces": "unslothai#251",
+      "lines": 2,
+      "why": "the smallest cache is counted twice, with every visit of a looped layer as before and with its experts once, and the smaller number is used; LLAMA_MOE_CACHE_MIN_ONCE=0 gives the old one"
+    },
+    {
+      "pin": "unslothai#899",
+      "replaces": "unslothai#531",
+      "lines": 2,
+      "why": "graphs of small ubatches are kept with a MoE cache too, if its experts are looked up within the graph; LLAMA_GRAPH_SMALL_CACHE_MOE=0 gives the old condition"
+    },
+    {
+      "pin": "unslothai#899",
+      "replaces": "unslothai#896",
+      "lines": 1,
+      "why": "test only: one more name of a test part in the comment"
+    },
+    {
+      "pin": "unslothai#900",
+      "replaces": "unslothai#848",
+      "lines": 4,
+      "why": "the search for a cell without a token goes on where it stopped instead of starting at cell 0, and finds the same kind of cell; LLAMA_QSA_POOL_PAD_RESUME=0 starts at 0 again"
+    },
+    {
+      "pin": "unslothai#901",
+      "replaces": "unslothai#900",
+      "lines": 1,
+      "why": "the check whether a cell is taken reads a count kept per cell instead of a table built for every graph; LLAMA_QSA_POOL_LISTS_KEEP=0 builds the table again"
+    },
+    {
+      "pin": "unslothai#904",
+      "replaces": "unslothai#854",
+      "lines": 3,
+      "why": "with LLAMA_KV_LEND_DRAFT=1 a draft context of a lending cache frees its compute buffers until it computes; in the test helper the hidden state has the width of the model"
+    },
+    {
+      "pin": "unslothai#906",
+      "replaces": "unslothai#733",
+      "lines": 1,
+      "why": "the same function, but visible to the server; nothing in it changes"
+    },
+    {
+      "pin": "unslothai#907",
+      "replaces": "unslothai#906",
+      "lines": 2,
+      "why": "the same two members, moved in a list that now has a third one"
+    },
+    {
+      "pin": "unslothai#909",
+      "replaces": "unslothai#729",
+      "lines": 3,
+      "why": "the system memory a model needs also counts the repacked copies of its CPU weights when they are not mapped, and the log line names them"
+    },
+    {
+      "pin": "unslothai#911",
+      "replaces": "unslothai#796",
+      "lines": 1,
+      "why": "the size of the output buffer can grow by the rows of one announced draft before it is allocated; LLAMA_OUTPUT_RESERVE_SEQ=0 gives the old size"
+    },
+    {
+      "pin": "unslothai#911",
+      "replaces": "unslothai#854",
+      "lines": 3,
+      "why": "a graph without sampled logits, probabilities or candidates needs no host rows for them, so the three checks ask only when a graph returns such values"
+    },
+    {
+      "pin": "unslothai#914",
+      "replaces": "unslothai#251",
+      "lines": 2,
+      "why": "the expert cache locks and copies mapped experts as before; with LLAMA_MOE_CACHE_MAP_FIT=1 it does so only if 4 GiB of RAM stay free, so the call that maps the buffer asks that check first and the free RAM and the margin of the copy come from the same check; without the switch nothing changes"
+    },
+    {
+      "pin": "unslothai#915",
+      "replaces": "unslothai#837",
+      "lines": 1,
+      "why": "the exact fp32 value sums of the head-512 prompt kernel stay, but on gfx1151 they are kept in the kernel's output instead of in registers"
+    },
+    {
+      "pin": "unslothai#916",
+      "replaces": "unslothai#523",
+      "lines": 1,
+      "why": "a mat-vec for a few columns may also take the 32 value kernel of GGML_HIP_MMVQ_WIDE on RDNA4; without the switch and on every other card the condition is the old one"
+    },
+    {
+      "pin": "unslothai#916",
+      "replaces": "unslothai#560",
+      "lines": 1,
+      "why": "the shared quantized input is also used by the 32 value kernel of GGML_HIP_MMVQ_WIDE; without the switch the condition is the old one"
+    },
+    {
+      "pin": "unslothai#916",
+      "replaces": "unslothai#822",
+      "lines": 1,
+      "why": "the dense launch on ROCm is also taken for shapes that the 32 value kernel supports; without GGML_HIP_MMVQ_WIDE the old condition"
+    },
+    {
+      "pin": "unslothai#918",
+      "replaces": "unslothai#892",
+      "lines": 1,
+      "why": "the bound on visible cells stays off where the backend has the kernel for cell lists, because the lists already leave out the cells outside the window; on ROCm nothing changes"
+    },
+    {
+      "pin": "unslothai#919",
+      "replaces": "unslothai#557",
+      "lines": 1,
+      "why": "the flag survives a park between the restore and the first step of the prompt"
+    },
+    {
+      "pin": "unslothai#919",
+      "replaces": "unslothai#579",
+      "lines": 3,
+      "why": "the same trim, but a checkpoint that cannot be loaded drops the cached prompt instead of ending the server"
+    },
+    {
+      "pin": "unslothai#919",
+      "replaces": "unslothai#735",
+      "lines": 29,
+      "why": "parking builds on this one: the rules for who waits, who is parked and who comes back first are corrected so that no request waits for ever; the test lines cover DeepSeek-V4 with and without shared row pools"
+    },
+    {
+      "pin": "unslothai#919",
+      "replaces": "unslothai#796",
+      "lines": 1,
+      "why": "the same error text, moved into one function, because parking ends a request with it at a second place"
+    },
+    {
+      "pin": "unslothai#919",
+      "replaces": "unslothai#828",
+      "lines": 1,
+      "why": "also for a batch of one ubatch, but only with --kv-resident-seqs, where a split is retried more often"
+    },
+    {
+      "pin": "unslothai#919",
+      "replaces": "unslothai#851",
+      "lines": 2,
+      "why": "test only: where test models are required, a missing model fails the test instead of skipping it"
+    },
+    {
+      "pin": "unslothai#920",
+      "replaces": "unslothai#876",
+      "lines": 6,
+      "why": "the check returns at the first device that refuses and logs when all layers are read in place; the result is the same"
+    },
+    {
+      "pin": "unslothai#921",
+      "replaces": "unslothai#405",
+      "lines": 1,
+      "why": "the softmax takes the whole layer table and the row is read from its result, the values are the same; a view of one row is not aligned for Vulkan on Intel under Windows"
+    },
+    {
+      "pin": "unslothai#924",
+      "replaces": "unslothai#913",
+      "lines": 12,
+      "why": "takes the kernel part of #912 back, which #913 and the pins after it carry in their history"
+    },
+    {
+      "pin": "unslothai#925",
+      "replaces": "unslothai#918",
+      "lines": 5,
+      "why": "the smaller SWA KV cache is no longer the default on CUDA; LLAMA_SWA_KV_MAX=1 still turns it on"
+    },
+    {
+      "pin": "unslothai#926",
+      "replaces": "unslothai#902",
+      "lines": 1,
+      "why": "the late cell selection is no longer the default; LLAMA_QSA_SELECT_LATE=1 still turns it on"
+    },
+    {
+      "pin": "unslothai#937",
+      "replaces": "unslothai#386",
+      "lines": 3,
+      "why": "the banded attention of Inkling 2 may also run on ROCm, with GGML_HIP_FA_128_BANDED=1; without it the same models take the same path as before"
+    },
+    {
+      "pin": "unslothai#938",
+      "replaces": "unslothai#855",
+      "lines": 15,
+      "why": "the expert kernels take the factors and the activation of Inkling 2 as an optional argument; without it their machine code is the same"
+    },
+    {
+      "pin": "unslothai#939",
+      "replaces": "unslothai#862",
+      "lines": 7,
+      "why": "RTX 30 and older keep the older decode kernels where they are faster, so the check takes the device"
+    },
+    {
+      "pin": "unslothai#942",
+      "replaces": "unslothai#927",
+      "lines": 2,
+      "why": "the live state of a short sliding-window chat is reused by default again; LLAMA_SERVER_SWA_LIVE_REUSE=0 turns it off"
+    },
+    {
+      "pin": "unslothai#944",
+      "replaces": "unslothai#240",
+      "lines": 1,
+      "why": "the draft context can also read the output matrix of the target when the head file has none"
+    },
+    {
+      "pin": "unslothai#944",
+      "replaces": "unslothai#780",
+      "lines": 3,
+      "why": "the rules for a draft head file without its own output matrix also cover Qwen3.5, 3.6 and 3.8"
+    },
+    {
+      "pin": "unslothai#944",
+      "replaces": "unslothai#828",
+      "lines": 1,
+      "why": "the first tokens of a chat stay in the bounded cache of a draft head (LLAMA_MTP_KV_WINDOW, off by default)"
+    },
+    {
+      "pin": "unslothai#947",
+      "replaces": "unslothai#894",
+      "lines": 1,
+      "why": "with a quantized cache, 4 query heads per K/V head and heads below 256, one token keeps the older kernel"
+    },
+    {
+      "pin": "unslothai#948",
+      "replaces": "unslothai#919",
+      "lines": 1,
+      "why": "test only: the chat is loaded when its request gets a state row"
+    },
+    {
+      "pin": "unslothai#949",
+      "replaces": "unslothai#899",
+      "lines": 2,
+      "why": "test only: a new part of test-kv-lend-keep, and the right default on CUDA"
+    },
+    {
+      "pin": "unslothai#952",
+      "replaces": "unslothai#726",
+      "lines": 1,
+      "why": "the moved copy also leaves the workspace out for HGGC, as upstream's own code does"
+    },
+    {
+      "pin": "unslothai#953",
+      "replaces": "unslothai#928",
+      "lines": 2,
+      "why": "a thinking channel without a name is now one case of the rule for every channel that frames no thought"
+    },
+    {
+      "pin": "unslothai#956",
+      "replaces": "unslothai#919",
+      "lines": 1,
+      "why": "test only: one more environment variable in the list that the test cleans up"
+    },
+    {
+      "pin": "unslothai#960",
+      "replaces": "unslothai#941",
+      "lines": 2,
+      "why": "the function that keeps a plan is split into one that makes it and one that keeps it; the number of the last plan is now noted before the check whether the graph can be kept, with the same value. In test-alloc a node that nobody reads now also counts as a result, so the check there is stricter."
+    },
+    {
+      "pin": "unslothai#963",
+      "replaces": "unslothai#517",
+      "lines": 1,
+      "why": "the graph of a prompt group member is built by one call for both cases (with and without samplers), with the same parameters, except that picture data is a host input."
+    },
+    {
+      "pin": "unslothai#971",
+      "replaces": "unslothai#944",
+      "lines": 1,
+      "why": "the MTP file can also take the output matrix of the model"
+    },
+    {
+      "pin": "unslothai#973",
+      "replaces": "unslothai#796",
+      "lines": 4,
+      "why": "a lent KV grows only when the cells do not fit; the same line with one more condition"
+    },
+    {
+      "pin": "unslothai#973",
+      "replaces": "unslothai#919",
+      "lines": 1,
+      "why": "a lent KV grows only when the cells do not fit; the same line with one more condition"
+    },
+    {
+      "pin": "unslothai#974",
+      "replaces": "unslothai#378",
+      "lines": 1,
+      "why": "the K/V views and the masks start at the first cell of the active chats; cell 0 unless LLAMA_KV_RANGE=1"
+    },
+    {
+      "pin": "unslothai#974",
+      "replaces": "unslothai#386",
+      "lines": 4,
+      "why": "the K/V views and the masks start at the first cell of the active chats; cell 0 unless LLAMA_KV_RANGE=1"
+    },
+    {
+      "pin": "unslothai#974",
+      "replaces": "unslothai#678",
+      "lines": 1,
+      "why": "the K/V views and the masks start at the first cell of the active chats; cell 0 unless LLAMA_KV_RANGE=1"
+    },
+    {
+      "pin": "unslothai#974",
+      "replaces": "unslothai#761",
+      "lines": 4,
+      "why": "the K/V views and the masks start at the first cell of the active chats; cell 0 unless LLAMA_KV_RANGE=1"
+    },
+    {
+      "pin": "unslothai#975",
+      "replaces": "unslothai#941",
+      "lines": 21,
+      "why": "the kept plans also know layer groups and short steps; the plan search is the same with the new switches unset"
+    },
+    {
+      "pin": "unslothai#976",
+      "replaces": "unslothai#887",
+      "lines": 6,
+      "why": "the state buffers are filled by several threads and can be made ready before; the copy itself is the same"
+    },
+    {
+      "pin": "unslothai#976",
+      "replaces": "unslothai#896",
+      "lines": 1,
+      "why": "the state buffers are filled by several threads and can be made ready before; the copy itself is the same"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#431",
+      "lines": 2,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#626",
+      "lines": 1,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#796",
+      "lines": 9,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#802",
+      "lines": 1,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#814",
+      "lines": 1,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#854",
+      "lines": 3,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#939",
+      "lines": 1,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#978",
+      "replaces": "unslothai#796",
+      "lines": 1,
+      "why": "the compute buffers can also be used by the picture encoder; unchanged with the switch off"
+    },
+    {
+      "pin": "unslothai#979",
+      "replaces": "unslothai#854",
+      "lines": 3,
+      "why": "the KV step also counts the room for the reply"
+    },
+    {
+      "pin": "unslothai#980",
+      "replaces": "unslothai#651",
+      "lines": 1,
+      "why": "the same lines with the kept buffers and the gathered rows beside them; the release of the group buffers moved into a function"
+    },
+    {
+      "pin": "unslothai#980",
+      "replaces": "unslothai#684",
+      "lines": 2,
+      "why": "the same lines with the kept buffers and the gathered rows beside them; the release of the group buffers moved into a function"
+    },
+    {
+      "pin": "unslothai#980",
+      "replaces": "unslothai#706",
+      "lines": 1,
+      "why": "the same lines with the kept buffers and the gathered rows beside them; the release of the group buffers moved into a function"
+    },
+    {
+      "pin": "unslothai#980",
+      "replaces": "unslothai#854",
+      "lines": 3,
+      "why": "the same lines with the kept buffers and the gathered rows beside them; the release of the group buffers moved into a function"
+    },
+    {
+      "pin": "unslothai#980",
+      "replaces": "unslothai#901",
+      "lines": 2,
+      "why": "the same lines with the kept buffers and the gathered rows beside them; the release of the group buffers moved into a function"
+    },
+    {
+      "pin": "unslothai#981",
+      "replaces": "unslothai#416",
+      "lines": 1,
+      "why": "the fusion matcher and the kernels take more shapes; the old shapes give the same launch"
+    },
+    {
+      "pin": "unslothai#981",
+      "replaces": "unslothai#523",
+      "lines": 2,
+      "why": "the fusion matcher and the kernels take more shapes; the old shapes give the same launch"
+    },
+    {
+      "pin": "unslothai#981",
+      "replaces": "unslothai#534",
+      "lines": 6,
+      "why": "the fusion matcher and the kernels take more shapes; the old shapes give the same launch"
+    },
+    {
+      "pin": "unslothai#981",
+      "replaces": "unslothai#675",
+      "lines": 19,
+      "why": "the fusion matcher and the kernels take more shapes; the old shapes give the same launch"
+    },
+    {
+      "pin": "unslothai#981",
+      "replaces": "unslothai#784",
+      "lines": 2,
+      "why": "the fusion matcher and the kernels take more shapes; the old shapes give the same launch"
+    },
+    {
+      "pin": "unslothai#988",
+      "replaces": "unslothai#905",
+      "lines": 1,
+      "why": "a DFlash2 draft can end earlier; unchanged with the variable unset"
+    },
+    {
+      "pin": "unslothai#989",
+      "replaces": "unslothai#517",
+      "lines": 3,
+      "why": "prompt groups also accept looped layers; unchanged with the switch off"
+    },
+    {
+      "pin": "unslothai#990",
+      "replaces": "unslothai#668",
+      "lines": 1,
+      "why": "the up copies of a prompt group ask the new chain first; without LLAMA_MOE_PROMPT_CHAIN=1 it answers no and the old line runs"
+    },
+    {
+      "pin": "unslothai#965",
+      "replaces": "unslothai#651",
+      "lines": 1,
+      "why": "the list of ids is still used, but only with the ids of the matmuls that run on a device"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#973",
+      "lines": 3,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#983",
+      "replaces": "unslothai#799",
+      "lines": 2,
+      "why": "the lookup reads the ids where they are only with LLAMA_MOE_CACHE_IDS_IN_PLACE=1; else the copy of before"
+    },
+    {
+      "pin": "unslothai#984",
+      "replaces": "unslothai#537",
+      "lines": 2,
+      "why": "the pass of the copied experts is queued on its own stream only with GGML_CUDA_MOE_MISS_STREAM=1; else the order of before"
+    },
+    {
+      "pin": "unslothai#986",
+      "replaces": "unslothai#584",
+      "lines": 13,
+      "why": "the matcher of the expert tail also takes the whole tail of a short step; without GGML_CUDA_MOE_STEP_TAIL=1 the same nodes match as before"
+    },
+    {
+      "pin": "unslothai#987",
+      "replaces": "unslothai#563",
+      "lines": 1,
+      "why": "only a HIP build with GGML_HIP_STEP_FUSE=1 takes the new way; any other build or setting matches the same nodes as before"
+    },
+    {
+      "pin": "unslothai#987",
+      "replaces": "unslothai#617",
+      "lines": 1,
+      "why": "only a HIP build with GGML_HIP_STEP_FUSE=1 takes the new way; any other build or setting matches the same nodes as before"
+    },
+    {
+      "pin": "unslothai#987",
+      "replaces": "unslothai#822",
+      "lines": 2,
+      "why": "only a HIP build with GGML_HIP_STEP_FUSE=1 takes the new way; any other build or setting matches the same nodes as before"
+    },
+    {
+      "pin": "unslothai#987",
+      "replaces": "unslothai#981",
+      "lines": 2,
+      "why": "only a HIP build with GGML_HIP_STEP_FUSE=1 takes the new way; any other build or setting matches the same nodes as before"
+    },
+    {
+      "pin": "unslothai#967",
+      "replaces": "unslothai#568",
+      "lines": 1,
+      "why": "test only: when the indices differ, the scores of the picks are compared, equal scores may take each other's place"
+    },
+    {
+      "pin": "unslothai#975",
+      "replaces": "unslothai#960",
+      "lines": 6,
+      "why": "with kept plans on, the scheduler asks for a compact plan of the graph; without them the check of another graph as before, and the check also runs while the plans are paused"
+    },
+    {
+      "pin": "unslothai#992",
+      "replaces": "unslothai#990",
+      "lines": 4,
+      "why": "the same check also accepts the names of the ROCm backend; on CUDA it gives the same answer"
+    },
+    {
+      "pin": "unslothai#995",
+      "replaces": "unslothai#965",
+      "lines": 4,
+      "why": "test only: test-lm-few-rows takes an argument and also runs with a split group"
+    },
+    {
+      "pin": "unslothai#976",
+      "replaces": "unslothai#536",
+      "lines": 16,
+      "why": "the state buffers are filled by several threads, can be made ready before, and stop asking for huge pages where that stalls; the copy itself is the same"
+    },
+    {
+      "pin": "unslothai#1001",
+      "replaces": "unslothai#977",
+      "lines": 1,
+      "why": "the same comparison with an init capture: clang takes a captured structured binding as a C++20 extension and the packages build with -Werror"
+    },
+    {
+      "pin": "unslothai#1006",
+      "replaces": "unslothai#720",
+      "lines": 1,
+      "why": "the same table of places, and a log line when the cache lies too far away; without LLAMA_MOE_EXPERTS_AT=1 the table is empty as before"
+    },
+    {
+      "pin": "unslothai#1006",
+      "replaces": "unslothai#991",
+      "lines": 4,
+      "why": "the same table of places, and a log line when the cache lies too far away; without LLAMA_MOE_EXPERTS_AT=1 the table is empty as before"
+    },
+    {
+      "pin": "unslothai#1007",
+      "replaces": "unslothai#980",
+      "lines": 1,
+      "why": "the chain of prompt uploads can take a whole layer; without LLAMA_MOE_PROMPT_CHAIN_LAYER=1 it uploads the same tensors in the same order"
+    },
+    {
+      "pin": "unslothai#1007",
+      "replaces": "unslothai#990",
+      "lines": 44,
+      "why": "the chain of prompt uploads can take a whole layer; without LLAMA_MOE_PROMPT_CHAIN_LAYER=1 it uploads the same tensors in the same order"
+    },
+    {
+      "pin": "unslothai#1009",
+      "replaces": "unslothai#984",
+      "lines": 1,
+      "why": "one log line moves to the place where the region runs"
+    },
+    {
+      "pin": "unslothai#1010",
+      "replaces": "unslothai#1008",
+      "lines": 34,
+      "why": "test only: any right choice between blocks of equal score is accepted"
+    },
+    {
+      "pin": "unslothai#1011",
+      "replaces": "unslothai#996",
+      "lines": 5,
+      "why": "the start of the builder thread is inside a check, a refused thread leaves the kernels to the step; with a thread everything is as before"
+    },
+    {
+      "pin": "unslothai#1012",
+      "replaces": "unslothai#266",
+      "lines": 1,
+      "why": "the acceptance of drafts is shared between a line and a tree and names the type Q4_U; without LLAMA_Q4U=1 and LLAMA_SPEC_TREE_N a line is checked as before"
+    },
+    {
+      "pin": "unslothai#1012",
+      "replaces": "unslothai#565",
+      "lines": 1,
+      "why": "the acceptance of drafts is shared between a line and a tree and names the type Q4_U; without LLAMA_Q4U=1 and LLAMA_SPEC_TREE_N a line is checked as before"
+    },
+    {
+      "pin": "unslothai#1012",
+      "replaces": "unslothai#607",
+      "lines": 1,
+      "why": "the acceptance of drafts is shared between a line and a tree and names the type Q4_U; without LLAMA_Q4U=1 and LLAMA_SPEC_TREE_N a line is checked as before"
+    },
+    {
+      "pin": "unslothai#1012",
+      "replaces": "unslothai#733",
+      "lines": 1,
+      "why": "the acceptance of drafts is shared between a line and a tree and names the type Q4_U; without LLAMA_Q4U=1 and LLAMA_SPEC_TREE_N a line is checked as before"
+    },
+    {
+      "pin": "unslothai#1012",
+      "replaces": "unslothai#906",
+      "lines": 1,
+      "why": "the acceptance of drafts is shared between a line and a tree and names the type Q4_U; without LLAMA_Q4U=1 and LLAMA_SPEC_TREE_N a line is checked as before"
+    },
+    {
+      "pin": "unslothai#1012",
+      "replaces": "unslothai#940",
+      "lines": 2,
+      "why": "the acceptance of drafts is shared between a line and a tree and names the type Q4_U; without LLAMA_Q4U=1 and LLAMA_SPEC_TREE_N a line is checked as before"
+    },
+    {
+      "pin": "unslothai#1013",
+      "replaces": "unslothai#559",
+      "lines": 2,
+      "why": "the products of small integers use the 24 bit form with the same value"
+    },
+    {
+      "pin": "unslothai#1014",
+      "replaces": "unslothai#1013",
+      "lines": 7,
+      "why": "Q6_K takes the 32 wide tile for 17 to 24 columns on RX 6000, and the test gets two options"
+    },
+    {
+      "pin": "unslothai#1016",
+      "replaces": "unslothai#633",
+      "lines": 4,
+      "why": "the option is read once before the workers start, or per thread; the value is the same"
+    },
+    {
+      "pin": "unslothai#1016",
+      "replaces": "unslothai#789",
+      "lines": 2,
+      "why": "the option is read once before the workers start, or per thread; the value is the same"
+    },
+    {
+      "pin": "unslothai#1017",
+      "replaces": "unslothai#506",
+      "lines": 2,
+      "why": "the number of a graph comes from a counter per width, GGML_CPU_WIDTH_GENERATIONS=0 = one counter as before"
+    },
+    {
+      "pin": "unslothai#1019",
+      "replaces": "unslothai#980",
+      "lines": 2,
+      "why": "each sequence gets its own buffer of rows; without LLAMA_ROWS_AHEAD=1 there are none"
+    },
+    {
+      "pin": "unslothai#1020",
+      "replaces": "unslothai#781",
+      "lines": 2,
+      "why": "the state of the drafter goes with the chat, LLAMA_SERVER_CACHE_SPEC_STATE=0 = as before"
+    },
+    {
+      "pin": "unslothai#1020",
+      "replaces": "unslothai#976",
+      "lines": 3,
+      "why": "the state of the drafter goes with the chat, LLAMA_SERVER_CACHE_SPEC_STATE=0 = as before"
+    },
+    {
+      "pin": "unslothai#1021",
+      "replaces": "unslothai#999",
+      "lines": 1,
+      "why": "the same steps to make room, now before a long picture and only where the cache can go back"
+    },
+    {
+      "pin": "unslothai#1022",
+      "replaces": "unslothai#725",
+      "lines": 9,
+      "why": "the check for NaN runs after every checked token, LLAMA_SERVER_VERIFY_ROW_GUARD=0 = only after the last one as before"
+    },
+    {
+      "pin": "unslothai#1022",
+      "replaces": "unslothai#1012",
+      "lines": 3,
+      "why": "the check for NaN runs after every checked token, LLAMA_SERVER_VERIFY_ROW_GUARD=0 = only after the last one as before"
+    },
+    {
+      "pin": "unslothai#1023",
+      "replaces": "unslothai#972",
+      "lines": 1,
+      "why": "the draft temperature is set back for greedy and Mirostat requests, LLAMA_SPEC_RESTORE_CONFIDENCE=0 = as before"
+    },
+    {
+      "pin": "unslothai#1024",
+      "replaces": "ggml-org#24423",
+      "lines": 8,
+      "why": "the loops that start and join threads moved into one helper that goes on when a thread is refused; the parts of the work are the same"
+    },
+    {
+      "pin": "unslothai#1024",
+      "replaces": "unslothai#332",
+      "lines": 10,
+      "why": "the loops that start and join threads moved into one helper that goes on when a thread is refused; the parts of the work are the same"
+    },
+    {
+      "pin": "unslothai#1024",
+      "replaces": "unslothai#847",
+      "lines": 7,
+      "why": "the loops that start and join threads moved into one helper that goes on when a thread is refused; the parts of the work are the same"
+    },
+    {
+      "pin": "unslothai#1024",
+      "replaces": "unslothai#897",
+      "lines": 1,
+      "why": "the loops that start and join threads moved into one helper that goes on when a thread is refused; the parts of the work are the same"
+    },
+    {
+      "pin": "unslothai#1024",
+      "replaces": "unslothai#976",
+      "lines": 2,
+      "why": "the loops that start and join threads moved into one helper that goes on when a thread is refused; the parts of the work are the same"
+    },
+    {
+      "pin": "unslothai#1024",
+      "replaces": "unslothai#980",
+      "lines": 18,
+      "why": "the loops that start and join threads moved into one helper that goes on when a thread is refused; the parts of the work are the same"
+    },
+    {
+      "pin": "unslothai#1024",
+      "replaces": "unslothai#1012",
+      "lines": 4,
+      "why": "the loops that start and join threads moved into one helper that goes on when a thread is refused; the parts of the work are the same"
+    },
+    {
+      "pin": "unslothai#1025",
+      "replaces": "unslothai#799",
+      "lines": 2,
+      "why": "a job keeps its reply address, and the pool counts the threads it got; the results are the same"
+    },
+    {
+      "pin": "unslothai#1025",
+      "replaces": "unslothai#821",
+      "lines": 2,
+      "why": "a job keeps its reply address, and the pool counts the threads it got; the results are the same"
+    },
+    {
+      "pin": "unslothai#1026",
+      "replaces": "unslothai#781",
+      "lines": 1,
+      "why": "with LLAMA_SERVER_IDLE_SAVE=1 whole buffers count against --cache-ram; without it the sizes are counted as before"
+    },
+    {
+      "pin": "unslothai#1026",
+      "replaces": "unslothai#976",
+      "lines": 8,
+      "why": "with LLAMA_SERVER_IDLE_SAVE=1 whole buffers count against --cache-ram; without it the sizes are counted as before"
+    },
+    {
+      "pin": "unslothai#1026",
+      "replaces": "unslothai#1020",
+      "lines": 3,
+      "why": "with LLAMA_SERVER_IDLE_SAVE=1 whole buffers count against --cache-ram; without it the sizes are counted as before"
+    },
+    {
+      "pin": "unslothai#1027",
+      "replaces": "unslothai#983",
+      "lines": 3,
+      "why": "the quick scan ends early only where the build has it; other builds take the ordinary scan"
+    },
+    {
+      "pin": "unslothai#1029",
+      "replaces": "unslothai#977",
+      "lines": 8,
+      "why": "a cache with a window can shrink and gives a restored chat its own blocks; without --kv-window nothing changes"
+    },
+    {
+      "pin": "unslothai#1030",
+      "replaces": "unslothai#996",
+      "lines": 6,
+      "why": "only files with the names of the cache are removed; without GGML_VK_KERNEL_CACHE_DIR there is no cache"
+    },
+    {
+      "pin": "unslothai#1032",
+      "replaces": "unslothai#875",
+      "lines": 1,
+      "why": "each token of a split character gets its own row, LLAMA_SERVER_TOKEN_PIECES=0 = as before"
+    },
+    {
+      "pin": "unslothai#1033",
+      "replaces": "unslothai#854",
+      "lines": 1,
+      "why": "the log line counts the threads that started"
+    },
+    {
+      "pin": "unslothai#1035",
+      "replaces": "unslothai#520",
+      "lines": 1,
+      "why": "the note that the mask must be built is kept for a retry, GGML_CUDA_QSA_OOM_RETRY=0 = as before"
+    },
+    {
+      "pin": "unslothai#1039",
+      "replaces": "unslothai#684",
+      "lines": 1,
+      "why": "test programs only: initial values, one unused counter less"
+    },
+    {
+      "pin": "unslothai#1039",
+      "replaces": "unslothai#706",
+      "lines": 1,
+      "why": "test programs only: initial values, one unused counter less"
+    },
+    {
+      "pin": "unslothai#1039",
+      "replaces": "unslothai#955",
+      "lines": 1,
+      "why": "test programs only: initial values, one unused counter less"
+    },
+    {
+      "pin": "unslothai#1039",
+      "replaces": "unslothai#1012",
+      "lines": 2,
+      "why": "test programs only: initial values, one unused counter less"
+    },
+    {
+      "pin": "unslothai#1040",
+      "replaces": "unslothai#684",
+      "lines": 2,
+      "why": "a cell of a prompt is entered with a hint of its place, the sets are the same"
+    },
+    {
+      "pin": "unslothai#1043",
+      "replaces": "unslothai#996",
+      "lines": 7,
+      "why": "the copy of the shaders is inside a check, GGML_VK_SAVE_FALLBACK=0 = as before"
+    },
+    {
+      "pin": "unslothai#1045",
+      "replaces": "unslothai#805",
+      "lines": 2,
+      "why": "the list of layers to move is made first and then cut; without LLAMA_MOE_BORROW_VISITS=1 the same last layers move"
+    },
+    {
+      "pin": "unslothai#1045",
+      "replaces": "unslothai#854",
+      "lines": 1,
+      "why": "the list of layers to move is made first and then cut; without LLAMA_MOE_BORROW_VISITS=1 the same last layers move"
+    },
+    {
+      "pin": "unslothai#1046",
+      "replaces": "unslothai#586",
+      "lines": 1,
+      "why": "the kernel gets one more template argument, false without GGML_HIP_FA_STEP_SKIP=1"
+    },
+    {
+      "pin": "unslothai#1047",
+      "replaces": "unslothai#835",
+      "lines": 1,
+      "why": "the time and size of a large free are noted at the same place; GGML_HIP_FREE_WAIT_MS=0 = as before"
+    },
+    {
+      "pin": "unslothai#1048",
+      "replaces": "unslothai#706",
+      "lines": 1,
+      "why": "the lock covers all contexts that use the same buffers, not the draft context alone"
+    },
+    {
+      "pin": "unslothai#1054",
+      "replaces": "unslothai#857",
+      "lines": 1,
+      "why": "the matcher looks for one more fusion first; without GGML_CUDA_HC_UPMIX it answers no"
+    },
+    {
+      "pin": "unslothai#1055",
+      "replaces": "unslothai#251",
+      "lines": 1,
+      "why": "the queue is asked for with the parameter copy; only HIP reads it, GGML_CUDA_BLAS_PREINIT_COPY=1 = as before"
+    },
+    {
+      "pin": "unslothai#1055",
+      "replaces": "unslothai#660",
+      "lines": 1,
+      "why": "the queue is asked for with the parameter copy; only HIP reads it, GGML_CUDA_BLAS_PREINIT_COPY=1 = as before"
+    },
+    {
+      "pin": "unslothai#1055",
+      "replaces": "unslothai#667",
+      "lines": 1,
+      "why": "the queue is asked for with the parameter copy; only HIP reads it, GGML_CUDA_BLAS_PREINIT_COPY=1 = as before"
+    },
+    {
+      "pin": "unslothai#1055",
+      "replaces": "unslothai#726",
+      "lines": 1,
+      "why": "the queue is asked for with the parameter copy; only HIP reads it, GGML_CUDA_BLAS_PREINIT_COPY=1 = as before"
+    },
+    {
+      "pin": "unslothai#1055",
+      "replaces": "unslothai#805",
+      "lines": 1,
+      "why": "the queue is asked for with the parameter copy; only HIP reads it, GGML_CUDA_BLAS_PREINIT_COPY=1 = as before"
+    },
+    {
+      "pin": "unslothai#1055",
+      "replaces": "unslothai#897",
+      "lines": 1,
+      "why": "the queue is asked for with the parameter copy; only HIP reads it, GGML_CUDA_BLAS_PREINIT_COPY=1 = as before"
+    },
+    {
+      "pin": "unslothai#1056",
+      "replaces": "unslothai#668",
+      "lines": 1,
+      "why": "the queue is asked for with the parameter copy; only HIP reads it, GGML_CUDA_BLAS_PREINIT_COPY=1 = as before"
+    },
+    {
+      "pin": "unslothai#1056",
+      "replaces": "unslothai#990",
+      "lines": 1,
+      "why": "the queue is asked for with the parameter copy; only HIP reads it, GGML_CUDA_BLAS_PREINIT_COPY=1 = as before"
+    },
+    {
+      "pin": "unslothai#1056",
+      "replaces": "unslothai#1007",
+      "lines": 1,
+      "why": "the queue is asked for with the parameter copy; only HIP reads it, GGML_CUDA_BLAS_PREINIT_COPY=1 = as before"
+    },
+    {
+      "pin": "unslothai#1057",
+      "replaces": "unslothai#1047",
+      "lines": 3,
+      "why": "the wait is left out where 1 GiB stays free beside the new buffer, and the free stays noted for the next buffer; on a fuller card it waits as before"
+    },
+    {
+      "pin": "unslothai#1059",
+      "replaces": "unslothai#1012",
+      "lines": 1,
+      "why": "the same array with a start value; every value is written before it is read, nothing changes at run time"
+    },
+    {
+      "pin": "unslothai#1059",
+      "replaces": "unslothai#1046",
+      "lines": 1,
+      "why": "the CUDA compiler on Windows gets __forceinline__; Linux and AMD builds see the same text as before"
+    },
+    {
+      "pin": "unslothai#1059",
+      "replaces": "unslothai#828",
+      "lines": 1,
+      "why": "a test program: the same pointer by const_cast"
+    },
+    {
+      "pin": "unslothai#1061",
+      "replaces": "unslothai#1012",
+      "lines": 1,
+      "why": "the same word behind a name of its own, which is empty for cards before compute_70 only; all other builds see the same text"
+    },
+    {
+      "pin": "unslothai#1063",
+      "replaces": "unslothai#954",
+      "lines": 2,
+      "why": "upstream's version of the same parser is taken over, our form stays in front of it"
+    },
+    {
+      "pin": "unslothai#1065",
+      "replaces": "unslothai#1064",
+      "lines": 7,
+      "why": "the joined up product reads the packed copy of the gate product; only with LLAMA_MOE_PROMPT_JOIN"
+    },
+    {
+      "pin": "unslothai#1066",
+      "replaces": "unslothai#1064",
+      "lines": 1,
+      "why": "the width of the tiles can be set; only with LLAMA_MOE_PROMPT_JOIN"
+    },
+    {
+      "pin": "unslothai#1067",
+      "replaces": "unslothai#757",
+      "lines": 2,
+      "why": "Q4_K and Q5_K take another tile kernel on RTX 40; only with LLAMA_MOE_PROMPT_JOIN"
+    },
+    {
+      "pin": "unslothai#1067",
+      "replaces": "unslothai#1066",
+      "lines": 1,
+      "why": "Q4_K and Q5_K take another tile kernel on RTX 40; only with LLAMA_MOE_PROMPT_JOIN"
+    },
+    {
+      "pin": "unslothai#1068",
+      "replaces": "unslothai#896",
+      "lines": 1,
+      "why": "the return of a lent expert cache keeps a set amount of memory free; only with LLAMA_PROMPT_ONE_PASS_MIN"
+    },
+    {
+      "pin": "unslothai#1069",
+      "replaces": "unslothai#1007",
+      "lines": 7,
+      "why": "the size of the uploads ahead follows the link; without LLAMA_MOE_PROMPT_PACE=1 it is as before"
+    },
+    {
+      "pin": "unslothai#1070",
+      "replaces": "unslothai#1007",
+      "lines": 3,
+      "why": "the uploads ahead also take layers in the compute buffer; without LLAMA_MOE_PROMPT_CHAIN_MOVED=1 they do not"
+    },
+    {
+      "pin": "unslothai#1070",
+      "replaces": "unslothai#251",
+      "lines": 1,
+      "why": "the uploads ahead also take layers in the compute buffer; without LLAMA_MOE_PROMPT_CHAIN_MOVED=1 they do not"
+    },
+    {
+      "pin": "unslothai#1070",
+      "replaces": "unslothai#990",
+      "lines": 1,
+      "why": "the uploads ahead also take layers in the compute buffer; without LLAMA_MOE_PROMPT_CHAIN_MOVED=1 they do not"
+    },
+    {
+      "pin": "unslothai#1070",
+      "replaces": "unslothai#992",
+      "lines": 1,
+      "why": "the uploads ahead also take layers in the compute buffer; without LLAMA_MOE_PROMPT_CHAIN_MOVED=1 they do not"
+    },
+    {
+      "pin": "unslothai#1070",
+      "replaces": "unslothai#1069",
+      "lines": 11,
+      "why": "the uploads ahead also take layers in the compute buffer; without LLAMA_MOE_PROMPT_CHAIN_MOVED=1 they do not"
+    },
+    {
+      "pin": "unslothai#1071",
+      "replaces": "unslothai#1070",
+      "lines": 1,
+      "why": "the uploads ahead also take a mapped file; without LLAMA_MOE_PROMPT_CHAIN_MAPPED=1 they do not"
+    },
+    {
+      "pin": "unslothai#1072",
+      "replaces": "unslothai#839",
+      "lines": 10,
+      "why": "the wait of one second is a setting now, with the same default"
+    },
+    {
+      "pin": "unslothai#1073",
+      "replaces": "unslothai#941",
+      "lines": 2,
+      "why": "the kept plans can serve several input copies; without GGML_ALLOC_PLANS_COPIES=1 they do not"
+    },
+    {
+      "pin": "unslothai#1075",
+      "replaces": "unslothai#735",
+      "lines": 1,
+      "why": "both checks start when the chat writes"
+    },
+    {
+      "pin": "unslothai#1078",
+      "replaces": "unslothai#599",
+      "lines": 1,
+      "why": "the switch of our IQ4_NL shader is asked in one more place"
+    },
+    {
+      "pin": "unslothai#1079",
+      "replaces": "unslothai#720",
+      "lines": 1,
+      "why": "layers in the compute buffer lend nothing to a long prompt"
+    },
+    {
+      "pin": "unslothai#1080",
+      "replaces": "unslothai#735",
+      "lines": 2,
+      "why": "a short request may start beside a paused one; only with LLAMA_SERVER_PASS_PAUSED"
+    },
+    {
+      "pin": "unslothai#1080",
+      "replaces": "unslothai#766",
+      "lines": 1,
+      "why": "a short request may start beside a paused one; only with LLAMA_SERVER_PASS_PAUSED"
+    },
+    {
+      "pin": "unslothai#1083",
+      "replaces": "unslothai#1016",
+      "lines": 2,
+      "why": "the same options are read in functions of their own; no result and no default changes"
+    },
+    {
+      "pin": "unslothai#1083",
+      "replaces": "unslothai#629",
+      "lines": 1,
+      "why": "the same options are read in functions of their own; no result and no default changes"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#1020",
+      "lines": 1,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#1026",
+      "lines": 3,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#536",
+      "lines": 6,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#735",
+      "lines": 1,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#766",
+      "lines": 6,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#781",
+      "lines": 3,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#849",
+      "lines": 1,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#886",
+      "lines": 2,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#887",
+      "lines": 3,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#919",
+      "lines": 1,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#956",
+      "lines": 2,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#976",
+      "lines": 16,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1089",
+      "replaces": "unslothai#735",
+      "lines": 3,
+      "why": "a new request also starts beside requests that are parked in RAM; only with LLAMA_SERVER_PASS_PAUSED"
+    },
+    {
+      "pin": "unslothai#1089",
+      "replaces": "unslothai#919",
+      "lines": 2,
+      "why": "a new request also starts beside requests that are parked in RAM; only with LLAMA_SERVER_PASS_PAUSED"
+    },
+    {
+      "pin": "unslothai#1090",
+      "replaces": "unslothai#735",
+      "lines": 1,
+      "why": "a parked request without a real limit counts with the tokens it has; only with LLAMA_SERVER_PREEMPT_RESUME_ROOM"
+    },
+    {
+      "pin": "unslothai#1090",
+      "replaces": "unslothai#1089",
+      "lines": 1,
+      "why": "a parked request without a real limit counts with the tokens it has; only with LLAMA_SERVER_PREEMPT_RESUME_ROOM"
+    },
+    {
+      "pin": "unslothai#1091",
+      "replaces": "unslothai#568",
+      "lines": 45,
+      "why": "the same picks, now in a fixed order"
+    },
+    {
+      "pin": "unslothai#1092",
+      "replaces": "unslothai#916",
+      "lines": 3,
+      "why": "the same kernel also for RDNA3; only with GGML_HIP_MMVQ_WIDE"
+    },
+    {
+      "pin": "unslothai#1095",
+      "replaces": "unslothai#659",
+      "lines": 1,
+      "why": "two more ways to read expert prompts; off by default"
+    },
+    {
+      "pin": "unslothai#1096",
+      "replaces": "unslothai#1081",
+      "lines": 9,
+      "why": "four tokens share one list of cells; only with GGML_METAL_FA_SPARSE_TENSOR=1"
+    },
+    {
+      "pin": "unslothai#1100",
+      "replaces": "unslothai#858",
+      "lines": 30,
+      "why": "the grouped kernel also reads 8-bit K/V; only with GGML_HIP_FA_256_Q8=1"
+    },
+    {
+      "pin": "unslothai#1102",
+      "replaces": "unslothai#693",
+      "lines": 1,
+      "why": "products that ask for more precision scale their second input; the others keep their shaders"
+    },
+    {
+      "pin": "unslothai#1103",
+      "replaces": "unslothai#1062",
+      "lines": 5,
+      "why": "with little free RAM a chat keeps its last checkpoints instead of making none; LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1103",
+      "replaces": "unslothai#887",
+      "lines": 9,
+      "why": "with little free RAM a chat keeps its last checkpoints instead of making none; LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1117",
+      "replaces": "unslothai#1062",
+      "lines": 2,
+      "why": "the step that gives up old checkpoints now first asks whether the new one fits in their place; LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1117",
+      "replaces": "unslothai#1103",
+      "lines": 15,
+      "why": "the step that gives up old checkpoints now first asks whether the new one fits in their place; LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1118",
+      "replaces": "unslothai#1020",
+      "lines": 1,
+      "why": "the size of a new state also counts what giving up old checkpoints brings back; LLAMA_SERVER_CACHE_KEEP_CKPT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1119",
+      "replaces": "unslothai#1104",
+      "lines": 1,
+      "why": "the prompt cache chooses in another order what it gives up; LLAMA_SERVER_CACHE_KEEP_CKPT=0 and LLAMA_SERVER_CACHE_DISK_EVICT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1119",
+      "replaces": "unslothai#781",
+      "lines": 1,
+      "why": "the prompt cache chooses in another order what it gives up; LLAMA_SERVER_CACHE_KEEP_CKPT=0 and LLAMA_SERVER_CACHE_DISK_EVICT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1119",
+      "replaces": "unslothai#1118",
+      "lines": 1,
+      "why": "the prompt cache chooses in another order what it gives up; LLAMA_SERVER_CACHE_KEEP_CKPT=0 and LLAMA_SERVER_CACHE_DISK_EVICT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1120",
+      "replaces": "unslothai#1103",
+      "lines": 1,
+      "why": "the copy of a chat that leaves its slot may use the RAM down to 512 MiB; LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1120",
+      "replaces": "unslothai#887",
+      "lines": 3,
+      "why": "the copy of a chat that leaves its slot may use the RAM down to 512 MiB; LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1121",
+      "replaces": "unslothai#585",
+      "lines": 1,
+      "why": "CUDA has a limit of its own for this path; LLAMA_QSA_ALLFIT_MAX_TOKENS=0 = as before"
+    },
+    {
+      "pin": "unslothai#1124",
+      "replaces": "unslothai#583",
+      "lines": 4,
+      "why": "a score that is not a number is treated as the lowest one; all other picks stay"
+    },
+    {
+      "pin": "unslothai#1127",
+      "replaces": "unslothai#977",
+      "lines": 1,
+      "why": "the CUDA path also takes cards before Turing; the others keep their path"
+    },
+    {
+      "pin": "unslothai#1130",
+      "replaces": "unslothai#514",
+      "lines": 6,
+      "why": "the prompt chunk has a limit and mapped experts count as used RAM; --fit-ubatch off = no growth"
+    },
+    {
+      "pin": "unslothai#1131",
+      "replaces": "unslothai#839",
+      "lines": 7,
+      "why": "the loading of the driver library moves into a function that also reads how much of the card is in use; GGML_CUDA_GRAPH_OOM_TRY=0 = as before"
+    },
+    {
+      "pin": "unslothai#1132",
+      "replaces": "unslothai#796",
+      "lines": 3,
+      "why": "one more condition before the cache is built; only with LLAMA_KV_LEND_SKIP_REFUSED=1"
+    },
+    {
+      "pin": "unslothai#1132",
+      "replaces": "unslothai#854",
+      "lines": 4,
+      "why": "one more condition before the cache is built; only with LLAMA_KV_LEND_SKIP_REFUSED=1"
+    },
+    {
+      "pin": "unslothai#1134",
+      "replaces": "unslothai#536",
+      "lines": 1,
+      "why": "one slow page alone no longer turns huge pages off; LLAMA_STATE_HUGE_STALL=0 = as before"
+    },
+    {
+      "pin": "unslothai#1134",
+      "replaces": "unslothai#976",
+      "lines": 8,
+      "why": "one slow page alone no longer turns huge pages off; LLAMA_STATE_HUGE_STALL=0 = as before"
+    },
+    {
+      "pin": "unslothai#1137",
+      "replaces": "unslothai#385",
+      "lines": 2,
+      "why": "one copy of the mask per slice is shared; LLAMA_INKLING_SHARE_CHUNK_MASK=0 = as before"
+    },
+    {
+      "pin": "unslothai#1139",
+      "replaces": "unslothai#936",
+      "lines": 1,
+      "why": "a test only"
+    },
+    {
+      "pin": "unslothai#1107",
+      "replaces": "unslothai#837",
+      "lines": 1,
+      "why": "the FP32 total of the tile kernel is divided before it goes back to FP16; NVIDIA keeps its lines"
+    }
+  ]
+}

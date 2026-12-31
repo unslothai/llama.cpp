@@ -19,6 +19,8 @@ architectures share that last part whatever they do. Treating the scaffolding
 as evidence that the same change was made twice refuses exactly the conflict
 this script exists for; see STRUCTURAL below.
 
+The one exception: a conflict recorded word for word in merge-resolutions.json gets its recorded answer.
+
 Reads a conflicted work tree, writes resolutions in place, exits 0 if every
 conflict in every file was resolved and 1 otherwise. `--report` emits JSON
 describing what it did for the caller to quote in a PR body.
@@ -39,8 +41,47 @@ SEP = "======="
 THEIRS = ">>>>>>> "
 
 
+RECORDED = Path(__file__).resolve().parent / "merge-resolutions.json"
+
+
 class Unresolvable(Exception):
     """A conflict this script is not allowed to decide."""
+
+
+FIELDS = ("file", "base", "upstream", "pin", "why", "date", "ours", "theirs", "resolution")
+
+
+def load_recorded(path: Path = RECORDED) -> dict[tuple[str, str, str], tuple]:
+    """{(file, ours, theirs): (entry number, resolution, base or None)} from merge-resolutions.json; no file records nothing.
+
+    The base is not in the key: with several merge bases git makes one up, and its text may hold markers of its own.
+    """
+    if not path.exists():
+        return {}
+    out: dict = {}
+    for n, e in enumerate(json.loads(path.read_text(encoding="utf-8"))["resolutions"], 1):
+        gone = [k for k in FIELDS if not e.get(k) and not (e.get("base_lines") and isinstance(e.get(k), list))]
+        if gone:
+            raise ValueError(f"{path.name}: entry {n} has no {', '.join(gone)}")
+        key = (e["file"], "\n".join(e["ours"]), "\n".join(e["theirs"]))
+        if not (nonblank(e["ours"]) and nonblank(e["theirs"])) and not nonblank(e.get("base_lines", [])):
+            raise ValueError(f"{path.name}: entry {n} has an empty side and no base_lines")
+        if key in out:
+            raise ValueError(f"{path.name}: entries {out[key][0]} and {n} answer the same text")
+        out[key] = (n, e["resolution"], "\n".join(e["base_lines"]) if e.get("base_lines") else None)
+    return out
+
+
+USED = re.compile(r"^recorded answer (\d+) used for (.+)$", re.M)
+
+
+def stale(log: str, path: Path = RECORDED) -> list[str]:
+    if not path.exists():
+        return []
+    used = {int(m[1]) for m in USED.finditer(log)}
+    return [f"entry {n} of {path.name} ({e['file']}, {e['pin']}, made for {e['base']}) was not used on this base; "
+            "delete it once no base we may fall back to needs it"
+            for n, e in enumerate(json.loads(path.read_text(encoding="utf-8"))["resolutions"], 1) if n not in used]
 
 
 def parse_conflicts(lines: list[str]) -> list[tuple[int, int, list[str], list[str], list[str]]]:
@@ -209,7 +250,7 @@ def resolve_region(ours: list[str], base: list[str], theirs: list[str]) -> list[
     return list(theirs) + list(ours)
 
 
-def decide_file(path: Path) -> tuple[str, list[dict]]:
+def decide_file(path: Path, name: str = "", recorded: dict | None = None) -> tuple[str, list[dict]]:
     """Return the resolved content and a per-hunk record, without writing."""
     lines = path.read_text(encoding="utf-8", errors="surrogateescape").splitlines(keepends=True)
     regions = parse_conflicts(lines)
@@ -220,12 +261,16 @@ def decide_file(path: Path) -> tuple[str, list[dict]]:
     prev = 0
     hunks = []
     for start, end, ours, base, theirs in regions:
-        resolution = resolve_region(ours, base, theirs)
+        known = (recorded or {}).get((name, *("".join(side).rstrip("\n") for side in (ours, theirs))))
+        if known and len(known) > 2 and known[2] is not None and known[2] != "".join(base).rstrip("\n"):
+            known = None
+        resolution = resolve_region(ours, base, theirs) if known is None else [f"{ln}\n" for ln in known[1]]
         out.extend(lines[prev:start])
         out.extend(resolution)
         prev = end
         hunks.append(
             {
+                "recorded": known and known[0],
                 "ours": "".join(ours),
                 "theirs": "".join(theirs),
                 "resolution": "".join(resolution),
@@ -248,7 +293,14 @@ def main() -> int:
     ap.add_argument("--repo", default=".", help="conflicted work tree")
     ap.add_argument("--report", help="write a JSON report here")
     ap.add_argument("--dry-run", action="store_true", help="decide, but do not write")
+    ap.add_argument("--stale", metavar="LOG", help="only warn about recorded answers that the merges in LOG did not use")
     args = ap.parse_args()
+
+    if args.stale:
+        load_recorded()
+        for line in stale(Path(args.stale).read_text(encoding="utf-8")):
+            print(f"::warning::{line}")
+        return 0
 
     repo = Path(args.repo).resolve()
     files = conflicted_files(repo)
@@ -262,9 +314,10 @@ def main() -> int:
     # would then be looking at a tree that is neither the conflict nor the
     # resolution.
     pending: list[tuple[Path, str]] = []
+    recorded = load_recorded()
     for f in files:
         try:
-            content, hunks = decide_file(repo / f)
+            content, hunks = decide_file(repo / f, f, recorded)
             pending.append((repo / f, content))
             report["resolved"].append({"file": f, "hunks": hunks})
         except Unresolvable as e:
@@ -279,8 +332,10 @@ def main() -> int:
             p.write_text(content, encoding="utf-8", errors="surrogateescape")
         subprocess.run(["git", "add", "--"] + files, cwd=repo, check=True)
 
-    for r in report["resolved"]:
+    for r in report["resolved"] if report["ok"] else []:
         print(f"resolved {r['file']}")
+        for n in sorted({h["recorded"] for h in r["hunks"] if h["recorded"]}):
+            print(f"recorded answer {n} used for {r['file']}")
     for r in report["refused"]:
         print(f"refused  {r['file']}: {r['reason']}", file=sys.stderr)
 

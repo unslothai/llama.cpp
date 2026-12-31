@@ -1,0 +1,31 @@
+{
+  "_doc": "New files of the pins that do not start with our AGPL-3.0-only header, each with the reason. check_license_headers.py fails for every other new file without it.",
+  "files": {
+    "conversion/diffusion_gemma.py": "DiffusionGemma, offered to upstream under its MIT license",
+    "conversion/inkling.py": "Inkling 1, offered to upstream under its MIT license",
+    "examples/diffusion-gemma-eval/CMakeLists.txt": "DiffusionGemma, offered to upstream under its MIT license",
+    "examples/diffusion-gemma-eval/diffusion-gemma-eval.cpp": "DiffusionGemma, offered to upstream under its MIT license",
+    "examples/diffusion-gemma-server/CMakeLists.txt": "DiffusionGemma, offered to upstream under its MIT license",
+    "examples/diffusion-gemma-server/diffusion-gemma-server.cpp": "DiffusionGemma, offered to upstream under its MIT license",
+    "examples/diffusion-gemma-server/diffusion-gemma-visual-server.cpp": "DiffusionGemma, offered to upstream under its MIT license",
+    "ggml/src/ggml-cuda/diffusion-sampling.cu": "DiffusionGemma, offered to upstream under its MIT license",
+    "ggml/src/ggml-cuda/diffusion-sampling.cuh": "DiffusionGemma, offered to upstream under its MIT license",
+    "ggml/src/ggml-cuda/fattn-banded.cu": "Inkling 1, offered to upstream under its MIT license",
+    "ggml/src/ggml-cuda/fattn-banded.cuh": "Inkling 1, offered to upstream under its MIT license",
+    "licenses/LICENSE-Unsloth-AGPL-3.0": "the text of the license itself",
+    "licenses/README.md": "says which license covers which files",
+    "models/templates/Inkling.jinja": "chat template of a model, its text is input for the template engine",
+    "models/templates/deepseek-ai-DeepSeek-V4.1-Flash-1017.jinja": "chat template of a model, its text is input for the template engine",
+    "models/templates/reflection-Beam-1.0-501B-A23B.jinja": "chat template of a model, its text is input for the template engine",
+    "scripts/iq1_narrow_grids/k3_greedy1024.npy": "binary table, no comment possible",
+    "scripts/iq1_narrow_grids/k3_greedy256.npy": "binary table, no comment possible",
+    "scripts/iq1_narrow_grids/k3_greedy512.npy": "binary table, no comment possible",
+    "src/models/diffusion-gemma.cpp": "DiffusionGemma, offered to upstream under its MIT license",
+    "src/models/gemma4-common.h": "DiffusionGemma, offered to upstream under its MIT license",
+    "src/models/inkling.cpp": "Inkling 1, offered to upstream under its MIT license",
+    "tests/test-flash-attn-bias.cpp": "Inkling 1, offered to upstream under its MIT license",
+    "tests/test-flash-attn-generic-hash.cpp": "Inkling 1, offered to upstream under its MIT license",
+    "tools/mtmd/models/inkling.cpp": "Inkling 1, offered to upstream under its MIT license",
+    "licenses/LICENSE-glimmer-turbo": "the MIT license of glimmer-turbo, parts of which are ported"
+  }
+}
