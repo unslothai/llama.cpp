@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
+#include "llama-vocab-regex.h"
 
 #include <string>
 #include <string_view>
@@ -78,6 +81,8 @@ enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3       = 66,
     LLAMA_VOCAB_PRE_TYPE_ZONOS3            = 67,
     LLAMA_VOCAB_PRE_TYPE_RAON              = 68,
+    LLAMA_VOCAB_PRE_TYPE_BILGE             = 69,
+    LLAMA_VOCAB_PRE_TYPE_INKLING           = 70,
 };
 
 // HF Metaspace pre-tokenizer prepend_scheme
@@ -86,6 +91,14 @@ enum llama_metaspace_prepend_scheme {
     LLAMA_METASPACE_PREPEND_SCHEME_FIRST  = 1,
     LLAMA_METASPACE_PREPEND_SCHEME_ALWAYS = 2,
 };
+
+// pre-tokenizer of a BPE vocab
+struct llama_vocab_bpe_pre {
+    std::vector<llama_vocab_regex> regexes; // applied in order
+    bool byte_encode = true;            // GPT-2 byte encoding; false for SPM-style BPE (raw UTF-8)
+};
+
+llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type);
 
 struct LLM_KV;
 struct llama_model_loader;
