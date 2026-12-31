@@ -151,7 +151,7 @@ struct llama_context::prompt_chain {
         }
     }
 
-    // the layer of an expert tensor in the host memory of the one CUDA device, -1: not one of ours
+    // the layer of an expert tensor in the host memory of the one CUDA or ROCm device, -1: not one of ours
     static int layer_of(llama_context & ctx, ggml_backend_t b, const ggml_tensor * src) {
         auto & info = ctx.chain_info;
         if (info.layer.empty()) {
@@ -166,15 +166,18 @@ struct llama_context::prompt_chain {
             info.layer.emplace(nullptr, -1);
             const auto dev = ctx.backends.empty() ? nullptr : ggml_backend_get_device(ctx.backends.front().get());
             const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-            info.cuda = reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && ggml_backend_reg_dev_count(reg) == 1 && ctx.model.n_devices() == 1;
+            const std::string name = reg ? ggml_backend_reg_name(reg) : "";
+            if ((name == "CUDA" || name == "ROCm") && ggml_backend_reg_dev_count(reg) == 1 && ctx.model.n_devices() == 1) {
+                info.host_buft = name + "_Host";
+            }
         }
         // not in the context of a draft layer: its buffer would lie beside the one of the target
-        if (!info.cuda || ctx.cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || ctx.backends.size() != 2 || ctx.backends.front().get() != b || !ctx.moe_cache || ctx.moe_cache->direct_io()) {
+        if (info.host_buft.empty() || ctx.cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || ctx.backends.size() != 2 || ctx.backends.front().get() != b || !ctx.moe_cache || ctx.moe_cache->direct_io()) {
             return -1;
         }
         const auto it = info.layer.find(src);
         if (it == info.layer.end() || it->second < 0 || src->ne[3] != 1 || src->nb[2] <= 512 || !src->buffer ||
-                strcmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(src->buffer)), "CUDA_Host") != 0 || ctx.moe_cache->get_experts(src) == nullptr) {
+                info.host_buft != ggml_backend_buft_name(ggml_backend_buffer_get_type(src->buffer)) || ctx.moe_cache->get_experts(src) == nullptr) {
             return -1;
         }
         // a merged group: only where the union of its routing is copied

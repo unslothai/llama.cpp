@@ -116,6 +116,10 @@ static int run_one(const char * path, bool separate_gate, bool group, int n_slot
     ggml_backend_load_all();
     llama_backend_init();
     init_mock_gpu();
+    if (getenv("TEST_MOCK_ROCM") && atoi(getenv("TEST_MOCK_ROCM")) != 0) {
+        g_mock_reg.iface.get_name       = [](ggml_backend_reg_t) { return "ROCm"; };
+        g_mock_host_buft.iface.get_name = [](ggml_backend_buffer_type_t) { return "ROCm_Host"; };
+    }
     g_regions = MOCK_REGIONS_ALL;
     g_mock_reg.iface.get_proc_address         = chain_reg_get_proc;
     g_mock_device_obj.iface.init_backend      = chain_init_backend;
@@ -279,6 +283,19 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+    }
+    // the same on a device with the names of the ROCm backend
+    set_env("TEST_MOCK_ROCM", "1");
+    for (const char * mode : { "group", "single" }) {
+        result ref, r, byte;
+        if (!run_child(argv[0], "qwen3moe", mode, 24, "0", "0", "none", ref) || !run_child(argv[0], "qwen3moe", mode, 24, "1", "1", "none", r) ||
+                !run_child(argv[0], "qwen3moe", mode, 24, "1", "1", "byte", byte)) {
+            return 1;
+        }
+        const bool same = !ref.data.empty() && ref.data == r.data;
+        printf("test-moe-prompt-chain: ROCm, %s: logits %s, MiB beside the products %.2f, guessed %.2f (%.2f used), waited %.2f; control \"byte\": %s\n",
+            mode, same ? "equal" : "DIFFERENT", r.known, r.guessed, r.used, r.waited, ref.data == byte.data ? "equal" : "different, found");
+        check(same && ref.known + ref.guessed == 0.0 && r.known > 0.0 && r.used > 0.0 && ref.data != byte.data, "the chain on ROCm");
     }
     printf(ok ? "OK\n" : "FAIL\n");
     return ok ? 0 : 1;
