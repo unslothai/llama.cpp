@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-task.h"
 #include "server-queue.h"
 
@@ -91,14 +93,14 @@ int server_queue::get_new_id() {
     return new_id;
 }
 
-void server_queue::pop_deferred_tasks(int id_slot) {
+void server_queue::pop_deferred_tasks(int id_slot, bool in_order) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     QUE_DBG("pop %zu deferred tasks, id_slot = %d\n", queue_tasks_deferred.size(), id_slot);
 
     const auto it = std::find_if(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), [&](const server_task & task) {
         return task.id_slot == id_slot;
     });
-    if (it != queue_tasks_deferred.end()) {
+    if (it != queue_tasks_deferred.end() && !in_order) {
         std::rotate(queue_tasks_deferred.begin(), it, std::next(it));
     }
 

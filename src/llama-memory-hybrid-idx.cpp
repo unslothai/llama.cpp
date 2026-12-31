@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-memory-hybrid-idx.h"
 
 #include "llama-impl.h"
@@ -619,7 +621,7 @@ uint32_t llama_memory_hybrid_idx::kpool_n_max() const {
     const uint64_t n_pool_stream = mem_idx->get_size() / get_kpool();
     GGML_ASSERT(n_pool_stream * mem_idx->get_n_seq_max() <= UINT32_MAX - 64);
 
-    return (uint32_t) (n_pool_stream * (kpool_shared ? mem_idx->get_n_seq_max() : mem_idx->get_n_stream()));
+    return (uint32_t) (n_pool_stream * (kpool_shared ? llama_kvu_qsa_pool_seqs(this, mem_idx->get_n_seq_max()) : mem_idx->get_n_stream()));
 }
 
 uint32_t llama_memory_hybrid_idx::kpool_n_free() const {

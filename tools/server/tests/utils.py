@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 # -*- coding: utf-8 -*-
 
 # type: ignore[reportUnusedImport]
@@ -1086,3 +1088,18 @@ def make_wav(seconds: float = 1.0, rate: int = 16000, freq: float = 440.0) -> by
         w.setframerate(rate)
         w.writeframes(make_pcm16(seconds, rate, freq))
     return buf.getvalue()
+
+
+def test_model_path(var: str) -> str:
+    """The model file a test needs, from the environment. Without it the test is skipped, or fails with LLAMA_TEST_MODELS_REQUIRED=1 (release checks)."""
+    import pytest
+
+    path = os.environ.get(var)
+    if path:
+        return path
+    if os.environ.get("LLAMA_TEST_MODELS_REQUIRED") == "1":
+        pytest.fail(f"{var} not set")
+    pytest.skip(f"{var} not set")
+
+
+test_model_path.__test__ = False  # a helper, not a test

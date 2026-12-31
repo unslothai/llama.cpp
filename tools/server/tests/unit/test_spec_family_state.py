@@ -12,7 +12,7 @@ import tempfile
 import pytest
 from utils import *
 
-pytestmark = pytest.mark.skipif(not os.environ.get("LLAMA_TEST_MTP_RS_MODEL"), reason="LLAMA_TEST_MTP_RS_MODEL not set")
+pytestmark = pytest.mark.skipif(not os.environ.get("LLAMA_TEST_MTP_RS_MODEL") and os.environ.get("LLAMA_TEST_MODELS_REQUIRED") != "1", reason="LLAMA_TEST_MTP_RS_MODEL not set")
 
 server: ServerProcess
 
@@ -30,7 +30,7 @@ def create_server():
     server = ServerPreset.tinyllama2()
     server.model_hf_repo = None
     server.model_hf_file = None
-    server.model_file = os.environ.get("LLAMA_TEST_MTP_RS_MODEL")
+    server.model_file = test_model_path("LLAMA_TEST_MTP_RS_MODEL")
     server.n_slots = 4
     server.kv_unified = True
     server.n_ctx = 4096
