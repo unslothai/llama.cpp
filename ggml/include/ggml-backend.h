@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "ggml.h"
@@ -475,6 +477,7 @@ extern "C" {
     GGML_API size_t               ggml_backend_sched_get_compute_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
     // after ggml_backend_sched_release_buffers: allocate the compute buffer of a backend again at size bytes (see ggml_gallocr_alloc_released)
     GGML_API bool                 ggml_backend_sched_alloc_released(ggml_backend_sched_t sched, ggml_backend_t backend, size_t size);
+    GGML_API void                 ggml_backend_sched_raise_alloc_limit(ggml_backend_sched_t sched, size_t max_grow); // the limit is at least max_grow
     GGML_API size_t               ggml_backend_sched_get_alloc_over(ggml_backend_sched_t sched);
 
     //

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 
 int llama_model_inkling2_loop::layer_phys(int il) const {
@@ -177,7 +179,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
                 continue;
             }
             const auto & loop = m.loop_layers[ip - start];
-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query ? loop.msg_query : legacy_query(ip - start)), &loop);
+            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query ? loop.msg_query : legacy_query(ip - start), il), &loop);
         }
     }
 

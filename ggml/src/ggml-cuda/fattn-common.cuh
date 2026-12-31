@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common-arch.cuh"
@@ -1046,6 +1048,21 @@ void launch_fattn(
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_pos_mask_to_KV_max<ncols1>, launch_params,
             (const int32_t *) mask->data, KV_max.ptr, iter_k, int(n_kv_cols), int(Q->ne[1]));
+        CUDA_CHECK(cudaGetLastError());
+    }
+    // over kv_rows: one block of keys per slice, one scan per slice
+    const bool scan_mask_pos_rows = pos_mask && !bias_indexed && !use_sparse && kv_rows && mask->ne[3] == Q->ne[3] &&
+        n_kv_cols % FATTN_KQ_STRIDE == 0 && Q->ne[1] >= 256;
+    if (scan_mask_pos_rows) {
+        const int64_t n_slices = mask->ne[3];
+        KV_max.alloc(size_t(ntiles_x)*n_slices);
+        ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+            dim3(ntiles_x, 1, 1), dim3(FATTN_KQ_STRIDE/2, 1, 1), 0, main_stream);
+        for (int64_t s = 0; s < n_slices; ++s) {
+            ggml_cuda_kernel_launch(flash_attn_pos_mask_to_KV_max<ncols1>, launch_params,
+                (const int32_t *) ((const char *) mask->data + s*mask->nb[3]), KV_max.ptr + s*ntiles_x,
+                int(n_kv_cols / FATTN_KQ_STRIDE), int(n_kv_cols), int(Q->ne[1]));
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 
