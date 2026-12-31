@@ -5,13 +5,16 @@
 // score that view (Vulkan with a quantized cache: its offset is not aligned) has to get the gathered keys instead, else the
 // scheduler moves the op to the CPU in every sparse layer. LLAMA_QSA_VIEW_CHECK=0 shows that: this test then fails on Vulkan.
 //
-// usage: test-qsa-view-device <qwen4exp model.gguf> [n_seq]
+// Each case prints a hash of the logits of its writing steps: LLAMA_QSA_VIEW=0 must give the same ones.
+//
+// usage: test-qsa-view-device <qwen4exp model.gguf>
 // The model needs an indexer key length the device supports (128 on Vulkan). A software driver works as well:
 // GGML_VK_VISIBLE_DEVICES=0 with the lavapipe driver.
 
 #include "llama.h"
 #include "ggml-backend.h"
 
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,10 +40,17 @@ static bool count_indexer(ggml_tensor * t, bool ask, void * user_data) {
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <qwen4exp model.gguf> [n_seq]\n", argv[0]);
+        fprintf(stderr, "usage: %s <qwen4exp model.gguf>\n", argv[0]);
         return 2;
     }
-    const int n_seq = argc > 2 ? atoi(argv[2]) : 1;
+
+    // slots, slots in use, one cache for all slots
+    const struct { int n_slot; int n_seq; bool unified; } cases[] = {
+        { 1, 1, true  },
+        { 4, 1, true  }, // the keys of the one sequence can be read in place
+        { 4, 4, true  },
+        { 4, 4, false },
+    };
 
     ggml_backend_load_all();
     llama_backend_init();
@@ -64,14 +74,18 @@ int main(int argc, char ** argv) {
 
     int n_fail = 0;
     for (const ggml_type type : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0 }) {
+    for (const auto & c : cases) {
+        const int n_seq = c.n_seq;
+
         op_count prompt;
         op_count write;
 
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx             = 1024*n_seq;
+        cp.n_ctx             = 1024*c.n_slot;
         cp.n_batch           = 64;
         cp.n_ubatch          = 64;
-        cp.n_seq_max         = n_seq;
+        cp.n_seq_max         = c.n_slot;
+        cp.kv_unified        = c.unified;
         cp.type_k            = type;
         cp.type_v            = type;
         cp.flash_attn_type   = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -85,6 +99,7 @@ int main(int argc, char ** argv) {
 
         llama_batch batch = llama_batch_init(64, 0, 1);
         llama_pos pos = 0;
+        uint64_t hash = 1469598103934665603ull;
         auto feed = [&](int n) { // n tokens for every sequence
             batch.n_tokens = 0;
             for (int s = 0; s < n_seq; ++s) {
@@ -98,7 +113,16 @@ int main(int argc, char ** argv) {
                 }
             }
             pos += n;
-            return llama_decode(ctx, batch) == 0;
+            if (llama_decode(ctx, batch) != 0) {
+                return false;
+            }
+            for (int s = 0; s < n_seq; ++s) {
+                const uint8_t * p = (const uint8_t *) llama_get_logits_ith(ctx, (s + 1)*n - 1);
+                for (size_t i = 0; i < sizeof(float)*n_vocab; ++i) {
+                    hash = (hash ^ p[i])*1099511628211ull;
+                }
+            }
+            return true;
         };
 
         bool ok = feed(64/n_seq);
@@ -112,13 +136,16 @@ int main(int argc, char ** argv) {
         prompt = first;
 
         const bool pass = ok && prompt.n_dev > 0 && prompt.n_cpu == 0 && write.n_dev > 0 && write.n_cpu == 0;
-        printf("%-5s n_seq %d: indexer ops prompt %d device %d CPU, writing %d device %d CPU: %s\n", ggml_type_name(type), n_seq,
-                prompt.n_dev, prompt.n_cpu, write.n_dev, write.n_cpu,
+        printf("%-5s %d slots, %d used, %s: indexer ops prompt %d device %d CPU, writing %d device %d CPU, logits %016" PRIx64 ": %s\n",
+                ggml_type_name(type), c.n_slot, n_seq, c.unified ? "one cache  " : "own streams",
+                prompt.n_dev, prompt.n_cpu, write.n_dev, write.n_cpu, hash,
                 pass ? "ok" : ok && prompt.n_dev == 0 ? "FAIL (this device never runs the indexer of this model)" : "FAIL");
+        fflush(stdout);
         n_fail += !pass;
 
         llama_batch_free(batch);
         llama_free(ctx);
+    }
     }
     llama_model_free(model);
     llama_backend_free();
