@@ -836,6 +836,7 @@ static void expect(bool ok, const char * what) {
 #endif
 
 static int g_n_again = 0; // runs in which the way back made the cache again
+static size_t g_n_own = 0; // LLAMA_KV_LEND_DRAFT: how often a draft context gave its compute buffers back
 
 static void test_back(llama_model * model, const llama_context_params & cp, size_t cache, llama_model * assistant) {
     const back ref  = run_back(model, cp, 0,     false, 0, 0);
@@ -1172,6 +1173,7 @@ int main(int argc, char ** argv) {
     g_mock_reg.iface.get_proc_address        = dev_get_proc;
     llama_log_set([](ggml_log_level level, const char * text, void *) {
         g_log += text;
+        g_n_own += strstr(text, "the draft context gives these compute buffers back") != nullptr;
         size_t stay = 0, before = 0;
         const char * kept = strstr(text, "MoE cache kept (LLAMA_KV_LEND_KEEP): ");
         if (kept != nullptr && sscanf(strstr(kept, "): ") + 3, "%zu of %zu experts stay", &stay, &before) == 2) {
@@ -1224,10 +1226,22 @@ int main(int argc, char ** argv) {
         gguf_set_val_u32(meta.get(), (arch + ".expert_count").c_str(),               32);
         gguf_set_val_u32(meta.get(), (arch + ".expert_used_count").c_str(),          4);
         gguf_set_val_u32(meta.get(), (arch + ".expert_feed_forward_length").c_str(), 64);
+        mp.load_mtp = true; // a skipped tensor has no buffer type
         llama_model_ptr model(llama_model_init_from_user(meta.get(), fill_deterministic_tensor, nullptr, mp));
         GGML_ASSERT(model != nullptr);
         const uint32_t n_layer = gguf_get_val_u32(meta.get(), gguf_find_key(meta.get(), (arch + ".block_count").c_str()));
         const size_t cache = (size_t) n_layer*32*n_embd*64*3*sizeof(float)*6/10;
+        const int64_t k_mtp = gguf_find_key(meta.get(), (arch + ".nextn_predict_layers").c_str());
+        if (k_mtp >= 0 && gguf_get_val_u32(meta.get(), k_mtp) > 0) { // the draft context of the model itself: the fault test only
+            g_lookup = LOOKUP_HOST;
+            setenv("LLAMA_MOE_CACHE_DEVICE", "0", 1);
+            const char * mode = getenv("LLAMA_KV_LEND_DRAFT");
+            test_fault((arch + " and its MTP context, LLAMA_KV_LEND_DRAFT=" + (mode ? mode : "0")).c_str(), model.get(), model.get(), cache, false);
+            printf("%zu times the draft context gave its compute buffers back\n", g_n_own);
+            expect((mode != nullptr && atoi(mode) > 0) == (g_n_own > 0), "the draft context did not follow LLAMA_KV_LEND_DRAFT");
+            printf(g_fail == 0 ? "OK\n" : "FAIL: %d\n", g_fail);
+            return g_fail == 0 ? 0 : 1;
+        }
         test_model(arch.c_str(), model.get(), cache, LOOKUP_HOST);
         test_model(arch.c_str(), model.get(), cache, LOOKUP_IN_GRAPH);
         test_model(arch.c_str(), model.get(), cache, LOOKUP_DEVICE);

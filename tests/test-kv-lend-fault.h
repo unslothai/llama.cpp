@@ -54,6 +54,7 @@ static fault_outcome run_fault(llama_model * model, llama_model * assistant, siz
     g_alloc_fail_at = -1;
     g_log.clear();
     fault_outcome res;
+    const bool own = assistant == model; // the MTP layer of the same model: a draft context with a KV of its own (LLAMA_KV_LEND_DRAFT)
     try {
         llama_context_ptr ctx(llama_init_from_model(model, cp));
         GGML_ASSERT(ctx != nullptr);
@@ -138,10 +139,13 @@ static fault_outcome run_fault(llama_model * model, llama_model * assistant, siz
                 return;
             }
             llama_batch_ext_ptr drafted(llama_batch_ext_init(draft.get()));
-            const std::vector<float> h(64, 0.5f);
+            const std::vector<float> h(own ? llama_model_n_embd_nextn(model) : 64, 0.5f);
             const llama_pos p = n_pos();
             int idx = 0;
             auto once = [&]() {
+                if (own) {
+                    llama_memory_seq_rm(llama_get_memory(draft.get()), 0, p, -1);
+                }
                 llama_batch_ext_clear(drafted.get());
                 idx = llama_batch_ext_add_token(drafted.get(), 0, p % 64);
                 GGML_ASSERT(idx >= 0 && llama_batch_ext_set_pos(drafted.get(), idx, &p) && llama_batch_ext_set_output_logits(drafted.get(), idx, true) &&
@@ -159,7 +163,7 @@ static fault_outcome run_fault(llama_model * model, llama_model * assistant, siz
             }
             const float * l = llama_get_logits_ith(draft.get(), idx);
             GGML_ASSERT(l != nullptr);
-            res.logits.insert(res.logits.end(), l, l + 64);
+            res.logits.insert(res.logits.end(), l, l + (own ? n_vocab : 64));
         };
         auto arm = [&]() {
             armed = true;
@@ -170,6 +174,9 @@ static fault_outcome run_fault(llama_model * model, llama_model * assistant, siz
         };
         auto trim = [&](int n) {
             GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1));
+            if (own && draft) {
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(draft.get()), 0, -1, -1));
+            }
             chat.clear();
             const int ret = guard([&] { llama_kv_lend_trim(ctx.get(), n); return 0; });
             (armed ? res.n_refused : res.n_after) += ret != 0;

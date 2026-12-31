@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -415,6 +417,8 @@ private:
     // a context whose memory views the KV of a lending context (kv_lend.deps of kv_lend_src)
     llama_context *     kv_lend_src = nullptr;
     llama_memory_params kv_lend_dep_params = {};
+    // LLAMA_KV_LEND_DRAFT: the MTP context of a lending target holds no compute buffers until it computes
+    bool kv_lend_draft_free = false;
 
     // bumped when this context's memory module is replaced, so batches that captured the old one are pointed at the new one
     uint32_t mem_epoch = 0;
