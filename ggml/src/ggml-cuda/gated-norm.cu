@@ -9,11 +9,12 @@
 #include <cstring>
 
 // bit-identical to the one-block vector path of rms_norm_f32 (+ MUL) followed by UNARY + MUL
-template <bool silu>
+// do_q8_1: also write dst as q8_1 blocks in the order of its values to vy, same bits as quantize_q8_1 (ncols % 32 == 0)
+template <bool silu, bool do_q8_1>
 static __global__ void rms_norm_mul_gate_f32(const float * x, const float * w, const float * z, float * dst, const int ncols,
                                              const int nchannels, const int nsamples, const int64_t sx1, const int64_t sx2,
                                              const int64_t sx3, const int64_t sz1, const int64_t sz2, const int64_t sz3,
-                                             const float eps) {
+                                             const float eps, void * vy) {
     ggml_cuda_pdl_lc();
     const int nrows = gridDim.x;
     const int row   = blockIdx.x;
@@ -56,6 +57,27 @@ static __global__ void rms_norm_mul_gate_f32(const float * x, const float * w, c
                     r.w = (1.0f / (1.0f + expf(-zc[3]))) * r.w;
                 }
                 ((float4 *) dr)[tid] = r;
+                xs = r;
+            }
+            if constexpr (do_q8_1) {
+                // one q8_1 block = 8 float4 on 8 consecutive lanes; n4 % 8 == 0, so the lanes of a block agree on tid < n4
+                float amax = tid < n4 ? fmaxf(fmaxf(fabsf(xs.x), fabsf(xs.y)), fmaxf(fabsf(xs.z), fabsf(xs.w))) : 0.0f;
+                amax = warp_reduce_max<8>(amax);
+                const float  d   = amax / 127.0f;
+                const int8_t q0  = amax == 0.0f ? 0 : roundf(xs.x / d);
+                const int8_t q1  = amax == 0.0f ? 0 : roundf(xs.y / d);
+                const int8_t q2  = amax == 0.0f ? 0 : roundf(xs.z / d);
+                const int8_t q3  = amax == 0.0f ? 0 : roundf(xs.w / d);
+                const int    sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
+                if (tid < n4) {
+                    block_q8_1 * b = (block_q8_1 *) vy + ((int64_t) (sample*nchannels + channel)*nrows + row)*(ncols/QK8_1) + tid/8;
+                    char4 qv;
+                    qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+                    ((char4 *) b->qs)[tid % 8] = qv;
+                    if (tid % 8 == 0) {
+                        b->ds = make_half2(d, d * sum);
+                    }
+                }
             }
         }
     }
@@ -141,12 +163,11 @@ int ggml_cuda_try_fuse_rms_norm_mul_gate(ggml_backend_cuda_context & ctx, const 
     float *       d_d = (float *) mg->data;
     const int64_t sx1 = x->nb[1] / sizeof(float), sx2 = x->nb[2] / sizeof(float), sx3 = x->nb[3] / sizeof(float);
     const int64_t sz1 = z->nb[1] / sizeof(float), sz2 = z->nb[2] / sizeof(float), sz3 = z->nb[3] / sizeof(float);
-    if (uop == GGML_UNARY_OP_SILU) {
-        ggml_cuda_kernel_launch(rms_norm_mul_gate_f32<true>, lp, x_d, w_d, z_d, d_d, (int) ncols, (int) x->ne[2], (int) x->ne[3],
-                                sx1, sx2, sx3, sz1, sz2, sz3, eps);
-    } else {
-        ggml_cuda_kernel_launch(rms_norm_mul_gate_f32<false>, lp, x_d, w_d, z_d, d_d, (int) ncols, (int) x->ne[2], (int) x->ne[3],
-                                sx1, sx2, sx3, sz1, sz2, sz3, eps);
-    }
+    const bool silu = uop == GGML_UNARY_OP_SILU;
+    void *     vy   = ncols % QK8_1 == 0 ? ggml_cuda_q8_1_once_put(ctx, mg) : nullptr;
+    auto kernel = vy != nullptr ? (silu ? rms_norm_mul_gate_f32<true, true>  : rms_norm_mul_gate_f32<false, true>)
+                                : (silu ? rms_norm_mul_gate_f32<true, false> : rms_norm_mul_gate_f32<false, false>);
+    ggml_cuda_kernel_launch(kernel, lp, x_d, w_d, z_d, d_d, (int) ncols, (int) x->ne[2], (int) x->ne[3],
+                            sx1, sx2, sx3, sz1, sz2, sz3, eps, vy);
     return idx[3] - i;
 }

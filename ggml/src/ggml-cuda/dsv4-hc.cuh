@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "mm.cuh"
 #include "ggml.h"
@@ -37,6 +39,7 @@ void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_te
 // fused prompt Hyper-Connection prologue:
 //   optional [SCALE ->] SIGMOID -> SCALE -> DSV4_HC_POST (comb == nullptr)
 //   + RMS_NORM + MUL(w_norm) + quantize_mmq_q8_1(src1_q8_1), writing per-(ih, it) inv_rms to hc_scales.
+// linear: src1_q8_1 gets the rows of quantize_q8_1 for mul_mat_vec_q instead (n_embd <= 2048).
 void ggml_cuda_op_dsv4_hc_post_rms_q8_1(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * x_in,
@@ -47,7 +50,8 @@ void ggml_cuda_op_dsv4_hc_post_rms_q8_1(
         float rms_eps,
         ggml_type type_w_down,
         void * src1_q8_1,
-        float * hc_scales);
+        float * hc_scales,
+        bool linear = false);
 
 // fused prompt Hyper-Connection epilogue:
 //   DSV4_HC_PRE (gated) reading unnormalized x_in directly and scaling on the fly with hc_scales[it*hc + ih] * w_norm.
