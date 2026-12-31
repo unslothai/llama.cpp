@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // at most this many output rows per decode keep their logits on the device, see llama_set_logits_topk()
@@ -1524,6 +1526,18 @@ struct llm_graph_context {
                     int   il) const;
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
+
+    // store k_cur and v_cur in the cache as the build_attn() below does, without attending
+    void build_attn_store_kv(
+            llm_graph_input_attn_kv * inp,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+                    int   il) const;
+
+    // true for a ubatch of an MTP context whose block is read only through the K/V it stores: no outputs, and nothing taps
+    // the hidden state. LLAMA_MTP_KV_ONLY=0 always builds the whole block, LLAMA_MTP_KV_ONLY_Q35=0 only for the callers of this
+    // (qwen35, qwen35moe)
+    bool mtp_kv_only() const;
 
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,
