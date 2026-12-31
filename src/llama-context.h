@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -978,6 +980,13 @@ private:
     gf_small_entry * gf_small_cur   = nullptr;
     uint64_t         gf_small_epoch = 1;
     uint64_t         gf_small_uses  = 0;
+
+    // consecutive graphs with a MoE cache whose split could not be kept, see gf_small_moe
+    uint32_t n_small_moe_unkept = 0;
+    bool     small_moe_logged   = false;
+
+    // whether the graphs of small ubatches are kept with a MoE cache too
+    bool gf_small_moe() const;
 
     uint64_t n_small_plan_saves    = 0;
     uint64_t n_small_plan_restores = 0;
