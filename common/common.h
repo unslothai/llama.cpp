@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // Various helper functions and utilities
 
 #pragma once
@@ -370,7 +372,7 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
-    bool adaptive = false; // DFlash2: pick the draft length per sequence in [2, n_max] from its recent acceptance
+    bool adaptive = false; // DFlash2 and MTP: pick the draft length per sequence in [2, n_max] from its recent acceptance
 
     common_params_model mparams;
 

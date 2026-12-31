@@ -17,6 +17,7 @@
 // rule at every place, with all lengths from 0 to n_max.
 // The rule reads the tokens before a group and the distribution at its start, never a token it would draw there, so sampled drafts stay
 // exact under rejection sampling. Cutting a drawn group short would not: whether its tokens are sent would depend on them.
+// LLAMA_MTP_P_CUM: the same rule for an MTP drafter.
 // LLAMA_DFLASH2_P_CUM_MANY=N (default 3): while several sequences draft in one batch, each has N tokens (at most n_max) and the rule rests:
 // their drafts share the rows of one verify batch.
 struct common_draft_chain_cut {

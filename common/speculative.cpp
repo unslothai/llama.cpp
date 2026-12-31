@@ -5,6 +5,7 @@
 #include "common.h"
 #include "dflash-prompt-tail.h"
 #include "draft-chain-cut.h"
+#include "draft-length.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
@@ -2263,20 +2264,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<common_draft_tree_builder> tree_builders; // LLAMA_SPEC_TREE_N: one per sequence
     common_draft_tree_builder::options     tree_opt = common_draft_tree_builder::options::from_env();
 
-    // adaptive draft length (--spec-draft-adaptive): each verify row costs about adapt_cost of a one-token target
-    // decode (MoE targets read more experts per extra row), so a long draft only pays off while the target accepts
-    // most of it. Per sequence, a decayed estimate of the per-position acceptance p picks the length n in
-    // [2, n_max] that maximizes (1 + p + ... + p^n) / (1 + adapt_cost * n). The length is re-chosen at most every
-    // adapt_dwell rounds and only on a 3% modelled gain, so the verify shape (and its CUDA graph) stays stable.
-    // LLAMA_DFLASH2_ADAPT=0 turns it off even when the flag is set.
-    bool    adapt       = false;
-    float   adapt_cost  = 0.12f;
-    int32_t adapt_dwell = 8;
-    std::vector<float>   adapt_acc;   // decayed accepted draft tokens
-    std::vector<float>   adapt_try;   // decayed draft positions the target looked at
-    std::vector<int32_t> adapt_n;     // current draft length
-    std::vector<int32_t> adapt_last;  // tokens drafted in the last round (0: none)
-    std::vector<int32_t> adapt_age;   // rounds since the length last changed
+    common_draft_length length; // --spec-draft-adaptive
 
     // LLAMA_DFLASH2_SEND_MAX=N: draft the whole trained block, hand the target at most N of its tokens (0: all).
     // The first tokens of a longer block are better, and a short verify batch keeps the kernels of a 4-row batch.
@@ -2285,24 +2273,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     common_draft_chain_cut chain_cut;     // LLAMA_DFLASH2_P_CUM: the drafter's own chance ends a draft
     int32_t                cut_many = 3;  // LLAMA_DFLASH2_P_CUM_MANY
     std::vector<uint64_t>  n_cut_len;     // drafts by length
-
-    void adapt_reset(llama_seq_id seq_id) {
-        // optimistic prior (p = 0.9, weight of ~10 positions): every request starts at n_max
-        adapt_acc [seq_id] = 9.0f;
-        adapt_try [seq_id] = 10.0f;
-        adapt_n   [seq_id] = params.n_max;
-        adapt_last[seq_id] = 0;
-        adapt_age [seq_id] = 0;
-    }
-
-    static float adapt_score(float p, int32_t n, float cost) {
-        float e = 1.0f, pk = 1.0f;
-        for (int32_t k = 1; k <= n; ++k) {
-            pk *= p;
-            e  += pk;
-        }
-        return e / (1.0f + cost * n);
-    }
 
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
@@ -2314,29 +2284,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         GGML_ASSERT(tree_builders.empty() || selector_top_k <= common_draft_tree_builder::K_MAX);
         if (!tree_builders.empty()) {
             LOG_INF("%s: draft trees of up to %d nodes, depth %d\n", __func__, tree_opt.n_nodes, std::min(block_size - 1, common_draft_tree_depth()));
-        }
-
-        adapt = this->params.adaptive && this->params.n_max > 2;
-        if (const char * env = getenv("LLAMA_DFLASH2_ADAPT")) {
-            adapt = adapt && atoi(env) != 0;
-        }
-        if (const char * env = getenv("LLAMA_DFLASH2_ADAPT_COST")) {
-            adapt_cost = std::max(0.0f, (float) atof(env));
-        }
-        if (const char * env = getenv("LLAMA_DFLASH2_ADAPT_DWELL")) {
-            adapt_dwell = std::max(1, atoi(env));
-        }
-        adapt_acc.assign(n_seq, 0.0f);
-        adapt_try.assign(n_seq, 0.0f);
-        adapt_n.assign(n_seq, 0);
-        adapt_last.assign(n_seq, 0);
-        adapt_age.assign(n_seq, 0);
-        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
-            adapt_reset(s);
-        }
-        if (this->params.adaptive) {
-            LOG_INF("%s: adaptive draft length %s (n in [2, %d], cost %.3f, dwell %d)\n",
-                    __func__, adapt ? "on" : "off (LLAMA_DFLASH2_ADAPT=0 or n_max <= 2)", this->params.n_max, adapt_cost, adapt_dwell);
         }
 
         if (const char * env = getenv("LLAMA_DFLASH2_SEND_MAX")) {
@@ -2351,7 +2298,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             cut_many = std::max(1, atoi(env));
         }
         if (chain_cut.on()) {
-            adapt = false;
             n_cut_len.assign((size_t) this->params.n_max + 1, 0);
             LOG_WRN("%s: LLAMA_DFLASH2_P_CUM=%s: the drafter's chance ends a draft of at most %d tokens (%d each while several sequences draft)\n",
                     __func__, env_cut, this->params.n_max, std::min(cut_many, this->params.n_max));
@@ -2364,6 +2310,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
         });
+
+        // after init(), which limits n_max to the block. The drafter's own chance goes first: one rule sets the length
+        length.init(this->params.adaptive && !chain_cut.on(),
+                { "LLAMA_DFLASH2_ADAPT", "LLAMA_DFLASH2_ADAPT_COST", "LLAMA_DFLASH2_ADAPT_DWELL", "LLAMA_DFLASH2_ADAPT_START", "LLAMA_DFLASH2_ADAPT_LENGTHS" },
+                n_seq, this->params.n_min, this->params.n_max, /*n_first*/ this->params.n_max);
+        if (this->params.adaptive) {
+            LOG_INF("%s: adaptive draft length %s (%s)\n", __func__,
+                    length.on ? "on" : chain_cut.on() ? "off (LLAMA_DFLASH2_P_CUM sets the length)" : "off (LLAMA_DFLASH2_ADAPT=0 or n_max <= 2)", length.describe().c_str());
+        }
     }
 
     ~common_speculative_impl_draft_dflash2() override {
@@ -2382,7 +2337,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
-            adapt_reset(seq_id);
+            length.reset(seq_id);
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -2406,7 +2361,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             if (dparams[seq_id].result_tree) {
                 return std::min({ block_size - 1, common_draft_tree_depth(), (int32_t) llama_n_ubatch(ctx_dft) - 1 });
             }
-            return adapt ? adapt_n[seq_id] : params.n_max;
+            return length.on ? length.get(seq_id) : params.n_max;
         };
 
         // the graph splits the batch into equal blocks, one per sequence: all of them get the block of the longest draft of this round,
@@ -2485,7 +2440,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             if (dp.result_tree) {
                 draft_tree(dp, lattice + (size_t) (beg + 1) * n_embd_dec, n_block_tokens - 1, seq_id);
-                adapt_last[seq_id] = 0; // the length rule only learns from linear drafts
+                length.drafted(seq_id, 0); // the length rule only learns from linear drafts
                 continue;
             }
 
@@ -2569,7 +2524,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     dp.result_q->clear();
                 }
             }
-            adapt_last[seq_id] = (int32_t) result.size();
+            length.drafted(seq_id, (int32_t) result.size());
         }
     }
 
@@ -2608,40 +2563,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
-        if (!adapt || is_other || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+        if (is_other || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
-        const int32_t n_last = adapt_last[seq_id];
-        adapt_last[seq_id] = 0;
-        if (n_last <= 0) {
-            return;
-        }
-        // positions 1..n_accepted were accepted, the next one (if drafted) was rejected
-        const int32_t n_acc = std::min<int32_t>(n_accepted, n_last);
-        const float decay = 0.95f;
-        adapt_acc[seq_id] = adapt_acc[seq_id] * decay + (float) n_acc;
-        adapt_try[seq_id] = adapt_try[seq_id] * decay + (float) (n_acc + (n_acc < n_last ? 1 : 0));
-
-        if (++adapt_age[seq_id] < adapt_dwell) {
-            return;
-        }
-
-        const float   p     = std::min(0.999f, adapt_acc[seq_id] / std::max(1e-3f, adapt_try[seq_id]));
-        const int32_t n_lo  = std::min(params.n_max, std::max<int32_t>(2, params.n_min));
-        const int32_t n_cur = adapt_n[seq_id];
-        int32_t best   = n_cur;
-        float   s_best = adapt_score(p, n_cur, adapt_cost);
-        for (int32_t n = n_lo; n <= params.n_max; ++n) {
-            const float s = adapt_score(p, n, adapt_cost);
-            if (s > s_best) {
-                best   = n;
-                s_best = s;
-            }
-        }
-        if (best != n_cur && s_best > 1.03f * adapt_score(p, n_cur, adapt_cost)) {
-            LOG_DBG("%s: seq %d draft length %d -> %d (p %.3f)\n", __func__, seq_id, n_cur, best, p);
-            adapt_n  [seq_id] = best;
-            adapt_age[seq_id] = 0;
+        if (length.accepted(seq_id, n_accepted)) {
+            LOG_DBG("%s: seq %d drafts %d tokens from now on\n", __func__, seq_id, length.get(seq_id));
         }
     }
 };
@@ -2839,6 +2765,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
 
+    common_draft_length length; // --spec-draft-adaptive
+
+    // LLAMA_MTP_P_CUM: LLAMA_DFLASH2_P_CUM for MTP, see draft-chain-cut.h. MTP decodes once per drafted token, so a draft also ends
+    // before the decode whose token the rule would refuse in any case.
+    // While several sequences draft each has the length of the first group: their drafts share the rows of one verify batch.
+    common_draft_chain_cut chain_cut;
+    int32_t                cut_many = 3;
+    std::vector<uint64_t>  n_cut_len; // drafts by length
+
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
@@ -2997,6 +2932,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         this->n_max = this->params.n_max;
 
+        const char * env_cut = getenv("LLAMA_MTP_P_CUM");
+        if (chain_cut.parse(env_cut)) {
+            n_cut_len.assign((size_t) this->params.n_max + 1, 0);
+            cut_many = std::min({ this->params.n_max, chain_cut.every ? 3 : chain_cut.groups.front().end, 3 });
+            LOG_WRN("%s: LLAMA_MTP_P_CUM=%s: the drafter's chance ends a draft of at most %d tokens (%d each while several sequences draft)\n",
+                    __func__, env_cut, this->params.n_max, cut_many);
+        }
+
+        // MTP decodes once for each drafted token, so a request starts short. The drafter's own chance goes first: one rule sets the length
+        length.init(this->params.adaptive && !chain_cut.on(),
+                { "LLAMA_MTP_ADAPT", "LLAMA_MTP_ADAPT_COST", "LLAMA_MTP_ADAPT_DWELL", "LLAMA_MTP_ADAPT_START", "LLAMA_MTP_ADAPT_LENGTHS" },
+                n_seq, this->params.n_min, this->params.n_max, /*n_first*/ 2);
+        if (this->params.adaptive) {
+            LOG_INF("%s: adaptive draft length %s (%s)\n", __func__,
+                    length.on ? "on" : chain_cut.on() ? "off (LLAMA_MTP_P_CUM sets the length)" : "off (LLAMA_MTP_ADAPT=0 or n_max <= 2)", length.describe().c_str());
+        }
+
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
 
         i_last.assign(n_seq, -1);
@@ -3032,6 +2984,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     ~common_speculative_impl_draft_mtp() override {
+        if (chain_cut.on()) {
+            std::string by_len;
+            for (size_t i = 0; i < n_cut_len.size(); ++i) {
+                by_len += " " + std::to_string(i) + ":" + std::to_string(n_cut_len[i]);
+            }
+            LOG_WRN("LLAMA_MTP_P_CUM: drafts of one sequence by length:%s\n", by_len.c_str());
+        }
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -3059,6 +3018,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        length.reset(seq_id);
 
         prompt_end[seq_id] = -1;
 
@@ -3365,6 +3325,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
 
+        const bool one = std::count_if(dparams.begin(), dparams.end(), [](const auto & dp) { return dp.drafting; }) == 1;
+        common_draft_chain_cut cut;
+        if (one && params.n_min <= 1) {
+            cut = chain_cut; // a drawn draft below the minimum length is dropped whole, which would depend on its tokens
+        }
+        const bool cut_rests = chain_cut.on() && !cut.on();
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
 
@@ -3404,7 +3371,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (dp.result_q) {
                 spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
-            } else if (spec_restore_confidence(smpls_cfg, seq_id, params.p_min)) {
+            } else if (spec_restore_confidence(smpls_cfg, seq_id, cut.on() ? 1.0f : params.p_min)) {
                 spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, 1.0f, /*seed*/ 0);
             }
 
@@ -3475,7 +3442,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                if (cur_p->data[0].p < params.p_min || !cut.next((int32_t) dparams.at(seq_id).result->size(), cur_p->data[0].p)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -3493,7 +3460,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size() || (dp.n_max_model > 0 && dp.n_max_model <= (int) result.size())) {
+                if (cut.on()) {
+                    const auto * end = cur_p->data + cur_p->size;
+                    const auto * it  = std::find_if((const llama_token_data *) cur_p->data, end, [id](const llama_token_data & d) { return d.id == id; });
+                    cut.took(it != end ? it->p : 0.0f);
+                }
+
+                const int n_max_seq = length.on ? length.get(seq_id) : cut_rests ? cut_many : params.n_max;
+                if (n_max_seq <= (int) result.size() || (dp.n_max_model > 0 && dp.n_max_model <= (int) result.size()) ||
+                        !cut.next((int32_t) result.size(), 1.0f)) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -3540,18 +3515,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
+            if (cut.on() && dp.result->size() < n_cut_len.size()) {
+                n_cut_len[dp.result->size()]++;
+            }
+
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
+            length.drafted(seq_id, (int32_t) dp.result->size());
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (!pending_reads.empty()) {
             sync();
         }
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+        if (!is_other && length.accepted(seq_id, n_accepted)) {
+            LOG_DBG("%s: seq %d drafts %d tokens from now on\n", __func__, seq_id, length.get(seq_id));
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];
