@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-graph.h"
 
 #include "llama-lookahead.h"
 #include "llama-kv-resident-dsa.h"
 
+#include "llama-helper-threads.h"
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -323,21 +326,7 @@ void llm_graph_host_get_rows(const ggml_tensor * tab, const int32_t * ids, int64
     // split prompt-sized gathers over a few threads (the CPU GET_ROWS they replace is multi-threaded)
     const int64_t n_elem = n_ids*nc;
     const int     n_thr  = (int) std::min<int64_t>(8, std::max<int64_t>(1, n_elem >> 18));
-    if (n_thr <= 1) {
-        run(0, n_ids);
-        return;
-    }
-    std::vector<std::thread> workers;
-    const int64_t per = (n_ids + n_thr - 1)/n_thr;
-    for (int t = 1; t < n_thr; ++t) {
-        const int64_t i0 = std::min<int64_t>(n_ids, t*per);
-        const int64_t i1 = std::min<int64_t>(n_ids, i0 + per);
-        workers.emplace_back(run, i0, i1);
-    }
-    run(0, std::min<int64_t>(n_ids, per));
-    for (auto & w : workers) {
-        w.join();
-    }
+    llama_parallel_parts(n_ids, n_thr, run);
 }
 
 static bool lm_host_fast_enabled_graph() {

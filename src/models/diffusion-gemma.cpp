@@ -1,5 +1,6 @@
 #include "models.h"
 #include "gemma4-common.h"
+#include "../llama-helper-threads.h"
 
 #include <algorithm>
 #include <cstring>
@@ -730,18 +731,7 @@ static void dg_ensure_sc_embT(const llama_model_diffusion_gemma & m) {
             }
         }
     };
-    std::vector<std::thread> pool;
-    const int64_t chunk = (n_vocab + nth - 1) / nth;
-    for (unsigned t = 0; t < nth; ++t) {
-        const int64_t v0 = (int64_t) t * chunk;
-        const int64_t v1 = std::min(v0 + chunk, n_vocab);
-        if (v0 < v1) {
-            pool.emplace_back(worker, v0, v1);
-        }
-    }
-    for (auto & th : pool) {
-        th.join();
-    }
+    llama_parallel_parts(n_vocab, (int) nth, worker);
 
     ggml_backend_tensor_set(m.sc_embT, dstT.data(), 0, dstT.size() * sizeof(ggml_fp16_t));
 }

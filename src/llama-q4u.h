@@ -6,6 +6,7 @@
 // Conversion of uniform Q4_K tensors to GGML_TYPE_Q4_U (layout: see ggml.h) while a model is loaded.
 
 #include "ggml.h"
+#include "llama-helper-threads.h"
 
 #include <algorithm>
 #include <atomic>
@@ -20,17 +21,15 @@ static constexpr size_t Q4K_BLOCK_SIZE = 144; // u16 d, u16 dmin, u8 scales[12],
 static inline void q4u_parallel_for(int64_t n, const std::function<void(int64_t)> & fn) {
     const int nth = std::min<int64_t>(n, std::clamp<int>(std::thread::hardware_concurrency()/2, 1, 12));
     std::atomic<int64_t> next{0};
-    std::vector<std::thread> threads;
-    for (int i = 0; i < nth; ++i) {
-        threads.emplace_back([&] {
-            for (int64_t k = next++; k < n; k = next++) {
-                fn(k);
-            }
-        });
+    const auto work = [&] {
+        for (int64_t k = next++; k < n; k = next++) {
+            fn(k);
+        }
+    };
+    llama_helper_threads helpers;
+    for (int i = 1; i < nth && helpers.start(work); ++i) {
     }
-    for (auto & t : threads) {
-        t.join();
-    }
+    work();
 }
 
 // true if all 8 scales are equal and all 8 mins are equal in every block. The scale need not be 1: converters write d*s with s > 1

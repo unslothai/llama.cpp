@@ -3,6 +3,7 @@
 
 #include "llama-adapter.h"
 #include "llama-graph.h"
+#include "llama-helper-threads.h"
 #include "llama-impl.h"
 #include "llama-model.h"
 
@@ -420,8 +421,11 @@ struct llama_moe_prompt_cpu::impl {
         }
         ggml_backend_buffer_set_usage(buf_rows.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         memset(ggml_backend_buffer_get_base(buf_rows.get()), 0, ggml_backend_buffer_get_size(buf_rows.get()));
+        if (!llama_thread_start(worker, [this] { loop(); })) {
+            LLAMA_LOG_WARN("LLAMA_MOE_PROMPT_CPU: no thread for the CPU part, the device computes all experts\n");
+            return false;
+        }
         n_embd = n_embd_new;
-        worker = std::thread([this] { loop(); });
         LLAMA_LOG_INFO("LLAMA_MOE_PROMPT_CPU: uncached experts with few tokens of a prompt ubatch are computed on the CPU, up to %lld rows (%.1f MiB)\n",
             (long long) n_rows_max, ggml_backend_buffer_get_size(buf_rows.get())/1048576.0);
         return true;

@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-mmap.h"
 
 #include "llama-lookahead.h"
 
+#include "llama-helper-threads.h"
 #include "llama-impl.h"
 
 #include "ggml.h"
@@ -1469,14 +1472,7 @@ void llama_prefetch(llama_memory_ranges mr) {
     // (8K tokens of Qwen4 on an NVMe drive: 0.6 s -> 0.2 s)
     const size_t n = entries.size();
     const size_t n_threads = llama_row_lookahead::n_max() > 0 ? std::min<size_t>(4, n/1024) : 1;
-    std::vector<std::thread> threads;
-    for (size_t t = 1; t < n_threads; ++t) {
-        threads.emplace_back(prefetch, n*t/n_threads, n*(t + 1)/n_threads);
-    }
-    prefetch(0, n_threads > 1 ? n/n_threads : n);
-    for (auto & thread : threads) {
-        thread.join();
-    }
+    llama_parallel_parts((int64_t) n, (int) std::max<size_t>(1, n_threads), prefetch);
 #else
     for (const auto & range : mr) {
         // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file

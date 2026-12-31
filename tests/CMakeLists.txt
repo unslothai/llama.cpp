@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -613,6 +615,10 @@ llama_build_and_test(test-qsa-bit-mask.cpp LINK ggml)
 llama_build_and_test(test-qsa-step.cpp LINK ggml)
 if (NOT WIN32) # internal symbols of the library, setenv
     llama_build_and_test(test-rows-ahead.cpp)
+endif()
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux") # replaces pthread_create
+    llama_build_and_test(test-helper-threads.cpp)
+    target_link_libraries(test-helper-threads PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
 llama_build_and_test(test-flash-attn-bias.cpp LINK ggml)
