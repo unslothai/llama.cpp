@@ -47,7 +47,7 @@ static void set_env(const char * name, const std::string & v) {
 
 // the accumulator after every evaluation; full: the device has no free memory from the second round on, and every round has another graph
 // (one node more, so another shape), which needs the memory of the one before
-static std::vector<std::vector<float>> run(ggml_backend_t backend, int n_rounds, bool pause, bool full = false) {
+static std::vector<std::vector<float>> run(ggml_backend_t backend, int n_rounds, int pause_ms, bool full = false) {
     ggml_init_params params = { ggml_tensor_overhead()*8, nullptr, true };
     ggml_context * ctx_w = ggml_init(params);
     ggml_tensor * w   = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, N_EMBD, N_EMBD);
@@ -101,8 +101,8 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, int n_rounds,
             ggml_backend_tensor_get(acc, v.data(), 0, ggml_nbytes(acc));
             res.push_back(v);
         }
-        if (pause) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1100)); // the next round captures again
+        if (pause_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms)); // 1100: the next round captures again
         }
     }
 
@@ -133,7 +133,7 @@ int main() {
 
     const int n_rounds = 4;
     ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    const auto expected = run(cpu, n_rounds, false);
+    const auto expected = run(cpu, n_rounds, 0);
     ggml_backend_free(cpu);
 
     const auto nmse = [&](const std::vector<std::vector<float>> & res) {
@@ -153,7 +153,7 @@ int main() {
     for (int fail : { 0, 1, 2, 3, 4, 5 }) { // 0: no failure; every 1st, 2nd, ... executable
         set_env("GGML_CUDA_GRAPH_OOM_TEST", std::to_string(fail));
         ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
-        const auto res = run(backend, n_rounds, fail != 0);
+        const auto res = run(backend, n_rounds, fail != 0 ? 1100 : 0);
         ggml_backend_free(backend);
         const double worst = nmse(res);
         const bool   good  = worst < 1e-7;
@@ -174,7 +174,7 @@ int main() {
     n_captured = 0;
     {
         ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
-        const double worst = nmse(run(backend, n_rounds, true, true));
+        const double worst = nmse(run(backend, n_rounds, 1100, true));
         ggml_backend_free(backend);
         // the first round has memory, every later one destroys the graph of the round before
         const bool good = worst < 1e-7 && n_eager == 0 && n_captured == n_rounds - 1;
@@ -183,12 +183,27 @@ int main() {
             n_captured, n_rounds - 1, n_eager, worst, good ? "ok" : "FAIL");
     }
 
+    // rounds 200 ms apart: the graph of the round before is too young to make room, unless GGML_CUDA_GRAPH_OOM_WAIT_MS says so
+    for (int wait_ms : { 1000, 100 }) {
+        n_eager    = 0;
+        n_captured = 0;
+        set_env("GGML_CUDA_GRAPH_OOM_WAIT_MS", wait_ms == 1000 ? "" : std::to_string(wait_ms));
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        const double worst = nmse(run(backend, n_rounds, 200, true));
+        ggml_backend_free(backend);
+        const bool good = worst < 1e-7 && (wait_ms == 1000 ? n_eager > 0 && n_captured == 0 : n_eager == 0 && n_captured == n_rounds - 1);
+        ok = ok && good;
+        printf("full device, a new graph every 200 ms, wait %d ms: %d captured after others were destroyed, %d without a capture, NMSE %.3g %s\n",
+            wait_ms, n_captured, n_eager, worst, good ? "ok" : "FAIL");
+    }
+    set_env("GGML_CUDA_GRAPH_OOM_WAIT_MS", "");
+
     // the pool of temporary buffers is still empty here and needs its 128 MiB with the first large batch: no capture at 100 MiB free
     for (int free_mib : { 100, 200 }) {
         n_eager = 0;
         set_env("GGML_CUDA_GRAPH_OOM_TEST_FREE", std::to_string(free_mib));
         ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
-        const double worst = nmse(run(backend, 1, false));
+        const double worst = nmse(run(backend, 1, 0));
         ggml_backend_free(backend);
         const bool good = worst < 1e-7 && (n_eager > 0) == (free_mib < 128);
         ok = ok && good;
@@ -205,7 +220,7 @@ int main() {
             lend_note(buf, lent ? 32u << 20 : 0);
             set_env("GGML_CUDA_GRAPH_OOM_TEST_FREE", "0"); // a try to capture is refused and reported
             ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
-            const double worst = nmse(run(backend, 1, false));
+            const double worst = nmse(run(backend, 1, 0));
             ggml_backend_free(backend);
             const bool good = worst < 1e-7 && (n_eager > 0) == !lent;
             ok = ok && good;
