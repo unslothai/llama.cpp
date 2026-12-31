@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -749,6 +751,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-rope-set-rows-large.cpp  LABEL "behavior backend"  LINK ggml)
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
     llama_build_and_test(test-cuda-graph-oom.cpp  LABEL "behavior backend"  LINK ggml)
+    llama_build_and_test(test-cuda-mixer-rot.cpp  LABEL "behavior backend"  LINK ggml)
     llama_build_and_test(test-flash-attn-causal.cpp  LABEL "behavior backend"  LINK ggml)
     llama_build_and_test(test-flash-attn-window.cpp  LABEL "behavior backend"  LINK ggml)
     llama_build_and_test(test-backend-tensor.cpp LINK ggml)
