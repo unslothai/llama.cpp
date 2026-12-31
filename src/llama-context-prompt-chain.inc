@@ -29,6 +29,9 @@
 // (llama_moe_cache::borrow, "moved N layers to the compute buffer"). A prompt takes this memory back, so none of their experts is cached: every one that
 // is used goes up in every group, and without the switch in the queue of the kernels, while nothing else runs. The guess for such a layer has a
 // size of its own (llama-prompt-pace.h): it needs several times the experts of another layer. The places stay as large as the other layers need them
+//
+// LLAMA_MOE_PROMPT_CHAIN_MAPPED=1 (default 0): also for experts in a mapped model file (-lm mmap), when the MoE cache has page-locked them for the
+// device (llama_moe_cache::host_locked). Without it only experts in the host buffers of the backend go up ahead
 struct llama_context::prompt_chain {
     using region = ggml_backend_copy_region;
 
@@ -97,6 +100,13 @@ struct llama_context::prompt_chain {
     // src belongs to a layer that is cached in the compute buffer
     static bool moved(const llama_context & ctx, const ggml_tensor * src) {
         return moved_enabled() && enabled() && ctx.moe_cache && ctx.moe_cache->in_compute_buffer(src);
+    }
+    static bool mapped(const llama_context & ctx, const ggml_tensor * src) {
+        static const bool on = [] {
+            const char * env = getenv("LLAMA_MOE_PROMPT_CHAIN_MAPPED");
+            return env != nullptr && atoi(env) != 0;
+        }();
+        return on && ggml_backend_buffer_is_host(src->buffer) && ctx.moe_cache->host_locked(src);
     }
     size_t b_moved = 0, b_moved_waited = 0; // bytes of such layers: uploaded ahead, uploaded while the card waits
 
@@ -348,7 +358,7 @@ struct llama_context::prompt_chain {
         }
         const auto it = info.layer.find(src);
         if (it == info.layer.end() || it->second < 0 || src->ne[3] != 1 || src->nb[2] <= 512 || !src->buffer ||
-                info.host_buft != ggml_backend_buft_name(ggml_backend_buffer_get_type(src->buffer)) || (ctx.moe_cache->get_experts(src) == nullptr && !moved(ctx, src))) {
+                (info.host_buft != ggml_backend_buft_name(ggml_backend_buffer_get_type(src->buffer)) && !mapped(ctx, src)) || (ctx.moe_cache->get_experts(src) == nullptr && !moved(ctx, src))) {
             return -1;
         }
         // a merged group: only where the union of its routing is copied

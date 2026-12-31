@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -7124,6 +7126,27 @@ static bool ggml_cuda_host_is_mapped(int device, const void * ptr, size_t size, 
 }
 #endif
 
+#if defined(GGML_USE_HIP)
+// LLAMA_MOE_PROMPT_CHAIN_MAPPED=1 (default 0): ggml_backend_cuda_copy_regions_async also reads memory that ggml_backend_cuda_host_map registered, e.g.
+// a mapped model file. Its pages are locked, so hipMemcpyAsync reads them in the order of the stream like those of a host buffer
+// the caller holds ggml_cuda_host_mappings_mutex() until the copies from ptr are queued (see ggml_backend_cuda_host_unmap)
+static bool ggml_cuda_host_is_registered(int device, const void * ptr, size_t size) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_MOE_PROMPT_CHAIN_MAPPED");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (!enabled) {
+        return false;
+    }
+    for (const auto & [base, m] : ggml_cuda_host_mappings()) {
+        if ((const char *) ptr >= (const char *) base && (const char *) ptr + size <= (const char *) base + m.size) {
+            return m.dev_ptr[device] != nullptr;
+        }
+    }
+    return false;
+}
+#endif
+
 // device copies of a copy-only instance (the scheduler copy queue): the kernel, except copy engines on compute capability 10.x where they measured faster (GGML_CUDA_COPY_QUEUE_KERNEL=0/1 overrides)
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
 static bool ggml_cuda_copy_queue_kernel(int device) {
@@ -7258,6 +7281,10 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
         const bool src_host = buf_src != nullptr && !src_dev &&
             (ggml_backend_buft_is_cuda_host(ggml_backend_buffer_get_type(buf_src)) ||
              (ggml_backend_buffer_is_host(buf_src) && ggml_cuda_host_is_mapped(cuda_ctx->device, (const char *) r.src->data + r.src_offset, r.size, &src_same_addr)));
+#elif defined(GGML_USE_HIP)
+        const bool src_host = buf_src != nullptr && !src_dev &&
+            (ggml_backend_buft_is_cuda_host(ggml_backend_buffer_get_type(buf_src)) ||
+             (ggml_backend_buffer_is_host(buf_src) && ggml_cuda_host_is_registered(cuda_ctx->device, (const char *) r.src->data + r.src_offset, r.size)));
 #else
         const bool src_host = buf_src != nullptr && !src_dev && ggml_backend_buft_is_cuda_host(ggml_backend_buffer_get_type(buf_src));
 #endif
