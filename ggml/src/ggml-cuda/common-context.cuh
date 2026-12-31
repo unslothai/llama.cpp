@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common.cuh"
@@ -253,6 +255,14 @@ struct ggml_cuda_q8_1_once {
     }
 };
 
+// "ggml_backend_experts_at": where the next products with the expert tensor w read their experts (see ggml-cuda.cu)
+struct ggml_cuda_experts_at {
+    const ggml_tensor *  w      = nullptr;
+    const char *         base   = nullptr; // the experts are at base + place[e]*w->nb[2]
+    std::vector<int32_t> place;
+    int                  n_left = 0;       // products of the graph that have not been launched
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -372,6 +382,8 @@ struct ggml_backend_cuda_context {
 
     ggml_cuda_src1_cache src1_cache;
     ggml_cuda_q8_1_once  q8_1_once;
+
+    ggml_cuda_experts_at experts_at;
 
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];

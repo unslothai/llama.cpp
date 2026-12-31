@@ -9,6 +9,9 @@
 #define main test_moe_cache_loop_logits_main
 #include "test-moe-cache-loop-logits.cpp"
 #undef main
+#ifdef TEST_MOE_PROMPT_CHAIN_MAIN // included by another test
+#define main TEST_MOE_PROMPT_CHAIN_MAIN
+#endif
 
 #include <fstream>
 #include <iterator>
@@ -20,6 +23,7 @@ static void set_env(const char * name, const char * value) { setenv(name, value,
 #endif
 
 static std::string g_control;
+static void     (* g_hooks)() = nullptr; // a test that includes this one changes the mock GPU further
 
 static bool is_stage(const ggml_tensor * t) {
     return strncmp(t->name, "prompt_chain_stage", 18) == 0;
@@ -118,6 +122,9 @@ static int run_one(const char * path, bool separate_gate, bool group, int n_slot
     g_mock_device_obj.iface.event_synchronize = chain_event_sync;
     // the upload queue runs as early as its events allow; for the missing wait on main as late as possible
     g_metrics.adversarial_copy_first = g_control != "ready";
+    if (g_hooks != nullptr) {
+        g_hooks();
+    }
     llama_log_set([](ggml_log_level, const char * text, void *) { g_log += text; }, nullptr);
 
     ggml_backend_dev_t devs[] = { g_mock_dev, nullptr };
@@ -171,6 +178,12 @@ static int run_one(const char * path, bool separate_gate, bool group, int n_slot
     ctx.reset();
 
     const char * line = "prompt chain: ";
+    if (g_hooks != nullptr) {
+        for (const char * line : { "experts at their slots: ", "seed check total: " }) {
+            const size_t p = g_log.rfind(line);
+            printf("%s\n", p == std::string::npos ? "" : g_log.substr(p, g_log.find('\n', p) - p).c_str());
+        }
+    }
     printf("RESULT known %.3f guessed %.3f used %.3f waited %.3f union %lld kept %lld up %.3f\n",
         sum_after(line, "uploaded beside the products "), sum_after(line, "guessed "), sum_after(line, "MiB ("), sum_after(line, "while the card waits "),
         (long long) n_union, (long long) n_kept, sum_after("routed prompt up used ", "routed prompt up used "));

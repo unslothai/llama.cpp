@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common.cuh"
@@ -34,6 +36,13 @@ void ggml_cuda_launch_mm_ids_helper(
         const int si1, const int sis1, const bool write_inverse,
         void * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, const ggml_type type_dst,
         cudaStream_t stream);
+
+// the most experts of ggml_cuda_launch_mm_ids_place, its table is a kernel parameter (at most 4 KiB)
+#define GGML_CUDA_MM_IDS_PLACE_MAX 512
+
+// replaces expert e of every tile by place[e]: the MMQ kernels read the weights at x + expert*stride, so with the address of x moved
+// accordingly the same kernels read each expert where it is. Not for kernels that use the expert for anything else (NVFP4 scales)
+void ggml_cuda_launch_mm_ids_place(ggml_cuda_mm_id_tile_spec * tile_spec, int n_tiles, const int32_t * place, int n_experts, cudaStream_t stream);
 
 // cuBLAS fallback: the counting sort, whatever the shape; the bounds of expert i are expert_bounds[i:i+1],
 // the skipped slots (id -1) come first: [0, expert_bounds[0])
