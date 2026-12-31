@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #define GGML_COMMON_DECL_C
@@ -9,6 +11,10 @@
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#if defined(__AVX2__)
+void ggml_cpu_init_iq2_s_gather(void);
 #endif
 
 // Quantization

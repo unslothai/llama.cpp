@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #define GGML_COMMON_IMPL_C
 #include "ggml-common.h"
 #include "ggml-quants.h"
@@ -3477,6 +3479,13 @@ static int ggml_cpu_iq2_s_gather_enabled(void) {
     return amx_tile || avx_vnni;
 }
 
+// Only ggml_cpu_init writes this, before starting any graph workers.
+static int ggml_cpu_iq2_s_gather_state = -1;
+
+void ggml_cpu_init_iq2_s_gather(void) {
+    ggml_cpu_iq2_s_gather_state = ggml_cpu_iq2_s_gather_enabled();
+}
+
 #if defined(_MSC_VER)
 #define GGML_IQ2_S_AVX2_INLINE __forceinline
 #else
@@ -3587,12 +3596,17 @@ void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
     const int nb = n / QK_K;
 
 #if defined(__AVX2__)
-    // read once (a benign race: every thread computes the same value)
-    static int gather_state = -1;
-    int gather = gather_state;
+    int gather = ggml_cpu_iq2_s_gather_state;
     if (gather < 0) {
-        gather = ggml_cpu_iq2_s_gather_enabled();
-        gather_state = gather;
+#if defined(_MSC_VER)
+        static __declspec(thread) int local_mode = -1;
+#else
+        static _Thread_local int local_mode = -1;
+#endif
+        if (local_mode < 0) {
+            local_mode = ggml_cpu_iq2_s_gather_enabled();
+        }
+        gather = local_mode;
     }
     if (gather) {
         ggml_vec_dot_iq2_s_q8_K_avx2(nb, s, x, y, true);
