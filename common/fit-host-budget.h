@@ -30,6 +30,28 @@ static inline int64_t common_fit_host_left(int64_t host_free, int64_t host_need,
     return host_free - host_need - uma_used;
 }
 
+// the part of `used` bytes on an integrated GPU that comes out of system memory. A GPU that reports more memory (dev_total) than the
+// host has (host_total) has a BIOS carve-out of at least the difference (Strix Halo with 96 of 128 GB given to the GPU in firmware:
+// Windows sees 32 GB), dedicated VRAM the host never sees, which is filled first. Unknown totals (<= 0): all of it, as before
+static inline int64_t common_fit_igpu_host_used(int64_t used, int64_t dev_total, int64_t host_total) {
+    if (used <= 0) {
+        return 0;
+    }
+    if (dev_total <= 0 || host_total <= 0) {
+        return used;
+    }
+    // only a clear excess counts (the same rule as common_fit_uma_dedicated): max(4 GiB, host_total / 8)
+    const int64_t excess    = dev_total - host_total;
+    const int64_t dedicated = excess >= std::max<int64_t>(int64_t(4) << 30, host_total / 8) ? excess : 0;
+    return used - std::min(used, dedicated);
+}
+
+// weights resident in system memory when they are not mapped: the host weights of the placement less the ones read lazily
+// (TENSOR_READ_LAZY: read on demand from a mapping whatever --load-mode says, never resident; issue 24597)
+static inline int64_t common_fit_host_resident_weights(int64_t host_model, int64_t lazy) {
+    return std::max<int64_t>(0, host_model - std::max<int64_t>(0, lazy));
+}
+
 // whether the placement keeps the floor free; host_free < 0 means unknown (no check)
 static inline bool common_fit_host_fits(int64_t host_free, int64_t host_need, int64_t uma_used) {
     return host_free < 0 || common_fit_host_left(host_free, host_need, uma_used) >= COMMON_FIT_HOST_FLOOR;

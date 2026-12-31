@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama-kv-cache.h"
@@ -182,6 +184,9 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+
+    // [TAG_PREEMPT] a raw and a compressed stream per sequence, even when unified: parking one frees nothing for another
+    bool shares_cells() const override { return false; }
 
     void clear(bool data) override;
 

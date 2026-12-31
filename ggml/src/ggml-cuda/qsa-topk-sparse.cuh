@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 #include "ggml-backend-impl.h"
 
 // FLASH_ATTN_EXT masked by a TOP_K_MASK: a one-query sparse gather lists the picked cells directly, other kernels get the dense

@@ -1,4 +1,6 @@
-#include "common.cuh"
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
+#include "common-context.cuh"
 
 // the most rows one batched argmax launch takes
 #define GGML_CUDA_ARGMAX_ROWS_MAX 16
