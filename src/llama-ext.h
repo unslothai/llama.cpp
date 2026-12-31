@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // this is a staging header for new llama.cpp API
@@ -232,6 +234,18 @@ LLAMA_API ggml_backend_sched_t llama_compute_encoder_attach(struct llama_context
 // call it before the encoder reserves, allocates or computes a graph, with no decode of ctx (or of a context that shares with it) running until
 // the results of the encoder are read: waits for the queued work and moves what the last decodes left in the compute buffers
 LLAMA_API void llama_compute_encoder_claim(struct llama_context * ctx);
+
+// LLAMA_MMPROJ_VISIT=1: one encode in the compute buffers of the idle ctx, by an encoder that keeps nothing on dev before and after it.
+// begin: the scheduler of ctx, as the parent for ggml_backend_sched_new_child, nullptr if they cannot share (then there is no end). ctx is locked
+// for its decodes until end, and experts of the MoE cache or a lent KV are allowed. end: free the child first, the buffers get their size back.
+// Between the two, if the device is short of memory: lend_idle frees the compute buffers of the other idle contexts on it (a draft context) and
+// returns the freed size, shrink frees the ones of ctx, so that the child allocates only what it needs
+// device: the GPU of ctx, with several the one with the most free memory (begin refuses then), nullptr if it runs on the CPU only
+LLAMA_API ggml_backend_dev_t   llama_compute_visit_device(const struct llama_context * ctx);
+LLAMA_API ggml_backend_sched_t llama_compute_visit_begin(struct llama_context * ctx, ggml_backend_dev_t dev);
+LLAMA_API size_t               llama_compute_visit_lend_idle(struct llama_context * ctx);
+LLAMA_API void                 llama_compute_visit_shrink(struct llama_context * ctx);
+LLAMA_API void                 llama_compute_visit_end(struct llama_context * ctx);
 
 // the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
 // Useful for testing purposes.

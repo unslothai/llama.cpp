@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #ifndef MTMD_H
 #define MTMD_H
 
@@ -138,6 +140,7 @@ struct mtmd_context_params {
     // the context that decodes the output, NULL to always give the encoder compute buffers of its own (default)
     // LLAMA_SHARE_ENCODER_BUFFERS=1: the encoder uses the compute buffers of this context if both are on the same GPU. The caller must not
     // encode while the context (or a draft context of it) decodes
+    // LLAMA_MMPROJ_VISIT=1 with use_gpu = false: the weights stay in host memory, and each encode runs on the GPU in the compute buffers of this context
     struct llama_context * text_ctx;
 };
 

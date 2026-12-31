@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -692,6 +694,11 @@ llama_build_and_test(test-mtmd-c-api.c  LABEL behavior  LINK mtmd)
 llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
 
 llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
+
+# pictures on the GPU with the projector in host memory (LLAMA_MMPROJ_VISIT), on the mock GPU of test-kv-lend-keep
+if (GGML_CPU AND NOT GGML_BACKEND_DL AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test-kv-lend-keep.cpp)
+    llama_build_and_test(test-mmproj-visit.cpp  LABEL "behavior backend"  LINK mtmd llama-common)
+endif()
 
 # layer-major batch cap and auto-off decisions (src/llama-lm-batch-cap.h, src/llama-lm-auto-off.h)
 llama_build_and_test(test-lm-batch-cap.cpp)

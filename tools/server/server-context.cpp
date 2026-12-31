@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -2556,6 +2558,9 @@ private:
                 if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && common_fit_encoder_worth_sharing(int64_t(size))) {
                     mparams.text_ctx = ctx_tgt;
                 }
+            }
+            if (!mparams.use_gpu) {
+                mparams.text_ctx = ctx_tgt; // LLAMA_MMPROJ_VISIT
             }
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
             if (mctx == nullptr) {

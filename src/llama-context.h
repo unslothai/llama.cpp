@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -271,6 +273,13 @@ struct llama_context {
     bool                 sched_encoder_shareable() const;
     ggml_backend_sched_t sched_encoder_attach(ggml_backend_dev_t dev);
     void                 sched_encoder_claim();
+
+    // LLAMA_MMPROJ_VISIT, see llama_compute_visit_begin
+    ggml_backend_dev_t   compute_visit_device() const;
+    ggml_backend_sched_t compute_visit_begin(ggml_backend_dev_t dev);
+    size_t               compute_visit_lend_idle() { return test_lend_idle(); } // of any size: without them the CPU takes seconds
+    void                 compute_visit_shrink();
+    void                 compute_visit_end();
 
     //
     // training
@@ -693,6 +702,11 @@ private:
 
     // an encoder outside of libllama allocates in the compute buffers of this context, see sched_encoder_attach
     bool sched_encoder = false;
+
+    // the compute buffers before the visit that runs now, compute_mtx is held from its begin to its end
+    std::vector<size_t> visit_sizes;
+    size_t              visit_free = 0; // of its device
+    void                visit_release_wait(size_t free);
 
     // the contexts whose scheduler is a child of the scheduler of this context
     std::vector<llama_context *> ctx_children;

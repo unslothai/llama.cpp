@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "mtmd-impl.h"
 #include "mtmd-model.h"
 #include "models/models.h"
@@ -1620,7 +1622,7 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc, bool small_apart) {
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
@@ -4801,6 +4803,23 @@ struct mtmd_model_loader {
             }
 
             // alloc memory and offload data
+            if (small_apart) {
+                const auto is_small = [](const ggml_tensor * t) { return t->view_src == nullptr && ggml_n_dims(t) == 1 && ggml_nbytes(t) <= 64*1024; };
+                size_t size = ggml_backend_buft_get_alignment(buft);
+                for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+                    size += is_small(t) ? GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), ggml_backend_buft_get_alignment(buft)) : 0;
+                }
+                model.buf_small.reset(ggml_backend_buft_alloc_buffer(buft, size));
+                if (!model.buf_small) {
+                    throw mtmd_buffer_alloc_error(mtmd_format("%s: failed to allocate %.2f MiB for the small tensors", __func__, size/1048576.0));
+                }
+                ggml_tallocr alloc = ggml_tallocr_new(model.buf_small.get());
+                for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+                    if (is_small(t)) {
+                        GGML_ASSERT(ggml_tallocr_alloc(&alloc, t) == GGML_STATUS_SUCCESS);
+                    }
+                }
+            }
             model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
             if (!model.buf) {
                 size_t total_size = 0;
@@ -5016,7 +5035,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
-        loader.load_tensors(*model, buft, params.no_alloc);
+        loader.load_tensors(*model, buft, params.no_alloc, params.small_apart);
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));
