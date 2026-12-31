@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -628,6 +630,7 @@ endif()
 llama_build_and_test(test-prompt-pace.cpp)
 llama_build_and_test(test-cuda-experts-at.cpp LABEL "main behavior" LINK ggml) # does nothing without a CUDA device
 llama_build_and_test(test-cuda-hc-upmix.cpp LABEL "main behavior" LINK ggml) # does nothing without a CUDA device
+llama_build_and_test(test-cuda-q8-pipe-tma.cpp LABEL "main behavior" LINK ggml) # does nothing without a CUDA device
 llama_test(test-moe-cache-loop-logits NAME test-moe-cache-loop-copy)
 set_tests_properties(test-moe-cache-loop-copy PROPERTIES ENVIRONMENT "LLAMA_MOE_CACHE_LOOP_COPY=1")
 llama_test(test-moe-cache-loop-logits NAME test-moe-cache-loop-no-copy)

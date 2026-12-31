@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mmq-config.cuh"
@@ -5,6 +7,7 @@
 #include "quantize.cuh"
 #include "mmid.cuh"
 
+#include <atomic>
 #include <climits>
 #include <cstdint>
 
@@ -48,6 +51,78 @@ static void ggml_cuda_mmq_pipe_launch(const mmqp::args & p, const int id, cudaSt
     mmqp::mul_mat_q8_0_pipe<C><<<ntiles, C::NT, C::SMEM, stream>>>(p);
     CUDA_CHECK(cudaGetLastError());
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// GGML_CUDA_MMQ_PIPE_TMA=1 (off by default): the 128 x 128 product loads its stages with the tensor memory accelerator, same bits
+// (mmq-pipe.cuh). Only on sm_120 cards (RTX 50), where it was measured; the unit exists from sm_90 on, so an RTX 40 (sm_89) has none.
+// 2: also counts the Q8_0 products by path, see ggml_cuda_mmq_pipe_tma_report
+static int ggml_cuda_mmq_pipe_tma_env() {
+    static const int v = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_PIPE_TMA");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    return v;
+}
+
+enum { MMQ_Q8_TMA, MMQ_Q8_PIPE, MMQ_Q8_PLAIN, MMQ_Q8_PATHS };
+
+static std::atomic<int64_t> mmq_q8_products[MMQ_Q8_PATHS];
+static std::atomic<int64_t> mmq_q8_work    [MMQ_Q8_PATHS]; // multiply-adds in units of 2^20
+
+static void ggml_cuda_mmq_q8_count(const mmq_args & args, const int path) {
+    if (ggml_cuda_mmq_pipe_tma_env() >= 2) {
+        mmq_q8_products[path]++;
+        mmq_q8_work    [path] += (args.nrows_x*args.ncols_dst*args.ncols_x) >> 20;
+    }
+}
+
+// a replayed CUDA graph counts once, when it was captured: use GGML_CUDA_DISABLE_GRAPHS=1 for shares of the work
+void ggml_cuda_mmq_pipe_tma_report() {
+    if (ggml_cuda_mmq_pipe_tma_env() >= 2) {
+        GGML_LOG_INFO("ggml_cuda: Q8_0 products (multiply-adds, 2^20): TMA %lld (%lld), pipelined %lld (%lld), plain %lld (%lld)\n",
+            (long long) mmq_q8_products[MMQ_Q8_TMA],   (long long) mmq_q8_work[MMQ_Q8_TMA],
+            (long long) mmq_q8_products[MMQ_Q8_PIPE],  (long long) mmq_q8_work[MMQ_Q8_PIPE],
+            (long long) mmq_q8_products[MMQ_Q8_PLAIN], (long long) mmq_q8_work[MMQ_Q8_PLAIN]);
+    }
+}
+
+static bool ggml_cuda_mmq_pipe_tma_try(const mmqp::args & p, const int id, cudaStream_t stream) {
+#ifdef MMQP_TMA
+    if (ggml_cuda_mmq_pipe_tma_env() < 1) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[id].cc;
+    if (cc < GGML_CUDA_CC_BLACKWELL || cc >= GGML_CUDA_CC_RUBIN || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_BLACKWELL) {
+        return false;
+    }
+    typedef mmqp::cfg_128x128 C;
+    alignas(64) CUtensorMap map;
+    if (!mmqp::tma_describe(p, map)) {
+        return false;
+    }
+    static bool attr_set[GGML_CUDA_MAX_DEVICES] = {false};
+    if (!attr_set[id]) {
+        CUDA_CHECK(cudaFuncSetAttribute(mmqp::mul_mat_q8_0_pipe_tma, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+        attr_set[id] = true;
+    }
+    static bool logged = false;
+    if (!logged) {
+        GGML_LOG_INFO("ggml_cuda: pipelined Q8_0 MMQ product loads by TMA (GGML_CUDA_MMQ_PIPE_TMA=1)\n");
+        logged = true;
+    }
+    mmqp::mul_mat_q8_0_pipe_tma<<<(p.nrows / C::BM) * (p.ncols / C::BN), C::NT, C::SMEM, stream>>>(p, map);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    (void) p; (void) id; (void) stream;
+    return false;
+#endif
+}
+
+// SPDX-SnippetEnd
 
 static bool ggml_cuda_mmq_pipe_try(const mmq_args & args, cudaStream_t stream) {
     // the kernel writes FP32 only
@@ -109,12 +184,17 @@ static bool ggml_cuda_mmq_pipe_try(const mmq_args & args, cudaStream_t stream) {
         logged = true;
     }
     if (c128x128 <= c128x64 && c128x128 <= c64x64) {
+        if (ggml_cuda_mmq_pipe_tma_try(p, id, stream)) {
+            ggml_cuda_mmq_q8_count(args, MMQ_Q8_TMA);
+            return true;
+        }
         ggml_cuda_mmq_pipe_launch<mmqp::cfg_128x128>(p, id, stream);
     } else if (c128x64 <= c64x64) {
         ggml_cuda_mmq_pipe_launch<mmqp::cfg_128x64>(p, id, stream);
     } else {
         ggml_cuda_mmq_pipe_launch<mmqp::cfg_64x64>(p, id, stream);
     }
+    ggml_cuda_mmq_q8_count(args, MMQ_Q8_PIPE);
     return true;
 }
 
@@ -265,6 +345,9 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (prec_src1 == GGML_PREC_Q8 && ggml_cuda_mmq_pipe_try(args, stream)) {
         return;
+    }
+    if (args.type_x == GGML_TYPE_Q8_0) {
+        ggml_cuda_mmq_q8_count(args, MMQ_Q8_PLAIN);
     }
     if (prec_src1 == GGML_PREC_Q8 && ggml_cuda_mmq_pipe_id_try(args, stream)) {
         return;

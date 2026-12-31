@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -1624,6 +1626,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         GGML_LOG_INFO("%s: %lld joined expert products, %lld of them read the packed activations of the one before\n", __func__,
             (long long) mm_id_joined, (long long) mm_id_reused);
     }
+    ggml_cuda_mmq_pipe_tma_report();
     mm_id_packed.release();
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common-context.cuh"
@@ -60,6 +62,9 @@ void ggml_cuda_mul_mat_q(
         const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
+
+// GGML_CUDA_MMQ_PIPE_TMA=2: which kernels the Q8_0 products took
+void ggml_cuda_mmq_pipe_tma_report();
 
 // several MUL_MAT_ID with the same experts as one product, see mmq.cu
 bool ggml_cuda_mul_mat_q_join_supported(const ggml_tensor * const * dst, int n, int cc);

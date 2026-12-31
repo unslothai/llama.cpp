@@ -21,6 +21,13 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 
+// Raw rows by the tensor memory accelerator (TMA): sm_90 and newer, a toolkit that knows its PTX, and the driver library for the
+// tensor descriptor. Without one of them the kernel below is not built and GGML_CUDA_MMQ_PIPE_TMA has no effect.
+#if !defined(GGML_CUDA_NO_VMM) && defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 12
+#    include <cuda.h>
+#    define MMQP_TMA
+#endif
+
 namespace mmqp {
 
 static constexpr int XB = 34;   // bytes of a block_q8_0
@@ -280,6 +287,115 @@ static __global__ void mul_mat_q8_0_pipe(const args p) {
     (void) p;
 #endif
 }
+
+#ifdef MMQP_TMA
+// The 128 x 128 product above with another way into shared memory (GGML_CUDA_MMQ_PIPE_TMA=1, off by default): one thread asks for
+// a whole stage, the raw rows as a 2-D box (128 rows x 144 bytes) and the activations as one run of 18,432 bytes, instead of
+// 2,304 copies of 16 bytes. Same bytes in the same places and the same compute_block, so the results have the same bits.
+// RTX 5090: 13.6 to 16.0 % faster at K = 2048 and 4096, 9 % at K = 512, 3.5 % at K = 256. A barrier per stage says when the copy is complete.
+static constexpr int TMA_MIN_K = 512;
+
+// The descriptor of the raw rows; false: this product keeps the kernel above.
+static bool tma_describe(const args & p, CUtensorMap & map) {
+    typedef cfg_128x128 C;
+    if (p.nrows <= 0 || p.nrows % C::BM != 0 || p.ncols <= 0 || p.ncols % C::BN != 0 || p.ncols_y < p.ncols ||
+            p.K < TMA_MIN_K || p.K % 256 != 0 || p.stride_row_x % 8 != 0 || p.stride_row_x < p.K/32 ||
+            (uintptr_t) p.x % 16 != 0 || (uintptr_t) p.y % 16 != 0) {
+        return false;
+    }
+    const cuuint64_t dim[]    = {(cuuint64_t) p.K/32*XB, (cuuint64_t) p.nrows};
+    const cuuint64_t stride[] = {(cuuint64_t) p.stride_row_x*XB};
+    const cuuint32_t box[]    = {XS, C::BM};
+    const cuuint32_t step[]   = {1, 1};
+    return cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<char *>(p.x), dim, stride, box, step,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE,
+        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+// Ask for stage kt of the tile: its boxes start at the last multiple of 16 bytes before the stage's first raw byte.
+static __device__ __forceinline__ void tma_issue(char * stage, const uint32_t bar, const CUtensorMap * map, const args & p,
+        const int row0, const int col0, const int kt) {
+#if __CUDA_ARCH__ >= 900
+    typedef cfg_128x128 C;
+    const char * y = p.y + ((int64_t) kt*p.ncols_y + col0)*YB;
+    asm volatile(
+        "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %7;\n"
+        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%1], [%2, {%3, %4}], [%0];\n"
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%5], [%6], %8, [%0];\n"
+        :: "r"(bar), "r"(smem_u32(stage)), "l"(map), "r"((kt*4*XB) & ~15), "r"(row0),
+           "r"(smem_u32(stage + C::BM*XS)), "l"(y), "n"(C::STAGE), "n"(C::BN*YS) : "memory");
+#else
+    (void) stage; (void) bar; (void) map; (void) p; (void) row0; (void) col0; (void) kt;
+#endif
+}
+
+__launch_bounds__(cfg_128x128::NT, 1)
+static __global__ void mul_mat_q8_0_pipe_tma(const args p, const __grid_constant__ CUtensorMap map) {
+#if __CUDA_ARCH__ >= 900
+    typedef cfg_128x128 C;
+    static_assert(C::ST == 2, "two stages, one barrier each");
+    extern __shared__ __align__(128) char smem_tma[];
+    __shared__ __align__(8) uint64_t ready[C::ST];
+
+    const int ntn  = p.ncols / C::BN;
+    const int row0 = blockIdx.x / ntn * C::BM;
+    const int col0 = blockIdx.x % ntn * C::BN;
+    const int warp = threadIdx.x >> 5;
+    const int wm0  = (warp / C::WN) * C::WTM;
+    const int wn0  = (warp % C::WN) * C::WTN;
+    const int nk   = p.K / BK;
+
+    if (threadIdx.x == 0) {
+        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;\nmbarrier.init.shared::cta.b64 [%1], 1;\nfence.proxy.async.shared::cta;\n"
+                     :: "r"(smem_u32(ready)), "r"(smem_u32(ready + 1)) : "memory");
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        tma_issue(smem_tma,            smem_u32(ready),     &map, p, row0, col0, 0);
+        tma_issue(smem_tma + C::STAGE, smem_u32(ready + 1), &map, p, row0, col0, 1);
+    }
+
+    float acc[C::MT][C::NTL][4] = {};
+
+#pragma unroll 1
+    for (int kt = 0; kt < nk; ++kt) {
+        const int      s   = kt & 1;
+        char *         sb  = smem_tma + s*C::STAGE;
+        const uint32_t bar = smem_u32(ready + s);
+        int done;
+        do {
+            asm volatile("{\n.reg .pred q;\nmbarrier.try_wait.parity.shared::cta.b64 q, [%1], %2;\nselp.u32 %0, 1, 0, q;\n}\n"
+                         : "=r"(done) : "r"(bar), "r"((kt >> 1) & 1) : "memory");
+        } while (!done);
+        const char * sx = sb + ((kt*4*XB) & 15);
+        const char * sy = sb + C::BM*XS;
+        compute_block<C, 0>(sx, sy, wm0, wn0, acc);
+        compute_block<C, 1>(sx, sy, wm0, wn0, acc);
+        compute_block<C, 2>(sx, sy, wm0, wn0, acc);
+        compute_block<C, 3>(sx, sy, wm0, wn0, acc);
+        __syncthreads();  // every warp has read the stage before it is filled again
+        if (threadIdx.x == 0 && kt + 2 < nk) {
+            tma_issue(sb, bar, &map, p, row0, col0, kt + 2);
+        }
+    }
+
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int mt = 0; mt < C::MT; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < C::NTL; ++nt) {
+            float * d = p.dst + (int64_t) (col0 + wn0 + nt*8 + 2*(lane & 3))*p.stride_col_dst + row0 + wm0 + mt*16 + (lane >> 2);
+            d[0]                    = acc[mt][nt][0];
+            d[8]                    = acc[mt][nt][2];
+            d[p.stride_col_dst]     = acc[mt][nt][1];
+            d[p.stride_col_dst + 8] = acc[mt][nt][3];
+        }
+    }
+#else
+    (void) p; (void) map;
+#endif
+}
+#endif // MMQP_TMA
 
 // Estimated time of a product with config C on nsm SMs, in 128 x 128 x 128 tile-steps of the 128 x 128 config:
 // waves x the tile's work / the config's relative throughput per SM (rel, RTX 5090 microbench).
