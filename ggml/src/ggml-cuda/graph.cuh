@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // CUDA graph capture and concurrent stream state, only needed by ggml-cuda.cu and fusion.cu
@@ -54,6 +56,7 @@ struct ggml_cuda_graph {
     bool warmup_complete = false;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
+    int64_t oom_time = 0; // when a capture of this graph last found no memory, 0: never
     struct node_properties {
         ggml_tensor node;
         void *   node_src_data_ptrs[GGML_MAX_SRC];
@@ -92,6 +95,15 @@ struct ggml_cuda_graph {
         }
     };
     stable_state stable;
+
+    // nodes of all executables this graph holds
+    size_t n_captured_nodes() const {
+        size_t n = instances.empty() ? 0 : node_props.size();
+        for (const stable_variant & v : stable.variants) {
+            n += v.node_props.size();
+        }
+        return n;
+    }
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
