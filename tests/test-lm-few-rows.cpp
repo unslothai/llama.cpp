@@ -5,6 +5,9 @@
 // buffer (the group needs that memory): they run on the CPU. The routed union of the group must not read their ids: they are freed after the first of these matmuls. It did, which aborted
 // with GGML_ASSERT(id >= 0 && id < n_expert) in sched_copy_experts_impl (RTX 5090, a prompt of 15488 tokens whose last piece had 123).
 // Checked on the mock GPU of test-moe-cache-loop-logits: no abort, and the logits are those of the prompt without groups, bit for bit
+// With "split": the graph of the group grows the compute buffers by more than LLAMA_MOE_LAYER_MAJOR_GROW_MIB and runs in halves, and the MoE cache serves
+// the few rows of layer 5. Each half runs after a reset of the scheduler, which forgot that their slot lookups belong on the device: on the CPU nothing loaded the
+// missing experts, and the matmuls read slots past the end of the cache
 #define main test_moe_cache_loop_logits_main
 #include "test-moe-cache-loop-logits.cpp"
 #undef main
@@ -118,7 +121,9 @@ static std::vector<float> run_prompt(llama_model * model, size_t cache, int n_re
     return res;
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    const bool split = argc > 1 && strcmp(argv[1], "split") == 0;
+    set_env("LLAMA_MOE_LAYER_MAJOR_GROW_MIB",   split ? "1" : "1024");
     set_env("GGML_SCHED_PREFETCH_MIN_BATCH",    "64");
     set_env("LLAMA_PROMPT_ONE_PASS_MIN",        "auto"); // short pieces join a group
     set_env("LLAMA_BATCH_CUTS_BALANCE",         "0");    // and stay short
@@ -157,7 +162,8 @@ int main() {
     gguf_context_ptr meta = make_deepseek41_meta();
     llama_model_ptr model(llama_model_init_from_user(meta.get(), fill_deterministic_tensor, nullptr, mp));
     GGML_ASSERT(model != nullptr);
-    const size_t cache = 40*3*512*8*sizeof(float); // 40 slots for 7 layers of 16 experts: the last layers move to the compute buffer
+    // 40 slots for 7 layers of 16 experts: the layers with few rows (5 and 6) move to the compute buffer; with 96 slots only layer 6 does
+    const size_t cache = (split ? 96 : 40)*3*512*8*sizeof(float);
 
     bool ok = true;
     // rows left in the ubatch before the short piece: 15, 8, 4 and none
@@ -166,10 +172,11 @@ int main() {
         const bool   borrowed = g_log.find(" to the compute buffer, ") != std::string::npos;
         g_log.clear();
         const std::vector<float> res = run_prompt(model.get(), cache, n_rest, true);
-        const bool grouped = g_log.find("decode_layer_major: 3 ubatches") != std::string::npos && g_log.find("(no staging slots)") != std::string::npos;
+        const bool grouped = g_log.find("decode_layer_major: 3 ubatches") != std::string::npos && g_log.find("(no staging slots)") != std::string::npos &&
+            (g_log.find("): split at ") != std::string::npos) == split;
         const bool same    = ref.size() == res.size() && memcmp(ref.data(), res.data(), ref.size()*sizeof(float)) == 0;
         printf("test-lm-few-rows: a piece of %d tokens before a cut, %d rows left in the ubatch before it: %s, logits %s\n", n_rest, std::max(0, N_WINDOW - n_rest),
-            !borrowed ? "NO LAYER IN THE COMPUTE BUFFER" : grouped ? "one group" : "NOT ONE GROUP", same ? "identical" : "DIFFER");
+            !borrowed ? "NO LAYER IN THE COMPUTE BUFFER" : !grouped ? "NOT THE GROUP OF THIS TEST" : split ? "a split group" : "one group", same ? "identical" : "DIFFER");
         ok = ok && borrowed && grouped && same;
     }
     if (!ok && getenv("LLAMA_TEST_VERBOSE")) {
