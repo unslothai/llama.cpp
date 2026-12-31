@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-slot-sched.h"
 
 #include "common.h"
@@ -8,6 +10,7 @@
 #include "server-host-ram.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -1188,14 +1191,60 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
     return res;
 }
 
-server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const {
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+bool server_slot_sched::is_pass_task(const server_task & task) {
+    return task.type == SERVER_TASK_TYPE_COMPLETION && !task.is_parent() && !task.is_child() && task.tokens.n_media() == 0;
+}
+
+int32_t server_slot_sched::n_pass_max(const server_task & task, int32_t n_ctx) const {
+    if (task.params.n_predict > 0 && task.params.n_predict + (int64_t) task.tokens.size() < n_ctx) {
+        return 0;
+    }
+    return pass_paused > 1 ? pass_paused : 1024;
+}
+
+bool server_slot_sched::can_pass_paused(const std::vector<server_slot_info> & slots, const server_task & task, uint64_t n_release, int32_t n_ctx) const {
+    if (pass_paused == 0 || !is_pass_task(task)) {
+        return false;
+    }
+
+    // the tokens that each request can write until the new one ends
+    const int32_t n_max = n_pass_max(task, n_ctx);
+    const int64_t n_gen = (n_max > 0 ? n_max : task.params.n_predict) + 1;
+    const int64_t n_new = (int64_t) task.tokens.size() + n_gen;
+
+    int     id_oldest = INT_MAX; // paused task
+    int64_t n_running = 0;
+
+    for (const auto & slot : slots) {
+        if (slot.is_paused) {
+            if (can_resume(slots, slot.id, n_release, n_ctx) || slot.n_preempt_tokens + n_gen + n_new > n_ctx) {
+                return false;
+            }
+            id_oldest = std::min(id_oldest, slot.task->id);
+        } else if (slot.is_processing) {
+            n_running += slot.prompt->n_tokens() + n_gen;
+        }
+    }
+
+    // a running request that is newer than a paused one has passed it
+    return n_running + n_new <= n_ctx && std::none_of(slots.begin(), slots.end(), [&](const server_slot_info & slot) {
+        return slot.is_processing && !slot.is_paused && slot.task->id > id_oldest;
+    });
+}
+// SPDX-SnippetEnd
+
+server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache, uint64_t n_release, int32_t n_ctx) const {
     const server_slot_info * ret = nullptr;
 
     bool update_cache = false;
 
     // a new request would take the cells that a paused request needs to resume, so it waits
     for (const auto & slot : slots) {
-        if (slot.is_paused) {
+        if (slot.is_paused && !can_pass_paused(slots, task, n_release, n_ctx)) {
             return {};
         }
     }
@@ -1488,6 +1537,14 @@ bool server_slot_sched::can_resume(const std::vector<server_slot_info> & slots, 
     int64_t n_others = 0;
 
     for (const auto & other : slots) {
+        // the older one goes on first, this one would only be paused again
+        if (pass_paused > 0 && other.is_paused && other.prompt->n_tokens() == 0 && other.task->id < slot->task->id) {
+            return false;
+        }
+        // a newer request that has passed this one is paused when the cache is full, so it is not in the way
+        if (pass_paused > 0 && !other.is_paused && other.is_processing && other.task->id > slot->task->id) {
+            continue;
+        }
         if (other.id != slot->id && can_release_cells(other)) {
             n_others += (other.is_paused ? other.n_preempt_tokens : other.prompt->n_tokens()) + 1;
         }

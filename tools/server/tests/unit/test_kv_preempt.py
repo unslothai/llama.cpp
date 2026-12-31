@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import threading
 import time
 import pytest
@@ -271,3 +273,84 @@ def test_kv_preempt_tells_a_streaming_client():
             if line == ": preempted":
                 after = next(x for x in lines[i + 1:] if x != ": preempt-keepalive")
                 assert after == ": resumed"
+
+
+# SPDX-SnippetBegin
+# Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+@pytest.mark.parametrize("passes", [False, True])
+def test_a_short_request_may_pass_a_paused_one(monkeypatch, passes):
+    global server
+    monkeypatch.setenv("LLAMA_SERVER_PASS_PAUSED", "1" if passes else "0")
+    server.n_ctx = 512
+    server.n_slots = 4
+    server.server_slots = True
+    server.start()
+    done = {}
+
+    def ask(name, n_predict, prompt="Once upon a time there was a little"):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt, "n_predict": n_predict, "ignore_eos": True, "temperature": 0.0, "cache_prompt": False,
+        })
+        done[name] = (time.time(), res.status_code, res.body.get("tokens_predicted"))
+
+    writers = [threading.Thread(target=ask, args=(f"writer {i}", 440)) for i in range(2)]
+    for t in writers:
+        t.start()
+    while not any(s["is_processing"] and s.get("n_prompt_tokens") == 0 and s["next_token"][0]["n_decoded"] > 0
+                  for s in server.make_request("GET", "/slots").body):
+        assert any(t.is_alive() for t in writers)
+    ask("short", 4)
+    # too long to fit next to the paused request, it waits as before
+    ask("long", 300)
+    for t in writers:
+        t.join()
+    assert all(code == 200 for _, code, _ in done.values())
+    assert [done[k][2] for k in ("writer 0", "writer 1", "short", "long")] == [440, 440, 4, 300]
+    first_writer = min(done["writer 0"][0], done["writer 1"][0])
+    assert (done["short"][0] < first_writer) == passes
+    assert done["long"][0] > first_writer
+
+
+# a client that sends the whole context as the limit may pass too. When its reply gets long, the older requests still come first
+# SPDX-SnippetEnd
+def test_a_request_without_a_real_limit_passes_but_ends_last(monkeypatch):
+    global server
+    monkeypatch.setenv("LLAMA_SERVER_PASS_PAUSED", "32")
+    server.n_ctx = 512
+    server.n_slots = 4
+    server.server_slots = True
+    server.start()
+    done = {}
+
+    def ask(name, n_predict):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "Once upon a time there was a little", "n_predict": n_predict, "ignore_eos": True, "temperature": 0.0, "cache_prompt": False,
+        })
+        done[name] = (time.time(), res.status_code, res.body.get("tokens_predicted"))
+
+    def busy():
+        return [s for s in server.make_request("GET", "/slots").body if s["is_processing"] and s["next_token"][0]["n_decoded"] > 0]
+
+    writers = [threading.Thread(target=ask, args=(f"writer {i}", 440)) for i in range(2)]
+    for t in writers:
+        t.start()
+    while not any(s.get("n_prompt_tokens") == 0 for s in busy()):
+        assert any(t.is_alive() for t in writers)
+    newest = threading.Thread(target=ask, args=("newest", 512))
+    newest.start()
+    # it runs before any of the older ones has ended
+    while len(busy()) < 3:
+        assert not done
+    # and waits behind them after the 32 tokens that were counted for it
+    most = 0
+    while not done:
+        most = max([most, *(s["next_token"][0]["n_decoded"] for s in busy() if s["params"]["n_predict"] == 512)])
+    assert most in (32, 33)
+    for t in [*writers, newest]:
+        t.join()
+    assert all(code == 200 for _, code, _ in done.values())
+    assert [done[f"writer {i}"][2] for i in range(2)] == [440, 440]
+    assert done["newest"][2] > 440
+    assert done["newest"][0] > max(done["writer 0"][0], done["writer 1"][0])
