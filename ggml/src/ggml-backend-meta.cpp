@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-backend.h"
@@ -1803,6 +1805,19 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
     GGML_ASSERT(ggml_is_contiguous(tensor) || split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+
+    if (split_state.axis >= GGML_BACKEND_SPLIT_AXIS_0 && split_state.axis <= GGML_BACKEND_SPLIT_AXIS_2 && size > 0) {
+        // the devices hold parts of each row (slice): a range that begins or ends inside of one is cut out of the whole rows
+        const size_t stride = tensor->nb[split_state.axis + 1];
+        const size_t beg    = offset/stride*stride;
+        const size_t end    = (offset + size + stride - 1)/stride*stride;
+        if (beg != offset || end != offset + size) {
+            std::vector<uint8_t> rows(end - beg);
+            ggml_backend_meta_buffer_get_tensor(buffer, tensor, rows.data(), beg, rows.size());
+            memcpy(data, rows.data() + (offset - beg), size);
+            return;
+        }
+    }
 
     if (split_state.n_segments != 1 || split_state.nr[0] != 1) {
         GGML_ASSERT(split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS);

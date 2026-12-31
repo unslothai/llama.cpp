@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -3020,6 +3022,9 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            if (prompt_cache->idle_save) {
+                SRV_INF("%s", "idle save: whole buffers count against --cache-ram, states that are split over devices are read in whole rows (LLAMA_SERVER_IDLE_SAVE)\n");
+            }
 
             if (!params_base.cache_disk_path.empty()) {
                 const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
@@ -4682,7 +4687,7 @@ private:
                 std::vector<uint8_t> data_spec;
                 if (size_tgt == 0 || (ctx_dft && size_dft == 0) || server_host_ram_missing(size_tgt + size_dft) > 0 ||
                         !slot.prompt_save_spec(data_spec) ||
-                        !prompt_cache->make_idle_room(slot.prompt, size_tgt + size_dft + data_spec.size())) {
+                        !prompt_cache->make_idle_room(slot.prompt, server_prompt_data::size_of(size_tgt, size_dft, data_spec.size()))) {
                     slot.t_idle_saved = slot.t_last_used;
                     continue;
                 }

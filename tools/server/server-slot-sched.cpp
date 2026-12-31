@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-slot-sched.h"
 
 #include "common.h"
@@ -698,6 +700,13 @@ int server_prompt_cache::get_idle_save() {
     return res;
 }
 
+size_t server_prompt_data::size_of(size_t size_main, size_t size_drft, size_t size_spec) {
+    if (server_prompt_cache::get_idle_save()) {
+        return common_state_buffer_size(size_main) + common_state_buffer_size(size_drft) + size_spec;
+    }
+    return size_main + size_drft + size_spec;
+}
+
 // whether b is the beginning of a, or all of it
 static bool server_prompt_contains(const server_prompt & a, const server_prompt & b) {
     return a.tokens.get_common_prefix(b.tokens) == b.tokens.size() && are_lora_equal(a.lora, b.lora);
@@ -710,7 +719,7 @@ void server_prompt_cache::forget(const server_prompt & prompt) {
 bool server_prompt_cache::make_idle_room(const server_prompt & prompt, size_t state_size) {
     size_t need = state_size;
     for (const auto & ckpt : prompt.checkpoints) {
-        need += ckpt->size();
+        need += server_prompt_data::size_of(ckpt->data_tgt.size(), ckpt->data_dft.size(), ckpt->data_spec.size());
     }
     size_t n_tok = prompt.n_tokens();
     for (const auto & state : states) {
@@ -744,12 +753,12 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     if (ready) {
         data_spec = std::move(ready->spec);
     }
-    const size_t state_size = state_size_tgt + state_size_dft + data_spec.size();
+    const size_t state_size = server_prompt_data::size_of(state_size_tgt, state_size_dft, data_spec.size());
 
     // calculate checkpoints size to see if it will fit with the prompt
     size_t checkpoints_size = 0;
     for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += ckpt->size();
+        checkpoints_size += server_prompt_data::size_of(ckpt->data_tgt.size(), ckpt->data_dft.size(), ckpt->data_spec.size());
     }
 
     // LLAMA_SERVER_CACHE_CKPT_TRIM: a hybrid/recurrent slot keeps one checkpoint per turn (tens of MiB each), so its
@@ -760,7 +769,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     size_t n_ckpt_drop = 0;
     if (ckpt_trim && limit_size > 0 && state_size <= limit_size) {
         for (auto it = prompt.checkpoints.begin(); it != prompt.checkpoints.end() && state_size + checkpoints_size > limit_size; ++it) {
-            checkpoints_size -= (*it)->size();
+            checkpoints_size -= server_prompt_data::size_of((*it)->data_tgt.size(), (*it)->data_dft.size(), (*it)->data_spec.size());
             n_ckpt_drop++;
         }
         if (n_ckpt_drop > 0) {

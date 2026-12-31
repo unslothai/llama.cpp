@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // Various helper functions and utilities
 
 #pragma once
@@ -1446,7 +1448,11 @@ void   common_state_free(void * ptr, size_t size);
 // keep: only until what is kept and the new buffers for `sizes` are at most this many bytes, oldest first, but none that serves one of `sizes`
 size_t common_state_trim(size_t keep = 0, const std::vector<size_t> & sizes = {});
 // how much freed memory is kept for reuse (default: 1 GiB, at most 1/32 of the RAM). LLAMA_STATE_POOL_MIB wins
-void common_state_set_limit(size_t limit);
+// exact: a kept buffer serves only states that would get a new one of its size, so that common_state_buffer_size() is what a state holds.
+// Without it a buffer up to twice as large as the state is taken
+void common_state_set_limit(size_t limit, bool exact = false);
+// the memory that a state of this size takes with an exact limit
+size_t common_state_buffer_size(size_t size);
 // Makes buffers of these sizes ready while there is nothing else to do, so that the next states are copied into memory that has its pages.
 // limit: at most this many bytes of kept buffers. One call does a few ms of it; false: all are there, or the limit allows no more.
 bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit);

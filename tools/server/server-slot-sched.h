@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "server-common.h"
@@ -100,8 +102,10 @@ struct server_prompt_data {
     // Extra per-sequence state for RAM restores, such as the last MTP hidden row.
     std::vector<uint8_t> spec;
 
+    // of the state, with LLAMA_SERVER_IDLE_SAVE of the buffers that hold it: they count against --cache-ram
+    static size_t size_of(size_t size_main, size_t size_drft, size_t size_spec);
     size_t size() const {
-        return main.size() + drft.size() + spec.size();
+        return size_of(main.size(), drft.size(), spec.size());
     }
 };
 
@@ -128,7 +132,7 @@ struct server_prompt_cache_state {
         size_t res = data.size();
 
         for (const auto & ckpt : prompt.checkpoints) {
-            res += ckpt->size();
+            res += server_prompt_data::size_of(ckpt->data_tgt.size(), ckpt->data_dft.size(), ckpt->data_spec.size());
         }
 
         return res;
@@ -228,7 +232,7 @@ struct server_prompt_cache {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
         if (idle_save && limit_size > 0) {
-            common_state_set_limit(limit_size); // together with the states, see n_free()
+            common_state_set_limit(limit_size, /*exact*/ true); // together with the states, see n_free()
         }
     }
 
