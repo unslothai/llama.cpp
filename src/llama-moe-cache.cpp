@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-ingraph.h"
 #include "llama-moe-prompt-cpu.h"
@@ -5929,7 +5931,32 @@ struct llama_moe_cache::impl {
             return;
         }
         const int32_t n_fit  = (int32_t) std::clamp<int64_t>((int64_t) (size/slot_bytes) - n_zero - 1, 0, (int64_t) n_layers*n_expert);
-        const int32_t n_move = std::min<int32_t>(n_layers - n_keep, (int32_t) std::lround((double) n_layers*n_fit/(gs.n_slots + n_fit)));
+        int32_t n_move = std::min<int32_t>(n_layers - n_keep, (int32_t) std::lround((double) n_layers*n_fit/(gs.n_slots + n_fit)));
+
+        // the large ubatches run the final layer only for their outputs, so the last layers cost them the least
+        std::vector<int32_t> order;
+        for (auto it = gs.layers.rbegin(); it != gs.layers.rend(); ++it) {
+            if (*it < n_layer_main) {
+                order.push_back(*it);
+            }
+        }
+        // the large ubatches upload every used expert of a moved layer at each visit, so the layers with the fewest visits move first
+        static const int by_visits = [] {
+            const char * env = getenv("LLAMA_MOE_BORROW_VISITS");
+            return env != nullptr ? atoi(env) : 0;
+        }();
+        if (by_visits > 0) {
+            std::vector<int32_t> n_visits(layers.size(), 0);
+            for (const layer & l : layers) {
+                if (l.phys_il >= 0) {
+                    n_visits[l.phys_il]++;
+                }
+            }
+            std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return n_visits[a] < n_visits[b]; });
+            if (by_visits > 1) {
+                n_move = std::min<int32_t>(n_move, (int32_t) std::count_if(order.begin(), order.end(), [&](int32_t il) { return n_visits[il] == n_visits[order[0]]; }));
+            }
+        }
         // with fewer slots, the small ubatches that the source serves would run the moved layers from the host experts
         const int32_t n_min  = (int32_t) std::max<int64_t>(n_expert_used, std::min<int64_t>({ (int64_t) borrow_n_tokens*n_expert_used, n_expert, gs.n_slots }));
         if (n_fit < n_min || n_move < 1) {
@@ -5950,11 +5977,15 @@ struct llama_moe_cache::impl {
         gb.ref        = gs.ref;
         gb.scale_rows = gs.scale_rows;
         gb.n_slots    = n_slots;
-        // the large ubatches run the final layer only for their outputs, so the last layers cost them the least
-        for (auto it = gs.layers.rbegin(); it != gs.layers.rend() && (int32_t) gb.layers.size() < n_move; ++it) {
-            if (*it < n_layer_main) {
-                gb.layers.insert(gb.layers.begin(), *it);
+        order.resize(std::min<size_t>(order.size(), (size_t) n_move));
+        std::sort(order.begin(), order.end());
+        gb.layers = std::move(order);
+        if (by_visits > 0) {
+            std::string names;
+            for (int32_t il : gb.layers) {
+                names += (names.empty() ? "" : ", ") + std::to_string(il);
             }
+            LLAMA_LOG_INFO("%s: %s: moving the layers with the fewest visits (LLAMA_MOE_BORROW_VISITS=%d): %s\n", __func__, name, by_visits, names.c_str());
         }
         gs.layers.erase(std::remove_if(gs.layers.begin(), gs.layers.end(), [&](int32_t il) {
             return std::find(gb.layers.begin(), gb.layers.end(), il) != gb.layers.end();
