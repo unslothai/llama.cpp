@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-fusion.h"
 
 #include "ggml-metal-common.h"
@@ -1009,7 +1011,7 @@ static bool ggml_metal_fusion_check_gdn_delta_step(
     return true;
 }
 
-// MUL + SIN + SQR + MUL + ADD (snake activation)
+// MUL + SIN + SQR + MUL|DIV + ADD (snake activation)
 static bool ggml_metal_fusion_check_snake(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -1036,6 +1038,11 @@ static bool ggml_metal_fusion_check_snake(
     // mul1 reads sqr and inv_b in either operand order
     const ggml_tensor * inv_b = (mul1->src[0] == sqr) ? mul1->src[1] : mul1->src[0];
 
+    // x + sin(a*x)^2 / b
+    if (mul1->op == GGML_OP_DIV && mul1->src[0] != sqr) {
+        return false;
+    }
+
     // closure check: the trailing add reads the same x as the leading mul
     const ggml_tensor * x_in_add = (add->src[0] == mul1) ? add->src[1] : add->src[0];
 
@@ -1048,8 +1055,9 @@ static bool ggml_metal_fusion_check_snake(
         (sqr->type  == x->type)       && (mul1->type     == x->type) &&
         (add->type  == x->type);
 
-    // a / inv_b collapse to [1, C, 1, 1], x and add stay 2D
-    const bool shape_ok = ggml_are_same_shape(a, inv_b) && a->ne[0] == 1 && a->ne[1] == x->ne[1];
+    // a / inv_b collapse to [1, C, 1, 1] for x = [T, C] or to [C, 1, 1, 1] for x = [C, T], x and add stay 2D
+    const bool shape_ok = ggml_are_same_shape(a, inv_b) &&
+        ((a->ne[0] == 1 && a->ne[1] == x->ne[1]) || (a->ne[0] == x->ne[0] && a->ne[1] == 1));
     const bool dim_ok =
         (x->ne[2]     == 1) && (x->ne[3]     == 1) &&
         (add->ne[2]   == 1) && (add->ne[3]   == 1) &&
@@ -1553,7 +1561,8 @@ static const std::vector<ggml_op> ops_add_4 = { GGML_OP_ADD, GGML_OP_ADD, GGML_O
 static const std::vector<ggml_op> ops_add_5 = { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_add_6 = { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_add_7 = { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD };
-static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_OP_SQR, GGML_OP_MUL, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_snake     = { GGML_OP_MUL, GGML_OP_SIN, GGML_OP_SQR, GGML_OP_MUL, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_snake_div = { GGML_OP_MUL, GGML_OP_SIN, GGML_OP_SQR, GGML_OP_DIV, GGML_OP_ADD };
 
 static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
 
@@ -1625,7 +1634,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_6, {}, false, ggml_metal_fusion_check_add_chain },
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_7, {}, false, ggml_metal_fusion_check_add_chain },
 
-    { GGML_METAL_FUSION_SNAKE, ops_snake, {}, false, ggml_metal_fusion_check_snake },
+    { GGML_METAL_FUSION_SNAKE, ops_snake,     {}, false, ggml_metal_fusion_check_snake },
+    { GGML_METAL_FUSION_SNAKE, ops_snake_div, {}, false, ggml_metal_fusion_check_snake },
 
     { GGML_METAL_FUSION_GDN_CACHE, ops_gdn_cache, {}, true, ggml_metal_fusion_check_gdn_cache },
 

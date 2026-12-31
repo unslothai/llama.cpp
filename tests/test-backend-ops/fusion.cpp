@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -1897,6 +1899,8 @@ struct test_vk_shexp_gate_add : public test_case {
 struct test_snake_fuse : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;   // [T, C, D2, D3]
+    const bool channels_first;         // x is [C, T]
+    const bool div;                    // sin(a*x)^2 / b instead of sin(a*x)^2 * inv_b
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1917,28 +1921,29 @@ struct test_snake_fuse : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR2(type, ne);
+        return VARS_TO_STR4(type, ne, channels_first, div);
     }
 
     test_snake_fuse(ggml_type type = GGML_TYPE_F32,
-            std::array<int64_t, 4> ne = {256, 192, 1, 1})
-        : type(type), ne(ne) {}
+            std::array<int64_t, 4> ne = {256, 192, 1, 1},
+            bool channels_first = false, bool div = false)
+        : type(type), ne(ne), channels_first(channels_first), div(div) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_4d(ctx, type, ne[0], ne[1], ne[2], ne[3]);
         ggml_set_name(x, "x");
 
-        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, ne[1]);
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels_first ? ne[0] : 1, channels_first ? 1 : ne[1]);
         ggml_set_name(a, "a");
 
-        ggml_tensor * inv_b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, ne[1]);
+        ggml_tensor * inv_b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels_first ? ne[0] : 1, channels_first ? 1 : ne[1]);
         ggml_set_name(inv_b, "inv_b");
 
         // exact 5-op chain that BigVGAN / Vocos frontends emit
         ggml_tensor * ax     = ggml_mul(ctx, x, a);
         ggml_tensor * sin_ax = ggml_sin(ctx, ax);
         ggml_tensor * sin_sq = ggml_sqr(ctx, sin_ax);
-        ggml_tensor * scaled = ggml_mul(ctx, sin_sq, inv_b);
+        ggml_tensor * scaled = div ? ggml_div(ctx, sin_sq, inv_b) : ggml_mul(ctx, sin_sq, inv_b);
         ggml_tensor * out    = ggml_add(ctx, x, scaled);
         ggml_set_name(out, "out");
 
@@ -1951,6 +1956,8 @@ struct test_snake_fuse : public test_case {
             const std::string name = ggml_get_name(t);
             if (name == "x") {
                 init_tensor_uniform(t, -3.14159f, 3.14159f);
+            } else if (div && name == "inv_b") {
+                init_tensor_uniform(t, 0.5f, 1.5f);
             } else {
                 init_tensor_uniform(t);
             }
@@ -7377,6 +7384,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_snake_fuse(type, { 128,  16, 1, 1}));   // power-of-two
         test_cases.emplace_back(new test_snake_fuse(type, { 256, 192, 1, 1}));   // BigVGAN-ish
         test_cases.emplace_back(new test_snake_fuse(type, {   3, 65537, 1, 1}));
+        for (bool div : { false, true }) {
+            test_cases.emplace_back(new test_snake_fuse(type, { 33,  32, 1, 1}, false, div));
+            test_cases.emplace_back(new test_snake_fuse(type, {  7,   5, 1, 1}, true,  div));
+            test_cases.emplace_back(new test_snake_fuse(type, { 96, 999, 1, 1}, true,  div)); // audio codec, channels first
+            test_cases.emplace_back(new test_snake_fuse(type, { 96,   1, 1, 1}, true,  div));
+            test_cases.emplace_back(new test_snake_fuse(type, { 32,  32, 1, 1}, true,  div));
+        }
         // higher-rank shapes: matcher must reject fusion, fallback to naive chain
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 1}));   // ne[2] > 1
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 1, 2}));   // ne[3] > 1
@@ -8736,6 +8750,8 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 
     // SNAKE activation fusion at BigVGAN scale (T=7680 = 24 kHz x 320 ms, C=192)
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32,  {7680, 192, 1, 1}));
+    test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32,  {245760, 128, 1, 1}));
+    test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32,  {96, 409600, 1, 1}, true, true));
     test_cases.emplace_back(new test_vk_shexp_gate_add(2048, 1, false));
     test_cases.emplace_back(new test_vk_shexp_gate_add(2048, 3, false));
     test_cases.emplace_back(new test_vk_shexp_gate_add(2048, 5, false));
