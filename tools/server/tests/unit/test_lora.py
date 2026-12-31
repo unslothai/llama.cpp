@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import pytest
 from utils import *
 
@@ -120,6 +122,26 @@ def test_lora_global_change_clears_slot_cache():
     res = complete()
     assert res["timings"]["cache_n"] == 0
     assert res["content"] == expected_one
+
+
+def test_refused_task_leaves_no_cells_behind():
+    # a task with another adapter clears the chat of its slot and is refused then: the cells of that chat are free for another slot
+    global server
+    server.n_slots = 2
+    server.n_ctx = 256
+    server.kv_unified = True
+    server.cache_ram = 0
+    server.start()
+
+    def complete(id_slot: int, prompt, scale: float):
+        return server.make_request("POST", "/completion", data={
+            "id_slot": id_slot, "prompt": prompt, "n_predict": 1, "lora": [{"id": 0, "scale": scale}],
+        })
+
+    assert complete(0, [100 + i for i in range(200)], 1.0).status_code == 200
+    assert complete(0, [100, 101, 10**8], 0.0).status_code == 400
+    res = complete(1, [500 + i for i in range(150)], 1.0)
+    assert res.status_code == 200, res.body
 
 
 def test_lora_prompt_cache():

@@ -3523,6 +3523,31 @@ private:
         return true;
     }
 
+    // a picture or a sound that is longer than a batch: idle slots give the cells for all of it before its first part is read,
+    // see can_reread_media()
+    void make_media_room(const mtmd_input_chunk * chunk) {
+        const int32_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
+        if (!server_media_make_room() || !params_base.kv_unified || n_tokens <= (int32_t) llama_n_batch(ctx_tgt)) {
+            return;
+        }
+        while (true) {
+            const int32_t n_used = preempt_kv_cells(nullptr);
+            if (n_used < 0 || (int64_t) n_used + n_tokens <= (int64_t) llama_n_ctx(ctx_tgt) || !try_clear_idle_slots()) {
+                return;
+            }
+            SRV_WRN("purged an idle slot for a media chunk of %d tokens\n", n_tokens);
+        }
+    }
+
+    // whether a picture or a sound that begins at pos_media can be read again after an error. If a part of it was read, only a cache that keeps
+    // everything can go back: a sliding window has given up cells from before pos_media, a recurrent state and the drafter have moved on
+    bool can_reread_media(const server_slot & slot, llama_pos pos_media) const {
+        if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) < pos_media) {
+            return true;
+        }
+        return ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && llama_model_n_swa(model_tgt) == 0 && !slot.spec;
+    }
+
     // return true if at least one slot has been cleared
     // TODO: improve logic
     //       - smarter decision which slot to clear (LRU or longest prompt?)
@@ -3586,7 +3611,7 @@ private:
             // if lora has changed, check to see if the cache should be cleared
             if (lora_should_clear_cache(slot.prompt.lora, task_loras)) {
                 SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.prompt.lora.size(), task_loras.size());
-                slot.prompt.clear();
+                slot.prompt_clear(); // its cells too: the task can still be refused below, and an idle slot without tokens is never purged
             } else {
                 SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
             }
@@ -9087,13 +9112,15 @@ private:
                         if (server_media_own_lora()) {
                             common_set_adapter_lora(ctx_tgt, slot.lora);
                         }
+                        make_media_room(input_tokens.find_chunk(cur_token_idx).get());
                         while (true) {
                             queue_tasks.yield_to_queue([&]() {
                                 res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
                             });
                             // no free cells: an idle slot gives its own, as for a text batch. The chunk stays encoded, and what a first batch of
-                            // it has written goes; a recurrent state that has read a part of the chunk cannot go back, that stays an error
-                            if (res != 1 || !server_media_make_room() || !slot.mem.try_seq_rm(slot.id, pos_media, -1) || !try_clear_idle_slots()) {
+                            // it has written goes, where the memory can go back
+                            if (res != 1 || !server_media_make_room() || !can_reread_media(slot, pos_media) ||
+                                    !slot.mem.try_seq_rm(slot.id, pos_media, -1) || !try_clear_idle_slots()) {
                                 break;
                             }
                             SLT_WRN(slot, "no free space in the KV cache for the media chunk at %d, trying again after purging an idle slot\n", (int) cur_token_idx);
