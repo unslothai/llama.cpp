@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -1085,6 +1087,10 @@ struct llama_model {
 
     // the rows of the lazily read table that tokens[n_prev, n_tokens) select, empty if the model does not support the lookahead
     virtual std::vector<int32_t> lookahead_rows(const llama_token * tokens, size_t n_tokens, size_t n_prev) const;
+
+    // llama_rows_ahead: floats per row id of per_layer_tok_embd, 0 if the model does not support it, and the row ids of tokens[n_prev, n_tokens)
+    virtual int64_t rows_ahead_width() const { return 0; }
+    virtual std::vector<int32_t> rows_ahead_ids(const llama_token * /*tokens*/, size_t /*n_tokens*/, size_t /*n_prev*/) const { return {}; }
 
     // see llama_model_lazy_bytes
     size_t lazy_bytes = 0;

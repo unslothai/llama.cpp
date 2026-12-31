@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-ingraph.h"
 #include "llama-moe-prompt-cpu.h"
@@ -4205,7 +4207,8 @@ struct llama_moe_cache::impl {
         if (llama_moe_host_pool::active()) {
             return true; // the experts of the host are computed by the workers of the pool, not by the threads of the context
         }
-        return host_threads(cparams, n_tokens) + 2 <= (int32_t) std::thread::hardware_concurrency();
+        static const int32_t n_cpu = (int32_t) std::thread::hardware_concurrency(); // reads files on Linux
+        return host_threads(cparams, n_tokens) + 2 <= n_cpu;
     }
 
     // the CPU part of layer il for the tokens of selected: the chain that build gives for the experts of the host, copied once

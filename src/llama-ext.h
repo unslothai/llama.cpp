@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // this is a staging header for new llama.cpp API
@@ -187,6 +189,10 @@ LLAMA_API size_t llama_model_lookahead_n_tokens(const struct llama_model * model
 // start reading the rows of tokens[n_prev, n_tokens), the next tokens of sequence seq_id from position pos on, does not wait
 // the n_prev tokens before them (at most 2 are used) select rows too, LLAMA_TOKEN_NULL = an image token
 LLAMA_API void llama_model_lookahead(const struct llama_model * model, llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, size_t n_tokens, size_t n_prev);
+
+// LLAMA_ROWS_AHEAD: the prompt tokens that follow the batch of the next decode, from position pos on, so that the first ubatch of the batch
+// after it finds its rows too. A hint for one decode: other tokens than these cost time only
+LLAMA_API void llama_set_next_tokens(struct llama_context * ctx, llama_pos pos, const llama_token * tokens, size_t n_tokens);
 
 // LLAMA_LAZY_READ_ONCE: read the whole lazily read table once in the background if the RAM has room for it, does not wait
 // call it when everything else is allocated. Does nothing if it is off, or if the model has no such table

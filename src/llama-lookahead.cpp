@@ -1,12 +1,16 @@
 #include "llama-lookahead.h"
 
+#include "llama-batch.h"
 #include "llama-ext.h"
+#include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "llama-model.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 
 #ifdef __linux__
 #include <sys/mman.h>
@@ -228,5 +232,298 @@ llama_row_lookahead::~llama_row_lookahead() {
         thread.join();
         LLAMA_LOG_INFO("%s: %zu rows of '%s' read ahead (%zu dropped), %zu prompt tokens found theirs in memory, %zu did not\n", __func__,
                 n_pushed, tensor->name, n_dropped, n_covered, n_missed);
+    }
+}
+
+//
+// llama_rows_ahead
+//
+
+bool llama_rows_ahead::enabled() {
+    static const bool on = []() {
+        const char * e = getenv("LLAMA_ROWS_AHEAD");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+std::unique_ptr<llama_rows_ahead> llama_rows_ahead::create(const llama_model & model, ggml_backend_t backend, uint32_t n_ubatch) {
+    const llama_token token = 0;
+    const int64_t n_width = model.rows_ahead_width();
+    ggml_backend_dev_t dev = backend ? ggml_backend_get_device(backend) : nullptr;
+    auto * buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+    if (n_width == 0 || buft == nullptr || n_ubatch < n_min || !llm_graph_host_rows_supported(model.per_layer_tok_embd)) {
+        return nullptr;
+    }
+    std::unique_ptr<llama_rows_ahead> res(new llama_rows_ahead(model, backend));
+    res->n_ubatch  = n_ubatch;
+    size_t size = 0;
+    if (llm_graph_host_rows_supported(model.tok_embd)) {
+        res->tabs[TOK] = { model.tok_embd, model.tok_embd->ne[0], 0 };
+        size = GGML_PAD(n_ubatch*model.tok_embd->ne[0]*sizeof(float), 4096);
+    }
+    res->tabs[PLE] = { model.per_layer_tok_embd, n_width, size };
+    size += n_ubatch*model.rows_ahead_ids(&token, 1, 0).size()*n_width*sizeof(float);
+    res->slot_size = size;
+    if (res->slot_free(1) == nullptr) {
+        LLAMA_LOG_WARN("%s: no pinned memory or no events for the rows of '%s'\n", __func__, model.per_layer_tok_embd->name);
+        return nullptr;
+    }
+    LLAMA_LOG_INFO("%s: the rows of %s'%s' are gathered ahead of the ubatches, %.2f MiB of pinned memory for each (LLAMA_ROWS_AHEAD)\n", __func__,
+            res->tabs[TOK].t ? "the token embeddings and of " : "", model.per_layer_tok_embd->name, size/1048576.0);
+    return res;
+}
+
+llama_rows_ahead::slot * llama_rows_ahead::slot_free(size_t n_max) {
+    slot * res = nullptr;
+    for (auto & s : slots) {
+        // rows that were gathered for a later ubatch stay unless nothing else is left; one whose copy is done first
+        if (std::find(used.begin(), used.end(), s.get()) != used.end()) {
+            continue;
+        }
+        auto rank = [](const slot & x) { return x.pos >= 0 ? 2 : (int) x.ev_on; };
+        if (res == nullptr || rank(*s) < rank(*res)) {
+            res = s.get();
+        }
+    }
+    if ((res == nullptr || res->pos >= 0) && slots.size() < n_max) {
+        auto * dev = ggml_backend_get_device(backend);
+        auto s = std::make_unique<slot>();
+        s->buf.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev), slot_size));
+        s->ev.reset(ggml_backend_event_new(dev));
+        if (s->buf && s->ev) {
+            slots.push_back(std::move(s));
+            return slots.back().get();
+        }
+    }
+    if (res != nullptr) {
+        wait(*res);
+    }
+    return res;
+}
+
+llama_rows_ahead::~llama_rows_ahead() {
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        stop = true;
+    }
+    cv.notify_all();
+    if (thread.joinable()) {
+        thread.join();
+        LLAMA_LOG_INFO("%s: %zu ubatches found their rows, %zu gathered them late, %zu x %.2f MiB of pinned memory\n", __func__,
+                n_hit, n_miss, slots.size(), slot_size/1048576.0);
+    }
+}
+
+void llama_rows_ahead::batch(const llama_token * tokens, const llama_pos * pos, size_t n) {
+    b_tokens.assign(tokens, tokens + n);
+    b_pos.assign(pos, pos + n);
+}
+
+void llama_rows_ahead::batch_add(const llama_token * tokens, llama_pos pos, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        b_tokens.push_back(tokens[i]);
+        b_pos.push_back(pos + (llama_pos) i);
+    }
+}
+
+void llama_rows_ahead::wait(slot & s) {
+    std::unique_lock<std::mutex> lock(mutex);
+    cv.wait(lock, [&] { return !s.busy; });
+}
+
+llama_rows_ahead::slot * llama_rows_ahead::acquire(const llama_ubatch & ubatch) {
+    if (ubatch.n_tokens < n_min || ubatch.n_tokens > n_ubatch || ubatch.n_seqs_unq != 1 || !ubatch.token || ubatch.is_mixed()) {
+        return nullptr;
+    }
+    for (auto * s : used) {
+        if (s->pos_used == ubatch.pos[0]) {
+            return s; // another part of the same ubatch
+        }
+    }
+    slot * res = nullptr;
+    for (auto & s : slots) {
+        if (s->pos == ubatch.pos[0] && s->n >= ubatch.n_tokens && std::find(used.begin(), used.end(), s.get()) == used.end()) {
+            res = s.get();
+        }
+    }
+    if (res == nullptr) {
+        // not foreseen, the rows are gathered in finish
+        res = slot_free(slots.size() + 1);
+        if (res == nullptr) {
+            return nullptr;
+        }
+        for (auto & ids : res->ids) {
+            ids.clear();
+        }
+    }
+    res->pos      = -1; // the rows are used once
+    res->pos_used = ubatch.pos[0];
+    used.push_back(res);
+    return res;
+}
+
+ggml_tensor * llama_rows_ahead::input(ggml_context * ctx, const slot * s, part p, const ggml_tensor * tab, int64_t n_embd, int64_t n_tokens) const {
+    const table & tb = tabs[p];
+    if (s == nullptr || tb.t == nullptr || tb.t != tab || n_embd % tb.n_width != 0) {
+        return nullptr;
+    }
+    ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+    ggml_set_input(t);
+    auto * buf = s->buf.get();
+    GGML_ASSERT(ggml_backend_tensor_alloc(buf, t, (char *) ggml_backend_buffer_get_base(buf) + tb.offs) == GGML_STATUS_SUCCESS);
+    return t;
+}
+
+void llama_rows_ahead::gather(slot & s, part p, int n_threads) {
+    const ggml_tensor * tab     = tabs[p].t;
+    const int64_t       n_width = tabs[p].n_width;
+    if (tab == nullptr) {
+        return;
+    }
+    if (s.ev_on) {
+        ggml_backend_event_synchronize(s.ev.get()); // an earlier graph may still copy the old rows
+        s.ev_on = false;
+    }
+    const bool    paired = tab->ne[0] == 2*n_width; // two rows of n_width in each stored row
+    const auto &  ids    = s.ids[p];
+    float *       dst    = (float *) ((char *) ggml_backend_buffer_get_base(s.buf.get()) + tabs[p].offs);
+    if (model.can_prefetch.count(tab)) {
+        std::vector<int32_t> stored(ids);
+        if (paired) {
+            for (auto & id : stored) {
+                id >>= 1;
+            }
+        }
+        llama_prefetch_rows(tab, stored.data(), stored.size());
+    }
+    const ggml_to_float_t to_float = tab->type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(tab->type)->to_float;
+    auto part = [&](size_t i0, size_t i1) {
+        std::vector<float> row(tab->ne[0]);
+        for (size_t i = i0; i < i1; ++i) {
+            const int64_t r = paired ? ids[i] >> 1 : ids[i];
+            GGML_ASSERT(r >= 0 && r < tab->ne[1]);
+            const char * src = (const char *) tab->data + r*tab->nb[1];
+            if (to_float && !paired) {
+                to_float(src, dst + i*n_width, n_width);
+                continue;
+            }
+            const float * f = (const float *) src;
+            if (to_float) {
+                to_float(src, row.data(), tab->ne[0]);
+                f = row.data();
+            }
+            memcpy(dst + i*n_width, f + (paired ? (ids[i] & 1)*n_width : 0), n_width*sizeof(float));
+        }
+    };
+    std::vector<std::thread> workers;
+    const size_t per = (ids.size() + n_threads - 1)/n_threads;
+    for (int t = 1; t < n_threads; ++t) {
+        workers.emplace_back(part, std::min(ids.size(), t*per), std::min(ids.size(), (t + 1)*per));
+    }
+    part(0, std::min(ids.size(), per));
+    for (auto & w : workers) {
+        w.join();
+    }
+}
+
+void llama_rows_ahead::finish(slot * s, part p, const std::vector<int32_t> & ids) {
+    wait(*s);
+    auto & have = s->ids[p];
+    if (have.size() >= ids.size() && std::equal(ids.begin(), ids.end(), have.begin())) {
+        n_hit += p == PLE;
+    } else {
+        n_miss += p == PLE;
+        have = ids;
+        gather(*s, p, (int) std::min<size_t>(8, 1 + ids.size()*tabs[p].n_width/(1u << 18)));
+    }
+    check(*s, p, ids.size());
+}
+
+// LLAMA_ROWS_AHEAD=2, a test: the slot against the rows as GET_ROWS makes them
+void llama_rows_ahead::check(const slot & s, part p, size_t n) {
+    static const bool on = atoi(getenv("LLAMA_ROWS_AHEAD")) == 2;
+    if (!on) {
+        return;
+    }
+    const ggml_tensor * tab     = tabs[p].t;
+    const int64_t       n_width = tabs[p].n_width;
+    const auto &        ids     = s.ids[p];
+    const bool paired = tab->ne[0] == 2*n_width;
+    std::vector<int32_t> stored(ids.begin(), ids.begin() + n);
+    for (auto & id : stored) {
+        id >>= paired;
+    }
+    std::vector<float> rows(n*tab->ne[0]);
+    llm_graph_host_get_rows(tab, stored.data(), n, rows.data());
+    const float * have = (const float *) ((const char *) ggml_backend_buffer_get_base(s.buf.get()) + tabs[p].offs);
+    size_t n_zero = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const float * r = rows.data() + i*tab->ne[0] + (paired ? (ids[i] & 1)*n_width : 0);
+        GGML_ASSERT(memcmp(have + i*n_width, r, n_width*sizeof(float)) == 0);
+        n_zero += std::all_of(r, r + n_width, [](float v) { return v == 0.0f; });
+    }
+    LLAMA_LOG_INFO("%s: %zu rows of '%s' are right, %zu of them zero\n", __func__, n, tab->name, n_zero);
+}
+
+void llama_rows_ahead::next(const llama_ubatch & ubatch, size_t n_ahead) {
+    if (used.empty() || b_tokens.empty()) {
+        return;
+    }
+    size_t beg = std::upper_bound(b_pos.begin(), b_pos.end(), ubatch.pos[ubatch.n_tokens - 1]) - b_pos.begin();
+    // what was gathered and not used was for another prompt
+    for (auto & s : slots) {
+        if (std::find(used.begin(), used.end(), s.get()) == used.end()) {
+            wait(*s);
+            s->pos = -1;
+        }
+    }
+    const size_t n_slots = used.size() + n_ahead;
+    for (size_t k = 0; k < n_ahead; ++k) {
+        const size_t n = std::min<size_t>(n_ubatch, b_pos.size() - beg);
+        slot * s = n < n_min || beg < n_prev ? nullptr : slot_free(n_slots);
+        if (s == nullptr || s->pos >= 0) {
+            return;
+        }
+        s->pos = b_pos[beg];
+        s->n   = n;
+        s->tokens.assign(b_tokens.begin() + beg - n_prev, b_tokens.begin() + beg + n);
+        beg += n;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            s->busy = true;
+            work.push_back(s);
+            if (!thread.joinable()) {
+                thread = std::thread([this] { run(); });
+            }
+        }
+        cv.notify_all();
+    }
+}
+
+void llama_rows_ahead::queued() {
+    for (auto * s : used) {
+        ggml_backend_event_record(s->ev.get(), backend);
+        s->ev_on = true;
+    }
+}
+
+void llama_rows_ahead::run() {
+    std::unique_lock<std::mutex> lock(mutex);
+    while (true) {
+        cv.wait(lock, [this] { return stop || !work.empty(); });
+        if (stop) {
+            return;
+        }
+        slot * s = work.front();
+        work.pop_front();
+        lock.unlock();
+        s->ids[TOK].assign(s->tokens.begin() + n_prev, s->tokens.end());
+        s->ids[PLE] = model.rows_ahead_ids(s->tokens.data(), s->tokens.size(), n_prev);
+        gather(*s, PLE, 1);
+        gather(*s, TOK, 1);
+        lock.lock();
+        s->busy = false;
+        cv.notify_all();
     }
 }
