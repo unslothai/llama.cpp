@@ -26,6 +26,24 @@ static inline bool llama_kv_lend_grow_first(uint64_t end, uint32_t room, uint64_
     return end + room > n_phys;
 }
 
+// LLAMA_KV_LEND_COMPUTE_STEPS=N (default 0: off): the device compute buffers that the budget keeps next to a KV of n_cells cells grow with
+// it, plus N MiB. Without it the first growth takes the buffers of the full context from the MoE cache: a chat of 45K of 172K tokens
+// left 680 MiB of the card unused. They were measured at n_init and at n_logical; at both ends the result is what it was before.
+static inline size_t llama_kv_lend_compute_mib(const char * env) {
+    return env == nullptr ? 0 : (size_t) std::min(std::max(0, atoi(env)), 65536) << 20;
+}
+
+static inline size_t llama_kv_lend_compute_at(size_t c_init, size_t c_max, uint64_t n_init, uint64_t n_logical, uint64_t n_cells, size_t extra) {
+    if (n_cells <= n_init) {
+        return c_init;
+    }
+    if (extra == 0 || n_cells >= n_logical || c_max <= c_init) {
+        return c_max;
+    }
+    const double part = (double) (n_cells - n_init)/(double) (n_logical - n_init);
+    return std::min(c_max, c_init + (size_t) ((double) (c_max - c_init)*part) + extra);
+}
+
 // The full cache just left zero free after a shrink. Only skip a duplicate allocation
 // if releasing that same cache still left less than half the 256 MiB margin beside it.
 // Use the ordinary first retry, including its rounding. Never change the recovery target.

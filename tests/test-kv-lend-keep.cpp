@@ -1333,6 +1333,75 @@ static void test_late_logits(llama_model * model, llama_model * assistant, size_
 }
 #endif
 
+#ifndef KV_LEND_R15
+// LLAMA_KV_LEND_COMPUTE_STEPS: larger compute buffers at the full context than at the start (the other tests here have less than 16 MiB between
+// them, so nothing of them is lent). In between the MoE cache must hold more experts with the switch than without it, at the end the same number.
+// The logits stay bit-identical, no growth fails, and little free memory that is enough without the switch is enough with it
+static void test_compute_steps(const char * name, llama_model * model, size_t cache) {
+    g_lookup = LOOKUP_HOST;
+    setenv("LLAMA_MOE_CACHE_DEVICE", "0", 1);
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 8192;
+    cp.n_batch         = 512;
+    cp.n_ubatch        = 512;
+    cp.n_threads       = 2;
+    cp.n_threads_batch = 2;
+    cp.kv_unified      = true;
+    cp.swa_full        = false;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+    // MiB of the MoE cache after each growth
+    auto after = [](const outcome & o) {
+        std::vector<double> res;
+        for (size_t p = o.log.find("KV lend: growth "); p != std::string::npos; p = o.log.find("KV lend: growth ", p + 1)) {
+            const size_t q = o.log.find("MoE cache ", p);
+            double a = 0.0, b = 0.0;
+            if (q != std::string::npos && q < o.log.find('\n', p) && sscanf(o.log.c_str() + q, "MoE cache %lf -> %lf", &a, &b) == 2) {
+                res.push_back(b);
+            }
+        }
+        return res;
+    };
+    unsetenv("LLAMA_KV_LEND_COMPUTE_STEPS");
+    const outcome ref = run(model, cp, 0, nullptr, false);
+    for (const bool keep : { false, true }) {
+        unsetenv("LLAMA_KV_LEND_COMPUTE_STEPS");
+        const outcome off = run(model, cp, cache, "256", keep);
+        const std::vector<double> c_off = after(off);
+        size_t slack = SIZE_MAX;
+        for (size_t n = (size_t) 256 << 10; keep && slack == SIZE_MAX; n *= 2) { // little free memory: as little as is enough without the switch
+            const outcome o = run(model, cp, cache, "256", keep, n);
+            if (o.ok && o.n_failed == 0) {
+                slack = n;
+            }
+        }
+        expect(off.log.find(" 0.00 MiB more lent to the MoE cache") == std::string::npos, "compute steps: compute buffers are lent");
+        {
+            setenv("LLAMA_KV_LEND_COMPUTE_STEPS", "1", 1);
+            const outcome on    = run(model, cp, cache, "256", keep);
+            const outcome tight = keep ? run(model, cp, cache, "256", keep, slack) : on;
+            const std::vector<double> c_on = after(on);
+            printf("%s, 1 MiB, keep %d: growths %zu (kept %zu, failed %zu), %zu logits differ, misses %llu -> %llu, %.2f -> %.2f MiB in use; with %.2f MiB free: failed %zu, %zu logits differ\n",
+                name, keep, on.n_grow, on.n_kept, on.n_failed, n_diff(ref, on), off.misses, on.misses, off.used/1048576.0, on.used/1048576.0,
+                keep ? slack/1048576.0 : 0.0, tight.n_failed, n_diff(ref, tight));
+            size_t n_more = 0;
+            for (size_t i = 0; i < std::min(c_on.size(), c_off.size()); ++i) {
+                printf("  after growth %zu: MoE cache %.2f -> %.2f MiB\n", i + 1, c_off[i], c_on[i]);
+                expect(c_on[i] >= c_off[i], "compute steps: never a smaller cache");
+                n_more += c_on[i] > c_off[i] + 1.0;
+            }
+            expect(n_diff(ref, off) == 0 && n_diff(ref, on) == 0 && n_diff(ref, tight) == 0, "compute steps: the logits differ");
+            expect(on.n_bad == 0 && tight.n_bad == 0, "compute steps: a slot does not hold its expert");
+            expect(on.ok && tight.ok && on.n_failed == 0 && tight.n_failed == 0, "compute steps: a growth failed");
+            expect(c_on.size() == c_off.size() && c_on.size() >= 3 && n_more >= 1, "compute steps: more experts between the start and the full context");
+            expect(!c_on.empty() && c_on.size() == c_off.size() && c_on.back() <= c_off.back() + 0.01, "compute steps: the same cache at the full context");
+            expect(on.used <= off.used + 1024*1024, "compute steps: no more device memory at the full context");
+        }
+    }
+    unsetenv("LLAMA_KV_LEND_COMPUTE_STEPS");
+}
+#endif
+
 #ifndef TEST_MOCK_CARD_ONLY // test-mmproj-visit takes the mock GPU from here
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -1421,7 +1490,7 @@ int main(int argc, char ** argv) {
         test_model(arch.c_str(), model.get(), cache, LOOKUP_DEVICE);
     } else {
         const size_t expert = (64*192 + 96*64)*sizeof(float);
-        const char * only = getenv("LLAMA_TEST_ONLY"); // gemma4, scales, inkling, kept, or idle, logits (alone: LLAMA_MOE_PROMPT_LEND, LLAMA_LOGITS_TOPK are read once)
+        const char * only = getenv("LLAMA_TEST_ONLY"); // gemma4, scales, inkling, kept, or idle, logits, compute (alone: LLAMA_MOE_PROMPT_LEND, LLAMA_LOGITS_TOPK are read once)
 #ifndef KV_LEND_R15
         if (only != nullptr && strcmp(only, "logits") == 0) {
             setenv("LLAMA_LOGITS_TOPK", "1", 1); // the mock is not a CUDA device
@@ -1444,6 +1513,14 @@ int main(int argc, char ** argv) {
                     test_late_logits(model.get(), assistant.get(), 40*expert, keep);
                 }
             }
+        }
+        if (only != nullptr && strcmp(only, "compute") == 0) {
+            ggml_context_ptr stubs;
+            const uint32_t n_ff = 2048; // 1.5 MiB per expert
+            gguf_context_ptr meta = make_inkling2_loop_scaled_meta(stubs, 16, n_ff);
+            llama_model_ptr model(llama_model_init_from_user(meta.get(), fill_deterministic_tensor, nullptr, mp));
+            GGML_ASSERT(model != nullptr);
+            test_compute_steps("inkling2_loop", model.get(), 24*(size_t) (64*2*n_ff + n_ff*64)*sizeof(float));
         }
         if (only != nullptr && strcmp(only, "idle") == 0) {
             setenv("LLAMA_MOE_PROMPT_LEND", "1", 1);

@@ -186,6 +186,9 @@ if (GGML_CPU AND NOT GGML_BACKEND_DL AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test
     # its own process, because LLAMA_LOGITS_TOPK is read once: logits rows on the device when a growth frees the compute buffers
     llama_test(test-kv-lend-keep NAME test-kv-lend-keep-logits)
     set_tests_properties(test-kv-lend-keep-logits PROPERTIES ENVIRONMENT "LLAMA_TEST_ONLY=logits")
+    # its own process: compute buffers that a lent KV keeps free in steps (LLAMA_KV_LEND_COMPUTE_STEPS)
+    llama_test(test-kv-lend-keep NAME test-kv-lend-keep-compute)
+    set_tests_properties(test-kv-lend-keep-compute PROPERTIES ENVIRONMENT "LLAMA_TEST_ONLY=compute")
     # the graphs of small ubatches with the MoE cache: kept, and with LLAMA_GRAPH_SMALL_CACHE_MOE=0 (read once) built each time
     llama_test(test-kv-lend-keep NAME test-moe-cache-kept-graphs)
     set_tests_properties(test-moe-cache-kept-graphs PROPERTIES ENVIRONMENT "LLAMA_TEST_ONLY=kept;LLAMA_GRAPH_SMALL_CACHE_MOE=1")

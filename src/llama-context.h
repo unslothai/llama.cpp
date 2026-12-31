@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -473,6 +475,7 @@ private:
     bool     kv_lend_shrink(uint32_t n_new, uint32_t need);
     uint32_t kv_lend_step(uint64_t need) const;
     size_t   kv_lend_cache_size(uint32_t n_cells, size_t kv_bytes) const;
+    size_t   kv_lend_compute_at(uint32_t n_cells) const;
     void     kv_lend_note_buffers();
     void     kv_lend_release_compute();
     bool     kv_lend_compute_back(size_t need);
