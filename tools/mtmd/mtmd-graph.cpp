@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "mtmd-graph.h"
 #include "models/models.h"
 
@@ -893,6 +895,10 @@ std::unique_ptr<mtmd_graph> mtmd_get_graph_builder(mtmd_subcontext * ctx, const 
         case PROJECTOR_TYPE_DEEPSEEK41V:
             {
                 builder = std::make_unique<mtmd_graph_deepseek4v>(ctx, img);
+            } break;
+        case PROJECTOR_TYPE_KIMIK3:
+            {
+                builder = std::make_unique<mtmd_graph_kimik3>(ctx, img);
             } break;
         case PROJECTOR_TYPE_COGVLM:
             {
