@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "speculative.h"
 
 #include "common.h"
@@ -20,6 +22,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <new>
 #include <random>
 #include <cinttypes>
 
@@ -3702,6 +3705,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
     // shared across all sequences
     common_ngram_mod mod;
+    const bool sampled_chain;
 
     // enable trace logging if LLAMA_TRACE is set
     const bool verbose;
@@ -3715,6 +3719,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         // consecutive accept rounds with low acceptance fraction (< 0.5)
         int n_low = 0;
+
+        std::unique_ptr<common_ngram_mod> local;
+        bool skip_lookup = false;
     };
 
     std::vector<seq_info> sinfos;
@@ -3725,6 +3732,8 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_MOD, n_seq, params.ngram_mod.n_max)
         , params(params.ngram_mod)
         , mod(params.ngram_mod.n_match, 4*1024*1024)
+        , sampled_chain(params.draft.probabilistic &&
+                        std::any_of(params.types.begin(), params.types.end(), common_speculative_is_model_draft))
         , verbose(std::getenv("LLAMA_TRACE") != nullptr) {
         static_assert(sizeof(llama_token) == sizeof(common_ngram_mod::entry_t));
 
@@ -3745,9 +3754,18 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         auto & sinfo = sinfos[seq_id];
 
+        sinfo.skip_lookup = false;
+        if (sinfo.local) {
+            sinfo.local.reset();
+            sinfo.n_low = 0;
+        }
         sinfo.i_last = 0;
         sinfo.n_draft_last = 0;
 
+        index_prompt(mod, sinfo, prompt);
+    }
+
+    static void index_prompt(common_ngram_mod & mod, seq_info & sinfo, const llama_tokens & prompt) {
         const size_t n = mod.get_n();
         if (prompt.size() < n) {
             return;
@@ -3781,16 +3799,41 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         sinfo.n_draft_last = 0;
 
         const size_t cur_len = prompt.size();
-        if (cur_len < mod.get_n()) {
+        if (sinfo.skip_lookup || cur_len < mod.get_n()) {
             return;
         }
 
         const size_t n = mod.get_n();
 
+        // An inherited match switches rejection sampling to target-only draws.
+        // The request seed is first available here. Use the same hash and size
+        // as a cold server, including for copies within this request.
+        static const bool isolate_seeded = [] {
+            const char * env = std::getenv("LLAMA_SPEC_SEEDED_NGRAM");
+            return env == nullptr || std::strcmp(env, "0") != 0;
+        }();
+        if (isolate_seeded && sampled_chain && dparams.result_q && dparams.seed != LLAMA_DEFAULT_SEED && !sinfo.local) {
+            try {
+                sinfo.local = std::make_unique<common_ngram_mod>(n, mod.size());
+            } catch (const std::bad_alloc &) {
+                // A lookup miss lets the model drafter run. Never consult the shared
+                // table or retry the allocation on every token of this request.
+                sinfo.skip_lookup = true;
+                SPC_WRN("seq %d: no room for private ngram-mod table, skipping lookup for this request\n", seq_id);
+                return;
+            }
+            index_prompt(*sinfo.local, sinfo, prompt);
+            sinfo.n_low = 0;
+        }
+        auto & table = sinfo.local ? *sinfo.local : mod;
+
         // add new ngrams in chunks
         if (sinfo.i_last + 32 < cur_len) {
             for (size_t i = sinfo.i_last; i < cur_len - n; ++i) {
-                mod.add(prompt.data() + i);
+                table.add(prompt.data() + i);
+                if (sinfo.local) {
+                    mod.add(prompt.data() + i); // for the requests without a seed
+                }
             }
 
             sinfo.i_last = cur_len - n;
@@ -3803,7 +3846,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         result[n - 1] = dparams.id_last;
 
         for (int i = 0; i < params.n_max; ++i) {
-            const llama_token token = mod.get(result.data() + i);
+            const llama_token token = table.get(result.data() + i);
             if (token == common_ngram_mod::EMPTY) {
                 if (i < params.n_min) {
                     result.clear();
@@ -3868,7 +3911,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
                         SPC_TRC("low acceptance streak (%d) - resetting ngram_mod\n", sinfo.n_low);
                     }
 
-                    mod.reset();
+                    (sinfo.local ? *sinfo.local : mod).reset();
                     sinfo.n_low = 0;
                     sinfo.i_last = 0;
                 }

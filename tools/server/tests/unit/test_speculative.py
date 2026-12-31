@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import pytest
 from utils import *
 
@@ -434,6 +436,60 @@ def test_mtp_cached_prompt_from_disk_drafts_alike_after_any_chat(tmp_path, monke
     b = chats("def fib(n):\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n", "b")
     assert all(x[1] > 0 for x in a)
     assert a == b
+
+
+# SPDX-SnippetBegin
+# Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+def ngram_mtp_server():
+    global server
+    server = ServerPreset.small_test()
+    server.spec_type = "ngram-mod,draft-mtp"
+    server.n_slots = 1
+    server.spec_ngram_mod_n_min = 4
+    server.spec_ngram_mod_n_max = 16
+    server.start()
+
+
+def seeded(prompt, n, seed):
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt, "n_predict": n, "temperature": 1.0, "seed": seed, "cache_prompt": False, "ignore_eos": True, "return_tokens": True,
+    })
+    assert res.status_code == 200
+    return res.body["tokens"], res.body["timings"]["draft_n"], res.body["timings"]["draft_n_accepted"]
+
+
+def test_ngram_mod_same_seed_same_reply(monkeypatch):
+    # the table of the n-gram drafter knows the first reply: a request with a fixed seed must not see it
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_SAMPLING", "probabilistic")
+    ngram_mtp_server()
+    for seed, topic in ((7, "Count to twenty."), (8, "Write a list of fruits."), (9, "What is a book?")):
+        prompt = f"<|im_start|>user\n{topic} Answer in short sentences, one after another, and number each of them please.<|im_end|>\n<|im_start|>assistant\n"
+        assert seeded(prompt, 96, seed) == seeded(prompt, 96, seed)
+
+
+def test_ngram_mod_learns_from_the_chat(monkeypatch):
+    # with a seed the table is made from the prompt of the request: it knows all earlier turns, as the shared one does
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_SAMPLING", "probabilistic")
+    first = "<|im_start|>user\nRepeat this: " + " ".join(f"{i} apples and {i + 1} pears" for i in range(1, 30)) + "<|im_end|>\n<|im_start|>assistant\n"
+
+    def chat(switch):
+        monkeypatch.setenv("LLAMA_SPEC_SEEDED_NGRAM", switch)
+        ngram_mtp_server()
+        try:
+            ids = server.make_request("POST", "/tokenize", data={"content": first, "add_special": True, "parse_special": True}).body["tokens"]
+            again = server.make_request("POST", "/tokenize", data={"content": "<|im_end|>\n<|im_start|>user\nOnce more.<|im_end|>\n<|im_start|>assistant\n", "parse_special": True}).body["tokens"]
+            out = [seeded(ids, 96, 5)]
+            ids = ids + out[0][0] + again
+            # the model writes the first reply again: a grammar would take the probabilities of the drafts away, so the start is given
+            out.append(seeded(ids + out[0][0][:40], 96, 5))
+        finally:
+            server.stop()
+        return out
+
+    assert chat("1") == chat("0")
+# SPDX-SnippetEnd
 
 
 @pytest.mark.parametrize("params", [{"temperature": 0.0}, {"temperature": 0.8, "mirostat": 2, "mirostat_tau": 1.0}], ids=["greedy", "mirostat"])
