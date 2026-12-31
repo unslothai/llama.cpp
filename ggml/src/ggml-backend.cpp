@@ -2311,7 +2311,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
         if (ggml_ext_active()) {
             // a split that these callbacks can cut runs node by node: a fused intermediate has no memory of its own
-            const bool allow_fusion = sched->n_copies == 1 && !sched->callback_eval && !sched->callback_copy;
+            const bool allow_fusion = sched->n_copies == 1 && !sched->callback_eval && !sched->callback_copy && !sched->callback_early_readback;
             split->ext_plan = ggml_ext_plan_create(sched->backends[split->backend_id], &split->graph, &opt_params, allow_fusion);
         }
     }
@@ -4777,7 +4777,8 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     int backend_index = ggml_backend_sched_backend_id(sched, backend);
     GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
-    size_t size = ggml_gallocr_get_buffer_size(sched->galloc, backend_index) + ggml_backend_sched_ext_size(sched, backend_index);
+    size_t size = ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
+    size += ggml_backend_sched_ext_size(sched, backend_index);
     if (sched->pf[backend_index].arena != NULL) {
         size += ggml_backend_buffer_get_size(sched->pf[backend_index].arena);
     }
