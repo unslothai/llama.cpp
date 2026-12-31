@@ -653,6 +653,27 @@ typedef struct {
 } ggml_metal_kargs_mul_mm_nax;
 
 typedef struct {
+    int32_t  K;      // low rank
+    int32_t  M;      // tokens
+    int32_t  N;      // n_embd
+    int32_t  n_hc;
+    int32_t  tiles_m;
+    int32_t  tiles_n;
+    int32_t  swz;
+    float    scale;
+    uint64_t nb_d1;
+} ggml_metal_kargs_hc_up_mix;
+
+typedef struct {
+    int32_t  ne0;
+    int32_t  n_silu;
+    float    scale;
+    float    bias;
+    uint64_t nb_s1;
+    uint64_t nb_d1;
+} ggml_metal_kargs_hc_lo;
+
+typedef struct {
     int32_t  ne00;
     int32_t  ne01;
     int32_t  ne02;

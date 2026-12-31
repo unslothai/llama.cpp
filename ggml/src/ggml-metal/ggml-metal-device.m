@@ -1353,6 +1353,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
 
                 // GGML_METAL_MM_NAX: the register-resident NAX kernels need the cooperative tensor layout of OS 26.2+
                 dev->props.has_nax = dev->props.has_tensor && dev->library && ggml_metal_library_has_function(dev->library, "kernel_nax_ok");
+                ggml_metal_hc_branch_set_nax(dev->props.has_nax);
 
                 if (dev->props.use_residency_sets) {
                     dev->rsets = ggml_metal_rsets_init(dev);
