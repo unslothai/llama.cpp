@@ -1,4 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "argsort.cuh"
+#include "cpy.cuh"
 #include "top-k.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
@@ -309,8 +312,7 @@ static void top_k_argsort_cuda(
         } else {
             argsort_f32_i32_cuda_bitonic(src, tmp, ncols, iter_nrows, GGML_SORT_ORDER_DESC, stream);
         }
-        CUDA_CHECK(cudaMemcpy2DAsync(dst, k * sizeof(int), tmp, ncols * sizeof(int), k * sizeof(int), iter_nrows,
-                                     cudaMemcpyDeviceToDevice, stream));
+        ggml_cuda_memcpy_2d_d2d(dst, k * sizeof(int), tmp, ncols * sizeof(int), k * sizeof(int), iter_nrows, stream);
 
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;
