@@ -562,6 +562,7 @@ struct ggml_compute_state {
     ggml_thread_t thrd;
     int  last_graph;
     bool pending;
+    uint16_t dispatch_count; // caller only, for graphs of width ith + 1
 #endif
     bool cpumask[GGML_MAX_N_THREADS];
     struct ggml_threadpool * threadpool;
@@ -4486,6 +4487,18 @@ static thread_ret_t ggml_graph_compute_secondary_thread(void* data) {
     return (thread_ret_t) 0;
 }
 
+static bool ggml_cpu_width_generations = true;
+
+// A parked worker can miss any number of narrower graphs. A single 16-bit
+// counter can then reproduce its last (generation, width) and strand the barrier.
+// Count each width separately: all workers needed at that width must have
+// joined its previous barrier, so even a wrapping increment is distinguishable.
+static inline int ggml_threadpool_next_graph(struct ggml_threadpool * tp, int n_threads) {
+    const int slot = ggml_cpu_width_generations ? n_threads - 1 : 0;
+    const uint32_t generation = ++tp->workers[slot].dispatch_count;
+    return (int) ((generation << GGML_THREADPOOL_N_THREADS_BITS) | (n_threads & GGML_THREADPOOL_N_THREADS_MASK));
+}
+
 // Start processing new graph
 static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int n_threads)
 {
@@ -4494,8 +4507,7 @@ static void ggml_graph_compute_kickoff(struct ggml_threadpool * threadpool, int 
     ggml_mutex_lock(&threadpool->mutex);
 
     // Update the number of active threads and the graph count
-    int n_graph = atomic_load_explicit(&threadpool->n_graph, memory_order_relaxed) >> GGML_THREADPOOL_N_THREADS_BITS;
-    n_graph = ((n_graph + 1) << GGML_THREADPOOL_N_THREADS_BITS) | (n_threads & GGML_THREADPOOL_N_THREADS_MASK);
+    const int n_graph = ggml_threadpool_next_graph(threadpool, n_threads);
 
     GGML_PRINT_DEBUG("compute-kickoff: n_threads %d n_graph %d\n", n_threads, n_graph);
 
@@ -4669,8 +4681,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
                 ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
             }
         }
-        int n_graph = atomic_load_explicit(&threadpool->n_graph, memory_order_relaxed) >> GGML_THREADPOOL_N_THREADS_BITS;
-        atomic_store_explicit(&threadpool->n_graph, ((n_graph + 1) << GGML_THREADPOOL_N_THREADS_BITS) | 1, memory_order_seq_cst);
+        const int n_graph = ggml_threadpool_next_graph(threadpool, 1);
+        atomic_store_explicit(&threadpool->n_graph, n_graph, memory_order_seq_cst);
     } else {
         ggml_graph_compute_kickoff(threadpool, n_threads);
     }
@@ -5176,6 +5188,12 @@ void ggml_cpu_init(void) {
         ggml_init_riscv_arch_features();
 #endif
 
+#ifndef GGML_USE_OPENMP
+        {
+            const char * env = getenv("GGML_CPU_WIDTH_GENERATIONS");
+            ggml_cpu_width_generations = !env || strcmp(env, "0") != 0;
+        }
+#endif
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
