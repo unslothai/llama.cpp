@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -92,6 +94,118 @@ static bool run_tensor_n_case(
 
     return true;
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// counts the refused pins of the CUDA backend
+static size_t n_refused = 0;
+static void log_refused(ggml_log_level level, const char * text, void * /*user_data*/) {
+    if (strstr(text, "failed to register") && strstr(text, "pinned memory")) {
+        n_refused++;
+    } else if (level != GGML_LOG_LEVEL_DEBUG) {
+        fputs(text, stderr);
+    }
+}
+
+// batches in CPU memory that is smaller, equal and larger than what a backend pins at a time (CUDA: main sets 1 MiB)
+static bool test_tensor_n_pieces(ggml_backend_dev_t dev) {
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    typedef bool (*register_t)(void *, size_t);
+    typedef void (*unregister_t)(void *);
+    auto pin   = (register_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer");
+    auto unpin = (unregister_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_buffer");
+
+    const size_t MiB = 1024*1024;
+    std::vector<std::vector<size_t>> cases = {
+        { MiB/4, MiB/4 },             // smaller than a piece
+        { MiB/2, MiB/2 },             // exactly one piece
+        { MiB/2, MiB/2, 4 },          // four bytes more
+        { 3*MiB/2, 5*MiB/2, MiB/4 },  // large reads that end in the middle of a piece
+        {},                           // many small reads and a large one
+    };
+    for (size_t i = 0; i < 600; i++) {
+        cases.back().push_back(i == 300 ? MiB : 4096 + 4*(i % 7));
+    }
+
+    for (const auto & sizes : cases) {
+        ggml_init_params params = { ggml_tensor_overhead()*(sizes.size() + 1), nullptr, true };
+        ggml_context_ptr ctx(ggml_init(params));
+        std::vector<size_t> ne;
+        for (size_t size : sizes) {
+            ne.push_back(size/sizeof(float));
+        }
+        std::vector<ggml_tensor *> tensors;
+        ggml_backend_buffer_ptr buf = alloc_tensors(ctx.get(), buft, ne, tensors);
+        if (!buf) {
+            return false;
+        }
+        size_t total = 0;
+        // a hole that no copy touches, behind the first piece of a large batch
+        const size_t page_size = 4096;
+        const size_t i_hole    = sizes.size() == 3 && sizes[0] > MiB ? 1 : sizes.size() == 600 ? 300 : 0;
+        size_t hole = 0;
+        std::vector<size_t> offsets(sizes.size(), 0), data_offsets;
+        for (size_t i = 0; i < sizes.size(); i++) {
+            if (i_hole && i == i_hole) {
+                hole   = total;
+                total += 3*page_size;
+            }
+            data_offsets.push_back(total);
+            total += sizes[i];
+        }
+        std::vector<uint8_t> input(total);
+        for (size_t i = 0; i < total; i++) {
+            input[i] = (uint8_t) (i*31 + i/4096 + i/MiB);
+        }
+        // the second time a page in the hole is pinned already, so that the second piece cannot be pinned
+        for (int fail = 0; fail < (pin && unpin && i_hole ? 2 : 1); fail++) {
+            std::vector<uint8_t> in = input;
+            std::vector<uint8_t> out(total, 0);
+            if (i_hole) {
+                memcpy(out.data() + hole, input.data() + hole, 3*page_size);
+            }
+            for (int set = 1; set >= 0; set--) {
+                std::vector<uint8_t> & host = set ? in : out;
+                void * page = (void *) align_up((size_t) host.data() + hole + page_size, page_size);
+                const bool is_pinned = fail && pin(page, page_size);
+                if (fail && !is_pinned) {
+                    printf("  %s: not tested, the page in the hole cannot be pinned\n", set ? "set" : "get");
+                }
+                n_refused = 0;
+                if (set) {
+                    ggml_backend_buffer_clear(buf.get(), 0);
+                    ggml_backend_tensor_set_n(tensors.data(), host.data(), offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+                } else {
+                    ggml_backend_tensor_get_n(tensors.data(), host.data(), offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+                }
+                if (is_pinned) {
+                    unpin(page);
+                    printf("  %s: %zu refused pins\n", set ? "set" : "get", n_refused);
+                    if (strncmp(ggml_backend_dev_name(dev), "CUDA", 4) == 0 && n_refused == 0) {
+                        printf("the pin of the second piece was not refused\n");
+                        return false;
+                    }
+                }
+            }
+            if (out != input) {
+                return false;
+            }
+            // one by one, not through the batched copy
+            for (size_t i = 0; i < tensors.size(); i++) {
+                std::vector<uint8_t> one(sizes[i]);
+                ggml_backend_tensor_get(tensors[i], one.data(), 0, sizes[i]);
+                if (memcmp(one.data(), input.data() + data_offsets[i], sizes[i]) != 0) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+// SPDX-SnippetEnd
 
 // verify batched tensor set/get on a single buffer type
 static bool test_tensor_n(ggml_backend_buffer_type_t buft) {
@@ -919,7 +1033,15 @@ static bool test_async_copy(ggml_backend_dev_t dev) {
 }
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("GGML_CUDA_BATCH_COPY_PIN_MIB", "1");
+    _putenv_s("GGML_CUDA_REGISTER_HOST", "1");
+#else
+    setenv("GGML_CUDA_BATCH_COPY_PIN_MIB", "1", 0);
+    setenv("GGML_CUDA_REGISTER_HOST", "1", 0);
+#endif
     ggml_backend_load_all();
+    ggml_log_set(log_refused, nullptr);
 
     // run the unified test set on each backend buffer type
     const size_t n_devs = ggml_backend_dev_count();
@@ -930,7 +1052,7 @@ int main() {
         const char * name = ggml_backend_dev_name(dev);
         ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
 
-        const bool ok = test_buft(buft) && test_async_copy(dev);
+        const bool ok = test_buft(buft) && test_async_copy(dev) && test_tensor_n_pieces(dev);
         printf("%s %s\n", name, ok ? "PASSED" : "FAILED");
         if (ok) {
             n_ok++;
