@@ -9,6 +9,7 @@
 //   - a MoE cache that a failed growth left small gets its size back at the start of a request, once there is memory again, not before and
 //     not inside a reply (LLAMA_KV_LEND_CACHE_RETRY=0, the control: it stays small until the next growth);
 //   - the logits are bit-identical in every case.
+int test_moe_cache_loop_logits_main();
 #define main test_moe_cache_loop_logits_main
 #include "test-moe-cache-loop-logits.cpp"
 #undef main

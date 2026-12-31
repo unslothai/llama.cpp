@@ -6,10 +6,12 @@
 // Three controls must change the logits: a wrong byte in the buffer (so the products read it), a missing wait for the upload,
 // a missing wait for the last read of the buffer. Without free memory for the buffer nothing may be staged.
 // The switches are read once, so each run is a process of its own
+int test_moe_cache_loop_logits_main();
 #define main test_moe_cache_loop_logits_main
 #include "test-moe-cache-loop-logits.cpp"
 #undef main
 #ifdef TEST_MOE_PROMPT_CHAIN_MAIN // included by another test
+int TEST_MOE_PROMPT_CHAIN_MAIN(int argc, char ** argv);
 #define main TEST_MOE_PROMPT_CHAIN_MAIN
 #endif
 

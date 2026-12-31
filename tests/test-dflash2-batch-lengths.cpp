@@ -98,7 +98,7 @@ struct chats {
     common_speculative * spec;
     llama_context      * ctx_dft;
     llama_tokens         prompt = llama_tokens(16, 5);
-    llama_tokens         drafts[2];
+    llama_tokens         drafts[2] = {};
 
     // one drafting round of the chats in use, the way the server runs it: the rows of the block leave the K/V cache afterwards
     void draft(bool a, bool b) {

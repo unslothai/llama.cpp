@@ -25,7 +25,7 @@ struct mock_device {
     int64_t slot;
     int64_t target;
     int64_t cap = INT64_MAX; // ceiling reported back, as on a unified-memory device
-    std::vector<int64_t> tried;
+    std::vector<int64_t> tried = {};
 
     int64_t operator()(int64_t cache, int64_t & cache_cap) {
         tried.push_back(cache);

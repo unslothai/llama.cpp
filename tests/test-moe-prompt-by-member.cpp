@@ -3,6 +3,7 @@
 // test-moe-cache-loop-logits. The logits must be those of the usual order bit for bit, the compute buffers must grow less, and every expert tensor
 // must still be uploaded ahead (a copy that two splits read keeps its staging slot). Two models: gemma4 with two expert tensors per layer, qwen3moe with
 // three (gate, up, down), which runs by member only with staging slots for two layers. The switches are read once, so each order runs in its own process
+int test_moe_cache_loop_logits_main();
 #define main test_moe_cache_loop_logits_main
 #include "test-moe-cache-loop-logits.cpp"
 #undef main
