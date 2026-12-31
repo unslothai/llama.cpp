@@ -28,6 +28,18 @@
 #    define MMQP_TMA
 #endif
 
+// Not on Windows: the descriptor is a kernel argument on a 128-byte boundary (CUDA 13.3), which Microsoft's compiler refuses (C2719).
+#ifdef _MSC_VER
+#    undef MMQP_TMA
+#endif
+
+// The compiler refuses __grid_constant__ below compute_70. The package for older cards never runs the kernel that uses it.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#    define MMQP_GRID_CONSTANT
+#else
+#    define MMQP_GRID_CONSTANT __grid_constant__
+#endif
+
 namespace mmqp {
 
 static constexpr int XB = 34;   // bytes of a block_q8_0
@@ -330,7 +342,7 @@ static __device__ __forceinline__ void tma_issue(char * stage, const uint32_t ba
 }
 
 __launch_bounds__(cfg_128x128::NT, 1)
-static __global__ void mul_mat_q8_0_pipe_tma(const args p, const __grid_constant__ CUtensorMap map) {
+static __global__ void mul_mat_q8_0_pipe_tma(const args p, const MMQP_GRID_CONSTANT CUtensorMap map) {
 #if __CUDA_ARCH__ >= 900
     typedef cfg_128x128 C;
     static_assert(C::ST == 2, "two stages, one barrier each");
