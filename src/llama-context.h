@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -457,6 +459,9 @@ private:
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
+
+    struct prompt_up;
+    std::unique_ptr<prompt_up> up_dma;
 
     // state of sched_copy_experts, reset before each graph compute
     struct copy_experts_info {
