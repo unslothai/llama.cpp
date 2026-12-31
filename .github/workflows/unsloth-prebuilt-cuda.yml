@@ -356,6 +356,12 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # ptxas 12.8 miscompiles flash_attn_mask_* kernels for sm_75..sm_90 (P2R.B1 in SASS).
+      # Gate on it. legacy ships PTX only (no SASS), so it has nothing to check.
+      - name: Check flash_attn_mask SASS for the ptxas 12.8 P2R miscompile
+        if: ${{ matrix.line == 'cuda12' && matrix.klass != 'legacy' }}
+        run: python3 tooling/scripts/unsloth/check_cuda_sass.py src/build/bin/libggml-cuda.so
+
       - name: Package bundle
         env:
           PLATFORM: linux
