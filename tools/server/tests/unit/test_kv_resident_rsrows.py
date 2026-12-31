@@ -285,7 +285,10 @@ def test_rsrows_waiting_chat_gets_its_saved_prompt_back():
             second = ex.submit(turn, chat, 8).result()
             for r in runs:
                 assert len(r.result()["tokens"]) == 230
-        if "failed to load prompt from cache" not in _log()[n_log:]:
+        log = _log()[n_log:]
+        # a restore without a row fails after the cells of the whole chat were taken, and wiping them again blocks the server
+        assert "failed to restore state" not in log, "a chat was loaded although no recurrent state row was free"
+        if "the saved chat is loaded when the request starts" not in log:
             continue  # a row was free: the requests did not line up
         n_waited += 1
         assert second["timings"]["prompt_n"] < 60, "the whole chat was read again"
