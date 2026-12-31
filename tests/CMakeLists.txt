@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -586,6 +588,7 @@ llama_build_and_test(test-moe-expert-block.cpp)
 # small kernels of a Qwen4 step on RDNA3 / RDNA4 (GGML_HIP_STEP_FUSE), prints hashes to compare
 llama_build(test-hip-step.cpp LINK ggml)
 llama_build(test-hip-mul-mat.cpp LINK ggml)
+llama_build_and_test(test-staged-copy.cpp LINK ggml)
 llama_build_and_test(test-moe-cache-loop-share.cpp)
 llama_build_and_test(test-lm-loop-groups.cpp)
 llama_build_and_test(test-moe-cache-loop-logits.cpp)
