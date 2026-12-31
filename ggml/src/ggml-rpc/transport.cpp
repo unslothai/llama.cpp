@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "transport.h"
 #include "log.h"
 
@@ -44,6 +46,11 @@ typedef SOCKET sockfd_t;
 using ssize_t = __int64;
 #else
 typedef int sockfd_t;
+#endif
+
+// a write to a server that is gone must fail with EPIPE, not end the process with SIGPIPE (macOS: SO_NOSIGPIPE in set_no_delay)
+#ifndef MSG_NOSIGNAL
+#  define MSG_NOSIGNAL 0
 #endif
 
 #ifdef GGML_RPC_RDMA
@@ -815,7 +822,7 @@ bool socket_t::impl::send_data(const void * data, size_t size) {
     size_t bytes_sent = 0;
     while (bytes_sent < size) {
         size_t size_to_send = std::min(size - bytes_sent, MAX_CHUNK_SIZE);
-        ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, 0);
+        ssize_t n = send(fd, (const char *)data + bytes_sent, size_to_send, MSG_NOSIGNAL);
         if (n < 0) {
             LOG_ERROR("send failed (bytes_sent=%zu, size_to_send=%zu)\n",
                            bytes_sent, size_to_send);
@@ -993,6 +1000,9 @@ static bool is_valid_fd(sockfd_t sockfd) {
 
 static bool set_no_delay(sockfd_t sockfd) {
     int flag = 1;
+#ifdef SO_NOSIGPIPE
+    setsockopt(sockfd, SOL_SOCKET, SO_NOSIGPIPE, (char *)&flag, sizeof(int));
+#endif
     // set TCP_NODELAY to disable Nagle's algorithm
     int ret = setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, (char *)&flag, sizeof(int));
     return ret == 0;
@@ -1050,6 +1060,7 @@ socket_ptr socket_t::connect(const char * host, int port) {
     if (!is_valid_fd(sockfd)) {
         return nullptr;
     }
+    auto owner = std::make_unique<impl>(sockfd); // closes the socket when a step below fails
     if (!set_no_delay(sockfd)) {
         LOG_ERROR("Failed to set TCP_NODELAY\n");
         return nullptr;
@@ -1067,7 +1078,7 @@ socket_ptr socket_t::connect(const char * host, int port) {
         return nullptr;
     }
     LOG_DBG("[%s] connected to %s:%d\n", __func__, host, port);
-    return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
+    return socket_ptr(new socket_t(std::move(owner)));
 }
 
 #ifdef _WIN32
