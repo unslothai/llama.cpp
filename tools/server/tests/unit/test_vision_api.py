@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import pytest
 from utils import *
 import base64
@@ -44,6 +46,30 @@ def create_server():
     # the test images are on huggingface.co, which resolves to a private address on runners inside the HF network
     # test_vision_image_url_private_address covers the private address check
     server.media_allow_private_urls = True
+
+def test_v1_completions_text_arrays_with_projector():
+    server.start()
+    text = "What is this?"
+    tokenized = server.make_request("POST", "/tokenize", data={"content": text, "add_special": True})
+    assert tokenized.status_code == 200
+    tokens = tokenized.body["tokens"]
+
+    def complete(prompt):
+        return server.make_request("POST", "/v1/completions", data={
+            "prompt": prompt, "temperature": 0, "max_tokens": 2, "cache_prompt": False,
+        })
+
+    single = complete(tokens)
+    assert single.status_code == 200
+    assert single.body["usage"]["prompt_tokens"] == len(tokens)
+    for batch in ([tokens, tokens], [text, text]):
+        res = complete(batch)
+        assert res.status_code == 200
+        assert [c["index"] for c in res.body["choices"]] == [0, 1]
+        assert [c["text"] for c in res.body["choices"]] == [single.body["choices"][0]["text"]] * 2
+
+    for bad in ([], [[]], [-1], [2**32 + 1], [{"prompt_string": text}]):
+        assert complete(bad).status_code == 400
 
 def test_models_supports_multimodal_capability():
     global server
