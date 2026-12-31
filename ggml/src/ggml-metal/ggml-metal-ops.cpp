@@ -3897,6 +3897,13 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     }
 
     if (props_dev->has_simdgroup_mm && ggml_metal_op_mul_mat_use_mma(op)) {
+        // engagement proof for the A/B: logged once per process
+        if (op->src[1]->ne[1] > 16) {
+            static std::atomic<bool> logged { false };
+            if (!logged.exchange(true)) {
+                GGML_LOG_INFO("%s: GGML_METAL_MMA_ROWS_MORE engaged: %d rows\n", __func__, (int) op->src[1]->ne[1]);
+            }
+        }
         return ggml_metal_op_mul_mat_mma(ctx, idx);
     }
 

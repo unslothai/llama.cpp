@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-common.h"
 #include "ggml-metal-fusion.h"
 
@@ -198,6 +200,22 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
 // the most src1 rows of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_ROWS_MAX = 16;
 
+// weight matrices with few rows give the matrix units few threadgroups, and each one walks the whole row length: from 17 src1 rows on that
+// takes up to 15 times as long as the few-row MMA kernels, which split the row length too (M5 Max: q8_0 8192x260 15 us at 16 rows, 226 us at 17).
+// GGML_METAL_MMA_ROWS_MORE=1: these matrices keep the few-row kernels up to 32 rows (at most 2048 weight rows) and 64 rows (at most 1024),
+// 2: only up to 32 rows, 3: twice as many weight rows. not set or 0: off
+static int64_t ggml_metal_op_mul_mat_mma_rows_max(const struct ggml_tensor * op) {
+    static const int mode = [] { const char * env = getenv("GGML_METAL_MMA_ROWS_MORE"); return env ? atoi(env) : 0; }();
+
+    const int64_t m = mode == 3 ? 2048 : 1024;
+
+    if (mode <= 0 || op->src[0]->ne[1] > 2*m) {
+        return GGML_METAL_MMA_ROWS_MAX;
+    }
+
+    return mode != 2 && op->src[0]->ne[1] <= m ? 64 : 32;
+}
+
 // src1 rows per 8x8 simdgroup matrix tile of the few-row MMA kernels
 static constexpr int64_t GGML_METAL_MMA_TILE_ROWS = 8;
 
@@ -379,7 +397,7 @@ bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
 
     return ggml_metal_op_mul_mat_may_use_mma(op) && ggml_metal_op_mul_mat_mma_type_ok(op) && batch_ok &&
         ((uintptr_t) src0->data) % 2 == 0 &&
-        src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
+        src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= ggml_metal_op_mul_mat_mma_rows_max(op) &&
         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
         src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && src1->nb[3] % 16 == 0;
 }
