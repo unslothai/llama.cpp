@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "mm.cuh"
 #include "ggml.h"
@@ -29,6 +31,14 @@ bool ggml_cuda_hc_mix2_up_type_ok(ggml_type type);
 
 void ggml_cuda_op_hc_mix2(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
         const ggml_tensor * mm_down, ggml_tensor * scale, const ggml_tensor * mm_up, ggml_tensor * pre, const hc_mix2_prefetch & pf);
+
+#if defined(GGML_USE_HIP)
+// ggml_cuda_op_hc_mix2 with the DSV4_HC_POST in front of it: hc_post = residual + block_out*(gated: gate_out*sigmoid(gate_in*post)). hc_post must
+// not share memory with its sources, scale may (it is written when they are no longer read).
+void ggml_hip_op_hc_post_mix2(ggml_backend_cuda_context & ctx, ggml_tensor * hc_post, const ggml_tensor * gate_scale_in,
+        const ggml_tensor * gate_scale_out, const ggml_tensor * post, const ggml_tensor * rms, const ggml_tensor * w_norm,
+        const ggml_tensor * mm_down, ggml_tensor * scale, const ggml_tensor * mm_up, ggml_tensor * pre);
+#endif // defined(GGML_USE_HIP)
 
 // fused MUL(x, scale_in) -> ADD(base) -> SIGMOID -> SCALE, dst is the SCALE node
 void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
