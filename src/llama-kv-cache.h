@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama-batch.h"
@@ -325,6 +327,16 @@ private:
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
+
+    // [TAG_SWA_PURGE] cells that apply_ubatch() purged outside the slot of a ubatch, recorded while prepare() places ubatches on trial
+    struct swa_purge {
+        uint32_t              strm;
+        std::vector<uint32_t> idxs;
+        llama_kv_cells        cells;
+    };
+
+    bool                   swa_trial = false;
+    std::vector<swa_purge> swa_undo;
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
