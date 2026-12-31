@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Copies the f32 rows of a tensor to fp16. Each group of rows is multiplied by a power of two that brings its largest value to
+// [16384, 32768): no finite value becomes inf, and no small row falls out of the fp16 range. The inverse factors are written
+// behind the rows, the matmul shaders multiply their sums by them (B_SCALED).
+
+// A workgroup scales up to 16 long rows (one cooperative matrix), so the time of one workgroup is the time of a small product. With 128
+// threads that read one value at a time it is 0.5 ms on RDNA4, with 256 threads that read 16 values at once 0.06 ms.
+#define N_THREADS 256
+#define N_READ 16
+layout(local_size_x = N_THREADS) in;
+
+layout(binding = 0) readonly buffer A { float data_a[]; };
+layout(binding = 1) writeonly buffer D { float16_t data_d[]; };
+layout(binding = 1) writeonly buffer S { float data_s[]; };
+
+layout(push_constant) uniform parameter {
+    uint ne0;
+    uint ne1;
+    uint ne2;
+    uint nb0;
+    uint nb1;
+    uint nb2;
+    uint nb3;
+    uint rows_per_scale;
+    uint groups_per_batch;
+    uint n_groups;
+    uint scale_offset; // in floats
+} p;
+
+shared uint max_bits;
+
+void main() {
+    const uint tid   = gl_LocalInvocationIndex;
+    const uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (group >= p.n_groups) {
+        return;
+    }
+    const uint batch  = group / p.groups_per_batch;
+    const uint row0   = (group % p.groups_per_batch) * p.rows_per_scale;
+    const uint n_rows = min(p.rows_per_scale, p.ne1 - row0);
+    const uint src0   = (batch / p.ne2) * p.nb3 + (batch % p.ne2) * p.nb2 + row0 * p.nb1;
+    const uint dst0   = (batch * p.ne1 + row0) * p.ne0;
+
+    if (tid == 0) {
+        max_bits = 0;
+    }
+    barrier();
+
+    uint bits = 0;
+    [[dont_unroll]] for (uint r = 0; r < n_rows; ++r) {
+        const uint src = src0 + r * p.nb1;
+        [[dont_unroll]] for (uint i = tid; i < p.ne0; i += N_THREADS * N_READ) {
+            [[unroll]] for (uint j = 0; j < N_READ; ++j) {
+                // the bits of positive floats are in the order of their values, NaN is above inf
+                bits = max(bits, floatBitsToUint(data_a[src + min(i + j * N_THREADS, p.ne0 - 1) * p.nb0]) & 0x7FFFFFFFu);
+            }
+        }
+    }
+    atomicMax(max_bits, bits);
+    barrier();
+
+    // a row with inf or NaN stays as it is
+    const int  e = int(max_bits >> 23) - 127;
+    const int  k = max_bits == 0 || e == 128 ? 0 : clamp(14 - e, -113, 126);
+    const float scale = uintBitsToFloat(uint(127 + k) << 23);
+    if (tid == 0) {
+        data_s[p.scale_offset + group] = uintBitsToFloat(uint(127 - k) << 23);
+    }
+
+    [[dont_unroll]] for (uint r = 0; r < n_rows; ++r) {
+        const uint src = src0 + r * p.nb1;
+        const uint dst = dst0 + r * p.ne0;
+        [[dont_unroll]] for (uint i = tid; i < p.ne0; i += N_THREADS * N_READ) {
+            float v[N_READ];
+            [[unroll]] for (uint j = 0; j < N_READ; ++j) {
+                v[j] = data_a[src + min(i + j * N_THREADS, p.ne0 - 1) * p.nb0];
+            }
+            [[unroll]] for (uint j = 0; j < N_READ; ++j) {
+                if (i + j * N_THREADS < p.ne0) {
+                    data_d[dst + i + j * N_THREADS] = float16_t(v[j] * scale);
+                }
+            }
+        }
+    }
+}

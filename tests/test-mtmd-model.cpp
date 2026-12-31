@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -81,6 +83,9 @@ struct mmproj_writer {
     std::vector<ggml_context_ptr> ctxs; // tensor data must stay alive until the file is written
     float stdev = 0.05f;
 
+    std::function<float(const std::string & name)> gain; // optional: a factor for the values of a tensor
+    std::string f16_match;                               // a tensor with this in its name is written as F16
+
     mmproj_writer() : gguf(gguf_init_empty()) {}
 
     void kv(const std::string & key, uint32_t     v) { gguf_set_val_u32 (gguf.get(), key.c_str(), v); }
@@ -117,7 +122,17 @@ struct mmproj_writer {
         }
         ggml_tensor * t = ggml_new_tensor(ctx, GGML_TYPE_F32, (int) ne.size(), dims);
         ggml_set_name(t, name.c_str());
-        fill_normal((float *) t->data, n, name, mean, stdev);
+        fill_normal((float *) t->data, n, name, mean, stdev * (gain ? gain(name) : 1.0f));
+        if (!f16_match.empty() && name.find(f16_match) != std::string::npos) {
+            // no case sets values of such a tensor afterwards
+            std::vector<ggml_fp16_t> half(n);
+            ggml_fp32_to_fp16_row((const float *) t->data, half.data(), n);
+            memcpy(t->data, half.data(), n * sizeof(ggml_fp16_t));
+            t->type = GGML_TYPE_F16;
+            for (int i = 0; i < 4; i++) {
+                t->nb[i] = i == 0 ? sizeof(ggml_fp16_t) : t->nb[i - 1] * t->ne[i - 1];
+            }
+        }
         gguf_add_tensor(gguf.get(), t);
         return (float *) t->data;
     }
@@ -5393,6 +5408,53 @@ static void usage(char ** argv) {
     printf("  -v      print one line per input and the warnings, -v -v also prints the info logs\n");
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+//
+// the input of the last FFN product passes the fp16 range, its weights are F16: with a conversion to fp16 it is inf, then NaN
+//
+
+static int check_ffn_range(const std::vector<backend_config> & backends) {
+    int n_fail = 0;
+    for (const projector_type proj : { PROJECTOR_TYPE_PIXTRAL, PROJECTOR_TYPE_MIMOVL, PROJECTOR_TYPE_MUSE_GLIMMER }) {
+        mmproj_writer w;
+        test_model tm;
+        w.f16_match = "ffn_down.weight";
+        // GELU without a gate: only the up projection makes the values large
+        const bool gated = proj != PROJECTOR_TYPE_MUSE_GLIMMER;
+        w.gain = [gated](const std::string & name) {
+            const bool ffn = name.find("ffn_up") != std::string::npos || name.find("ffn_gate") != std::string::npos;
+            return ffn ? (gated ? 400.0f : 250000.0f) : 1.0f;
+        };
+        if (!make_mmproj(proj, w, tm)) {
+            continue;
+        }
+        const std::string fname = get_tmp_gguf_path();
+        gguf_write_to_file(w.gguf.get(), fname.c_str(), false);
+        llama_model_ptr text_model = make_text_model(tm.n_embd_out, tm.text_mrope);
+        std::vector<std::vector<float>> ref;
+        for (const auto & backend : backends) {
+            std::vector<std::vector<float>> out;
+            bool ok = run_model(fname, text_model.get(), tm, backend, out) && !out.empty(); // also checks that the values are finite
+            double err = 0.0;
+            if (ref.empty()) {
+                ref = out;
+            }
+            for (size_t i = 0; ok && i < out.size(); i++) {
+                err = std::max(err, out[i].size() == ref[i].size() ? nmse(ref[i], out[i]) : INFINITY);
+            }
+            ok = ok && err <= 5e-4; // about the range: the other products of the encoder have fp16 inputs and sums
+            printf("ffn above the fp16 range, %s, %s: %s, NMSE vs CPU %.3e\n", PROJECTOR_TYPE_NAMES.at(proj).c_str(), backend.name.c_str(), ok ? "OK" : "FAIL", err);
+            n_fail += !ok;
+        }
+        std::filesystem::remove(fname);
+    }
+    return n_fail;
+}
+// SPDX-SnippetEnd
+
 int main(int argc, char ** argv) {
     std::string filter;
     size_t seed = 1234;
@@ -5509,6 +5571,10 @@ int main(int argc, char ** argv) {
 
     if (filter.empty() || filter == "batch_shape") {
         n_fail += check_batch_shape();
+    }
+
+    if (filter.empty() || filter == "ffn_range") {
+        n_fail += check_ffn_range(backends);
     }
 
     if (filter.empty() || filter == "share") {

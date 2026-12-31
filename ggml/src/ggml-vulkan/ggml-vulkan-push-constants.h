@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 #include "ggml-vulkan-types.h"
 
@@ -29,8 +31,19 @@ struct vk_mat_mat_push_constants {
     uint32_t broadcast3_mp;
     uint32_t div_Ls0;
     uint32_t div_Ls1;
-    uint32_t stride_scale = 0;
+    // Native FP8: strides of the weight scale. The variants with f32 accumulation and an fp16 B: where the factors of the
+    // rows of B are, in floats from the start of B, 0 = none (see scale_rows_f16.comp)
+    union { uint32_t stride_scale = 0; uint32_t b_scale_offset; };
     uint32_t a_index_size = 0;
+};
+
+struct vk_scale_rows_push_constants {
+    uint32_t ne0; uint32_t ne1; uint32_t ne2;
+    uint32_t nb0; uint32_t nb1; uint32_t nb2; uint32_t nb3;
+    uint32_t rows_per_scale;
+    uint32_t groups_per_batch;
+    uint32_t n_groups;
+    uint32_t scale_offset;
 };
 
 struct vk_mat_mat_stream_k_fixup_push_constants {

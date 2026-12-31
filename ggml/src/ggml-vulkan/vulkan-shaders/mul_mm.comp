@@ -1,4 +1,6 @@
 #version 450
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
@@ -132,6 +134,11 @@ layout (binding = 4) readonly buffer SCALE {float data_scale[];};
 #endif
 #endif
 
+// B is an fp16 copy whose rows can have been multiplied by powers of two (scale_rows_f16.comp): the sums are multiplied by the inverse
+#if !defined(ACC_F16) && !defined(MUL_MAT_ID) && defined(DATA_B_F16)
+#define B_SCALED
+#endif
+
 layout (push_constant) uniform parameter
 {
     uint M;
@@ -178,8 +185,15 @@ layout (push_constant) uniform parameter
     uint broadcast3_mp;
     uint div_Ls0;
     uint div_Ls1;
+#ifdef B_SCALED
+    uint b_scale_offset;
+#endif
 #endif
 } p;
+
+#ifdef B_SCALED
+layout (binding = 1) readonly buffer B_SCALE {float data_b_scale[];};
+#endif
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 64;
 layout (constant_id = 1) const uint BM = 64;
@@ -504,6 +518,31 @@ void main() {
 
     const uint dr = ir * BM + warp_r * WM;
     const uint dc = ic * BN + warp_c * WN;
+
+#ifdef B_SCALED
+    if (p.b_scale_offset != 0) {
+#ifdef COOPMAT
+        // one factor for the TN rows of a cooperative matrix
+        const uint scale_base = p.b_scale_offset + batch_idx * ((p.N + TN - 1) / TN) + dc / TN;
+        [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+            const float b_scale = data_b_scale[scale_base + cm_col];
+            [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                sums[cm_col * cms_per_row + cm_row] = sums[cm_col * cms_per_row + cm_row] * b_scale;
+            }
+        }
+#else
+        const uint scale_base = p.b_scale_offset + batch_idx * p.N + dc + tiwc * TN;
+        [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
+            [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+                const float b_scale = data_b_scale[scale_base + wsic * WSUBN + cc];
+                [[unroll]] for (uint i = 0; i < WMITER * (TM / 2); i++) {
+                    sums[(wsic * TN + cc) * WMITER * (TM / 2) + i] *= b_scale;
+                }
+            }
+        }
+#endif
+    }
+#endif
 
 #ifndef MUL_MAT_ID
     uint offsets = batch_idx * p.batch_stride_d;
