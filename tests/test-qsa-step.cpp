@@ -5,6 +5,9 @@
 // test-qsa-step            every case twice on the device: once as the model builds it, once with a node between the parts, so that no two of
 //                          them can run in one kernel. The index cache, the lists and the masks must have equal bits, the lists must be those
 //                          of the scores (computed here), and one changed key must be found.
+//                          Which of several equal scores the top-k takes is open for 1 or 2 rows of up to 2,048 blocks (DeviceTopK of CUB with
+//                          determinism::not_guaranteed): there the lists must be a right choice, and with GGML_CUDA_QSA_STEP_SELECT=1 the one
+//                          that takes the lowest blocks. The reference runs twice, so that its own differences are counted.
 // test-qsa-step --bench N  time of 10 layers as the model builds them, N steps
 // test-qsa-step --need S   fails unless a log line with each of the comma separated words appeared (the kernel ran)
 // The switches GGML_CUDA_QSA_INDEX_STEP and GGML_CUDA_QSA_STEP_SELECT come from the environment.
@@ -235,43 +238,87 @@ static void clear(world & w) {
     ggml_free(w.cs);
 }
 
-// the lists that follow from the scores and the picks of one row set
-static bool lists_ok(const world & w, const layer & l, const tcase & c, const std::vector<int32_t> & rows, const std::vector<ggml_fp16_t> & mask) {
-    const std::vector<float>   score  = get<float>(l.score);
-    const std::vector<int32_t> top_k  = get<int32_t>(l.top_k);
-    const std::vector<int32_t> blocks = get<int32_t>(w.blocks);
-    const std::vector<int32_t> tail   = get<int32_t>(w.tail);
-    const int64_t n_pool = c.n_kv/KPOOL, n_top = l.top_k->ne[0];
+// what the lists of a layer follow from, read from the run with the parts apart
+struct source {
+    std::vector<float>   score;
+    std::vector<int32_t> blocks, tail;
+};
+
+// larger floats have larger keys, the order of top-k.cu
+static uint32_t key_of(const float v) {
+    uint32_t u;
+    memcpy(&u, &v, sizeof(u));
+    return u ^ (u >> 31 ? 0xffffffffu : 0x80000000u);
+}
+
+// the picks of one row by the rule of the radix kernels: the best scores, of equal ones the lowest blocks; in block order
+static std::vector<int32_t> lowest_picks(const source & src, const int64_t t, const int64_t n_pool, const int64_t n_top) {
+    std::vector<int32_t> p(n_pool);
+    for (int64_t b = 0; b < n_pool; ++b) {
+        p[b] = (int32_t) b;
+    }
+    const float * s = src.score.data() + t*n_pool;
+    std::stable_sort(p.begin(), p.end(), [&](int32_t x, int32_t y) { return key_of(s[x]) > key_of(s[y]); });
+    p.resize(n_top);
+    std::sort(p.begin(), p.end());
+    return p;
+}
+
+// the block that each part of the list holds, -1: a pick that is not visible and lists no cell (every visible block has at least 3 cells)
+static std::vector<int32_t> listed_picks(const std::vector<int32_t> & rows, const int64_t t, const int64_t n_res, const int64_t n_top) {
+    std::vector<int32_t> p(n_top, -1);
+    for (int64_t e = 0; e < n_top*KPOOL; ++e) {
+        const int32_t v = rows[t*n_res + e];
+        if (v >= 0) {
+            p[e/KPOOL] = (int32_t) (v/KPOOL);
+        }
+    }
+    return p;
+}
+
+// lowest: the picks must be those of lowest_picks, else any right choice among equal scores will do
+static bool lists_ok(const source & src, const tcase & c, const int64_t n_res, const std::vector<int32_t> & rows, const std::vector<ggml_fp16_t> & mask, const bool lowest) {
+    const int64_t n_pool = c.n_kv/KPOOL, n_top = std::min(n_pool, TOP/KPOOL);
     for (int64_t t = 0; t < c.n_tokens; ++t) {
-        std::vector<int32_t> p(top_k.begin() + t*n_top, top_k.begin() + (t + 1)*n_top);
-        std::sort(p.begin(), p.end());
-        // the picks are the best ones: the worst pick is not below the best block that was left out
+        const float * s = src.score.data() + t*n_pool;
+        const std::vector<int32_t> p = lowest ? lowest_picks(src, t, n_pool, n_top) : listed_picks(rows, t, n_res, n_top);
+        // the picks are different visible blocks in block order, and the worst one is not below the best visible block that was left out
         std::vector<char> in(n_pool, 0);
-        for (int32_t v : p) {
-            if (v < 0 || v >= n_pool || in[v]) {
+        int64_t visible = 0, taken = 0;
+        int32_t last = -1;
+        for (int32_t b : p) {
+            if (b < 0 || !(s[b] > -INFINITY)) {
+                continue;
+            }
+            if (b >= n_pool || b <= last) {
+                printf("  token %d: block %d after block %d\n", (int) t, b, last);
                 return false;
             }
-            in[v] = 1;
+            in[b] = 1;
+            last  = b;
+            taken++;
         }
         float lo = INFINITY, hi = -INFINITY;
         for (int64_t b = 0; b < n_pool; ++b) {
-            (in[b] ? lo : hi) = in[b] ? std::min(lo, score[t*n_pool + b]) : std::max(hi, score[t*n_pool + b]);
+            visible += s[b] > -INFINITY;
+            (in[b] ? lo : hi) = in[b] ? std::min(lo, s[b]) : std::max(hi, s[b]);
         }
-        if (n_top < n_pool && lo < hi) {
+        if (taken != std::min(visible, n_top) || lo < hi) {
+            printf("  token %d: %d of %d visible blocks taken, worst taken %g, best left out %g\n", (int) t, (int) taken, (int) visible, lo, hi);
             return false;
         }
-        for (int64_t e = 0; e < w.n_res; ++e) {
+        for (int64_t e = 0; e < n_res; ++e) {
             int32_t v = -1;
             if (e < n_top*KPOOL) {
                 const int32_t b = p[e/KPOOL];
-                v = score[t*n_pool + b] > -INFINITY ? blocks[KPOOL*b + e % KPOOL] : -1;
+                v = b >= 0 && s[b] > -INFINITY ? src.blocks[KPOOL*b + e % KPOOL] : -1;
             } else if (e < n_top*KPOOL + KPOOL - 1) {
-                v = tail[t*(KPOOL - 1) + e - n_top*KPOOL];
+                v = src.tail[t*(KPOOL - 1) + e - n_top*KPOOL];
             }
             v = v >= 0 && v < c.n_kv ? v : -1;
-            const float m = ggml_fp16_to_fp32(mask[t*w.n_res + e]);
-            if (rows[t*w.n_res + e] != v || (v >= 0 ? m != 0.0f : !(m < -1e30f))) {
-                printf("  token %d entry %d: cell %d, wanted %d, mask %g\n", (int) t, (int) e, rows[t*w.n_res + e], v, m);
+            const float m = ggml_fp16_to_fp32(mask[t*n_res + e]);
+            if (rows[t*n_res + e] != v || (v >= 0 ? m != 0.0f : !(m < -1e30f))) {
+                printf("  token %d entry %d: cell %d, wanted %d, mask %g\n", (int) t, (int) e, rows[t*n_res + e], v, m);
                 return false;
             }
         }
@@ -326,40 +373,55 @@ int main(int argc, char ** argv) {
             cases.push_back({ nt, n_kv, 1 + nt % 4, (nt + n_kv/256) % 3 == 0, (int) ((nt + n_kv/256) % 4) });
         }
     }
-    int bad = 0, changed = 0;
+    const char * sel = getenv("GGML_CUDA_QSA_STEP_SELECT");
+    const bool one_kernel = strncmp(ggml_backend_name(be), "CUDA", 4) == 0 && sel != nullptr && atoi(sel) == 1;
+    int bad = 0, changed = 0, n_open = 0, n_self = 0;
     for (const tcase & c : cases) {
-        std::vector<uint8_t> all[3];
+        const int64_t n_pool = c.n_kv/KPOOL;
+        const bool open   = c.n_tokens <= 2 && n_pool <= 2048; // which of equal scores the device takes is not fixed
+        const bool lowest = one_kernel && n_pool <= 8192;      // the selection in one kernel: the lowest blocks
+        std::vector<uint8_t> keys[4], list[4];
+        std::vector<source> src;
         bool lists = true;
-        for (int arm = 0; arm < 3; ++arm) { // apart, as the model, as the model with one changed key
+        for (int arm = 0; arm < 4; ++arm) { // apart, as the model, as the model with one changed key, apart again
             world w;
-            build(w, be, c, 2, arm == 0);
+            build(w, be, c, 2, arm == 0 || arm == 3);
             fill(w, c, 100 + (uint32_t) (&c - cases.data()), arm == 2);
             for (int step = 0; step < 3; ++step) { // the later steps run from a recorded graph
                 GGML_ASSERT(ggml_backend_graph_compute(be, w.g) == GGML_STATUS_SUCCESS);
             }
-            for (const layer & l : w.layers) {
-                const std::vector<int32_t>     rows = get<int32_t>(l.rows);
-                const std::vector<ggml_fp16_t> mask = get<ggml_fp16_t>(l.mask);
+            for (size_t il = 0; il < w.layers.size(); ++il) {
+                const layer & l = w.layers[il];
+                std::vector<int32_t>     rows = get<int32_t>(l.rows);
+                std::vector<ggml_fp16_t> mask = get<ggml_fp16_t>(l.mask);
                 if (arm == 0) {
-                    lists = lists && lists_ok(w, l, c, rows, mask);
+                    src.push_back({ get<float>(l.score), get<int32_t>(w.blocks), get<int32_t>(w.tail) });
+                }
+                if (arm < 2) { // equal keys give equal scores, so those of the first run hold for the second one
+                    lists = lists && lists_ok(src[il], c, w.n_res, rows, mask, arm == 1 && lowest);
                 }
                 const std::vector<uint8_t> cache = get<uint8_t>(l.cache);
-                const auto add = [&](const void * p, size_t n) { all[arm].insert(all[arm].end(), (const uint8_t *) p, (const uint8_t *) p + n); };
-                add(cache.data(), cache.size());
-                add(rows.data(), rows.size()*sizeof(rows[0]));
-                add(mask.data(), mask.size()*sizeof(mask[0]));
+                const auto add = [](std::vector<uint8_t> & to, const void * p, size_t n) { to.insert(to.end(), (const uint8_t *) p, (const uint8_t *) p + n); };
+                add(keys[arm], cache.data(), cache.size());
+                add(list[arm], rows.data(), rows.size()*sizeof(rows[0]));
+                add(list[arm], mask.data(), mask.size()*sizeof(mask[0]));
             }
             clear(w);
         }
-        const bool equal = all[0] == all[1];
-        const bool found = all[1] != all[2];
+        const bool same_keys  = keys[0] == keys[1] && keys[0] == keys[3];
+        const bool same_lists = list[0] == list[1];
+        const bool self       = list[0] == list[3];
+        const bool found      = keys[1] != keys[2];
         changed += found;
-        if (!equal || !lists || !found) {
-            printf("tokens %d cells %d new blocks %d in place %d ties %d: %s, lists %s, changed key %s\n", (int) c.n_tokens, (int) c.n_kv, (int) c.n_new, c.inplace, c.ties,
-                equal ? "equal bits" : "OTHER BITS", lists ? "right" : "WRONG", found ? "found" : "NOT FOUND");
+        n_open  += open && !same_lists;
+        n_self  += !self;
+        if (!same_keys || !lists || !found || (!open && (!same_lists || !self))) {
+            printf("tokens %d cells %d new blocks %d in place %d ties %d: keys %s, lists %s and %s, changed key %s\n", (int) c.n_tokens, (int) c.n_kv, (int) c.n_new, c.inplace, c.ties,
+                same_keys ? "equal" : "OTHER BITS", same_lists ? "equal" : open ? "another choice among equal scores" : "OTHER BITS", lists ? "right" : "WRONG", found ? "found" : "NOT FOUND");
             bad++;
         }
     }
+    printf("equal scores, 1 or 2 rows: another choice than the parts apart in %d cases; the parts apart differ from themselves in %d\n", n_open, n_self);
     printf("%s", g_log.c_str());
     for (size_t at = 0; !need.empty() && at <= need.size(); ) {
         const size_t end = std::min(need.find(',', at), need.size());
