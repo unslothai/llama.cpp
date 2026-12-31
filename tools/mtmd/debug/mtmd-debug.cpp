@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "mtmd-debug.h"
 
 #include "arg.h"
@@ -61,6 +63,7 @@ int main(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_MTMD, show_additional_info)) {
         return 1;
     }
+    params.fit_ubatch = false; // the projector loads after the text context, outside the fit
 
     mtmd_helper_log_set(common_log_default_callback, nullptr);
 
