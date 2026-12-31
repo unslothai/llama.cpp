@@ -171,15 +171,25 @@ void server_ckpt_forks::make_room(ckpt_list & checkpoints, int64_t n_new, int id
         ++i;
     }
 
-    // full: the one goes that costs least to be without, the newest one stays
+    // full: the one goes that costs least to be without, the newest one stays (while the answer is written that is the one at n_new)
     while (!ckpts.empty() && (int64_t) ckpts.size() >= n_max) {
+        // checkpoints made while the answer is written must not push out these two: most prompts go back to one of them
+        const auto is_last = [&](size_t i) {
+            const bool prompt_end = ckpts[i].n_tokens <= n_prompt_end && (i + 1 == ckpts.size() || ckpts[i + 1].n_tokens > n_prompt_end);
+            return (n_max > 2 && prompt_end) || (n_max > 3 && ckpts[i].n_tokens == n_last_user);
+        };
         // the tokens that a prompt that parts right behind it evaluates again without it, against how far back it is
         size_t i_drop = 0;
-        double c_drop = 0;
-        for (size_t i = 0; i + 1 < ckpts.size(); ++i) {
+        double c_drop = -1;
+        // of the answer only the one at n_new has to stay: with a short list the one before it is often the least useful
+        const size_t n_cand = n_max > 2 && n_prompt_end >= 0 && ckpts.back().n_tokens > n_prompt_end ? ckpts.size() : ckpts.size() - 1;
+        for (size_t i = 0; i < n_cand; ++i) {
+            if (is_last(i)) {
+                continue;
+            }
             const double n_loss = double(ckpts[i].n_tokens - (i > 0 ? ckpts[i - 1].n_tokens : 0));
             const double cost   = n_loss / double(std::max<int64_t>(n_new - ckpts[i].n_tokens, 0) + 512);
-            if (i == 0 || cost < c_drop) {
+            if (c_drop < 0 || cost < c_drop) {
                 i_drop = i;
                 c_drop = cost;
             }

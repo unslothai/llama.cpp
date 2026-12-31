@@ -69,6 +69,11 @@ struct server_ckpt_forks {
     // in the order of their tokens. shared by the copies of a prompt like the checkpoints
     std::vector<std::shared_ptr<const server_ckpt_given_up>> given_up;
 
+    // where the last user message starts and where the prompt ends (then comes the answer), in tokens, -1: not known. An edit of the last message goes
+    // back to the first one, a new message after an answer whose reasoning is cut to the second one
+    int64_t n_last_user  = -1;
+    int64_t n_prompt_end = -1;
+
     bool is_fork(int64_t n_tokens) const {
         return n_tokens == n_fork[0] || n_tokens == n_fork[1];
     }
@@ -95,7 +100,8 @@ struct server_ckpt_forks {
 
     // before a checkpoint at n_new: the ones of the current task, of the last min_step tokens and the oldest one are kept, else as few as leave no gap wider
     // than min_step or, far back, a quarter of the way back to n_new. Then, until there is room for one more in n_max, the one goes that costs least to be
-    // without. The newest one stays
+    // without. The newest one stays (in the answer: the one at n_new), with room for it also the last one of the prompt (n_max > 2) and the one at the last user
+    // message (n_max > 3)
     void make_room(ckpt_list & checkpoints, int64_t n_new, int id_task, int64_t n_kept, int64_t min_step, int32_t n_max,
             const std::function<void(const before & cur, bool full)> & on_drop);
 

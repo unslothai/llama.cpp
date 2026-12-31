@@ -813,6 +813,48 @@ static void test_server_ckpt_spread(testing & t) {
         // no minimum: the last n_max of a short chat are all there
         step = step && chat(20000, 1000, 0, 100).size() > 100;
     }
+    // a long answer with a checkpoint every 1024 tokens: the last user message and the end of the prompt stay, but not at the cost of all older ones
+    bool last_user = true, prompt_end = true;
+    int n_older = 0, n_chats = 0;
+    for (int run = 0; run < 100; ++run) {
+        const int32_t n_prompt = run % 2 ? 900 : 5000;
+        for (const int32_t n_max : { 3, 4, 5, 6, 7, 8, 9, 10, 32 }) {
+            server_ckpt_forks::ckpt_list ckpts;
+            server_ckpt_forks forks;
+            const auto add = [&](int64_t n, int task) {
+                forks.make_room(ckpts, n, task, -1, 8192, n_max, [](const auto &, bool) {});
+                auto c = std::make_shared<common_prompt_checkpoint>();
+                c->n_tokens = n;
+                c->id_task  = task;
+                ckpts.push_back(c);
+            };
+            const auto has = [&](int64_t n) {
+                return std::any_of(ckpts.begin(), ckpts.end(), [&](const auto & c) { return c->n_tokens == n; });
+            };
+            int64_t n = rnd(0, 2000);
+            for (int task = 0; task < 30; ++task) {
+                forks.n_last_user  = n;
+                forks.n_prompt_end = n + rnd(600, n_prompt);
+                for (const int64_t p : { n, forks.n_prompt_end - 516, forks.n_prompt_end - 4 }) {
+                    add(p, task);
+                }
+                n = forks.n_prompt_end + rnd(300, n_prompt * 3);
+                for (int64_t p = forks.n_prompt_end + 1024; p < n; p += 1024) {
+                    add(p, task);
+                }
+                last_user  = last_user  && (n_max < 4 || has(forks.n_last_user));
+                prompt_end = prompt_end && has(forks.n_prompt_end - 4);
+                room       = room && (int32_t) ckpts.size() <= n_max;
+                if (n_max == 4 && n_prompt == 900 && task > 3) {
+                    n_chats++;
+                    n_older += std::any_of(ckpts.begin(), ckpts.end(), [&](const auto & c) { return c->n_tokens > 0 && c->n_tokens < forks.n_last_user; });
+                }
+            }
+        }
+    }
+    t.assert_true("full: with 4 an older one is left", n_older > n_chats * 9 / 10);
+    t.assert_true("full: the one at the last user message stays", last_user);
+    t.assert_true("full: the one at the end of the prompt stays", prompt_end);
     t.assert_true("never more than the maximum", room);
     t.assert_true("one is near wherever a prompt parts", spread);
     t.assert_true("full: the last two stay", few_last);
