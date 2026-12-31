@@ -1669,7 +1669,9 @@ def test_fcfs_resumes_parked_requests_in_arrival_order():
         assert resumed.index(middle) < resumed.index(newest), resumed
 
 
-def test_fcfs_runs_the_oldest_to_the_end_of_the_window_beside_a_held_prompt():
+def test_fcfs_runs_the_oldest_to_the_end_of_the_window_beside_a_held_prompt(monkeypatch):
+    # with LLAMA_SERVER_PASS_PAUSED the short request would pass the parked one instead of being held
+    monkeypatch.setenv("LLAMA_SERVER_PASS_PAUSED", "0")
     os.environ["LLAMA_ARG_PREEMPT_POLICY"] = "fcfs"
     # a long window: the tiny model decodes thousands of tokens a second, and the park must last long enough to be seen;
     # not longer, since a loaded CI runner prefills and decodes it hundreds of times slower

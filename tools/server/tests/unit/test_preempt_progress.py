@@ -18,7 +18,7 @@ from utils import *
 server: ServerProcess
 
 _ENV = ("LLAMA_ARG_PREEMPT_RAM", "LLAMA_SERVER_PREEMPT_TRIM_CKPT", "LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT",
-        "LLAMA_KV_LEND", "LLAMA_KV_LEND_ANY_DEVICE", "LD_PRELOAD", "NOMEM_FILE", "LLAMA_ARG_KV_RESIDENT_SEQS")
+        "LLAMA_KV_LEND", "LLAMA_KV_LEND_ANY_DEVICE", "LD_PRELOAD", "NOMEM_FILE", "LLAMA_ARG_KV_RESIDENT_SEQS", "LLAMA_SERVER_PASS_PAUSED")
 
 
 @pytest.fixture(autouse=True)
@@ -86,6 +86,82 @@ class _Bg(threading.Thread):
         assert self.res.status_code == 200, self.res.body
         assert len(self.res.body["tokens"]) == n
         return self.res.body["tokens"]
+
+
+# Two requests that outgrow the cache together: slot 1 is parked while slot 0 goes on.
+def _one_runs_one_is_parked(n_prompt: int, n_predict: int):
+    a = _Bg(_toks(1, n_prompt), n_predict, 0)
+    _wait(lambda: a.res is not None or _slots()[0]["is_processing"], "the first request never started")
+    b = _Bg(_toks(2, n_prompt), n_predict, 1)
+    _wait(lambda: a.res is not None or _slots()[1]["is_preempted"], "the second request was never parked")
+    return a, b
+
+
+# The parking side of LLAMA_SERVER_PASS_PAUSED, with plenty of room for parked states and with room for one whole cache.
+@pytest.mark.parametrize("switch,ram,passes", [("0", "64", False), ("1", "64", True), ("1", "2", True)])
+def test_a_short_request_may_pass_a_parked_one(switch, ram, passes):
+    os.environ["LLAMA_SERVER_PASS_PAUSED"] = switch
+    os.environ["LLAMA_ARG_PREEMPT_RAM"] = ram
+    server.start()
+    a, b = _one_runs_one_is_parked(20, 1900)
+    c = _Bg(_toks(3, 20), 8)
+    c.ok(8)
+    early = a.res is None
+    # too long to fit next to the parked one, it waits as before
+    d = _Bg(_toks(4, 20), 1400)
+    a.ok(1900)
+    b.ok(1900)
+    d.ok(1400)
+    assert early == passes
+    log = _log()
+    assert log.count("starts although slot 1 is parked") == passes
+    assert ("requests are parked, 256 tokens are counted" in log) == passes
+    assert "Context size has been exceeded" not in log
+
+
+# A client that sends the whole context as the limit may pass too. After the 32 tokens counted for it, it is parked behind the older ones.
+def test_a_request_without_a_real_limit_passes_a_parked_one_but_ends_last():
+    os.environ["LLAMA_SERVER_PASS_PAUSED"] = "32"
+    os.environ["LLAMA_ARG_PREEMPT_RAM"] = "64"
+    server.start()
+    a, b = _one_runs_one_is_parked(20, 1900)
+    c = _Bg(_toks(3, 20), 3072)
+    a.ok(1900)
+    b.ok(1900)
+    assert c.res is None
+    c.join(90)
+    assert c.res.status_code == 200 and len(c.res.body["tokens"]) > 1900
+    log = _log()
+    assert log.count("tokens written while an older request is parked, parking this one") == 1
+    assert "Context size has been exceeded" not in log
+
+
+# A hybrid model with two recurrent state rows for three slots: the third request waits while two run, and takes the row of the parked one. The three
+# are sent as one, or the small model ends before the last one comes. None has a limit it ends at, so each counts with 8 tokens and fills its slot (256).
+@pytest.mark.parametrize("switch", ["0", "8"])
+def test_a_request_passes_a_parked_one_on_two_state_rows(switch):
+    from unit.test_preempt import _generated_model, _scratch
+    server.model_file = _generated_model("qwen35", "qwen35-dense")
+    server.model_hf_repo = server.model_hf_file = None
+    server.n_ctx = 256  # the context is a multiple of this
+    server.n_batch = 64
+    os.environ["LLAMA_SERVER_PASS_PAUSED"] = switch
+    os.environ["LLAMA_ARG_PREEMPT_RAM"] = "64"
+    os.environ["LLAMA_ARG_KV_RESIDENT_SEQS"] = "2"
+    try:
+        server.start()
+        res = _complete([[t] * 16 for t in (1, 2, 3)], 384)
+        assert res.status_code == 200, res.body
+        assert [len(r["tokens"]) for r in res.body] == [240] * 3
+        log = _log()
+        assert "2 recurrent state rows for 3 slots" in log
+        assert ("starts although slot" in log) == (switch == "8")
+        assert ("tokens written while an older request is parked, parking this one" in log) == (switch == "8")
+        assert "Context size has been exceeded" not in log
+    finally:
+        server.stop()
+        while _scratch:
+            os.remove(_scratch.pop())
 
 
 def _slots():
