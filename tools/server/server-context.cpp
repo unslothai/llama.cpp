@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -506,6 +508,15 @@ struct server_slot {
     int64_t n_ckpt_restored = -1;
     int64_t n_ckpt_kept     = -1; // tokens of the checkpoint that this task kept instead of copying it again: it counts as one of its own
 
+    // the prompt parts from the cached one here, but restarts well before it for want of a checkpoint: one is made here, see ckpt_fork_min
+    int32_t n_ckpt_fork = -1;
+    int32_t n_ckpt_start = -1; // this task starts here, at a checkpoint that would not be there without forks
+
+    // a batch only starts here because of a fork: no other checkpoint is made
+    bool is_ckpt_place(int64_t n_tokens) const {
+        return n_tokens == n_ckpt_fork || n_tokens == n_ckpt_start;
+    }
+
     bool one_pass = true; // LLAMA_PROMPT_ONE_PASS_MIN: this request's prompt is decoded in one pass
 
     // [TAG_PREEMPT] a trim ahead of the batch builder restored one already, see preempt_normalize_started()
@@ -617,6 +628,7 @@ struct server_slot {
     // the checkpoints stay valid, the recompute makes the same tokens
     llama_tokens preempt_tokens;
     decltype(server_prompt::checkpoints) preempt_checkpoints;
+    server_ckpt_forks                    preempt_forks;
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
 
@@ -1179,6 +1191,7 @@ struct server_slot {
 
         preempt_tokens.clear();
         preempt_checkpoints.clear();
+        preempt_forks = {};
 
         task_prev = std::move(task);
         task.reset();
@@ -1732,6 +1745,7 @@ struct server_slot {
 
         other.prompt.tokens = prompt.tokens.clone();
         other.prompt.checkpoints = prompt.checkpoints;
+        other.prompt.forks       = prompt.forks;
 
         if (exact || n_tokens == prompt.n_tokens()) {
             // the receiving slot restores the checkpoint before trimming the KV
@@ -2125,6 +2139,13 @@ private:
     // decoded in one batch instead of being cut at the last user message and 4 tokens before the end.
     // the checkpoint created at the start of that batch then bounds a rollback to the size of the rest
     int ckpt_tail_fuse = 512;
+
+    // env: LLAMA_SERVER_CKPT_FORK_MIN (default 512, 0 = off)
+    // a prompt that evaluates at least this many tokens again that it shares with the cached prompt gets a checkpoint where the two part.
+    // a client that rewrites what follows a fixed start (e.g. a chat that is compacted) parts there every time and pays for the start once
+    // it takes no memory of its own, see server_ckpt_budget (LLAMA_SERVER_CKPT_FORK_RAM_MIB, default 0: MiB that these checkpoints may add)
+    int ckpt_fork_min = 512;
+    server_ckpt_budget ckpt_budget;
 
     // env: LLAMA_SERVER_CKPT_MIN_SPAN=END[,USER] (default 0 = off)
     // no cut of the prompt for a checkpoint that lies at most END (near the end of the prompt) or USER (at a user message) tokens
@@ -2934,6 +2955,12 @@ private:
                 SRV_WRN("LLAMA_SERVER_CKPT_TAIL_FUSE = %d\n", ckpt_tail_fuse);
             }
 
+            const char * LLAMA_SERVER_CKPT_FORK_MIN = getenv("LLAMA_SERVER_CKPT_FORK_MIN");
+            ckpt_fork_min = LLAMA_SERVER_CKPT_FORK_MIN ? atoi(LLAMA_SERVER_CKPT_FORK_MIN) : ckpt_fork_min;
+
+            const char * LLAMA_SERVER_CKPT_FORK_RAM_MIB = getenv("LLAMA_SERVER_CKPT_FORK_RAM_MIB");
+            ckpt_budget.extra = LLAMA_SERVER_CKPT_FORK_RAM_MIB ? (size_t) std::max(0, atoi(LLAMA_SERVER_CKPT_FORK_RAM_MIB)) << 20 : 0;
+
             ckpt_span = server_ckpt_span::parse(getenv("LLAMA_SERVER_CKPT_MIN_SPAN"));
             if (ckpt_span.enabled()) {
                 SRV_WRN("LLAMA_SERVER_CKPT_MIN_SPAN = %d,%d\n", ckpt_span.n_end, ckpt_span.n_user);
@@ -3397,7 +3424,7 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                if (slot.prompt_save(*prompt_cache)) {
+                if (save_prompt(slot)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
                 }
@@ -3431,7 +3458,7 @@ private:
         prompt_cache->next_tokens = &task.tokens;
         prompt_cache->next_lora   = &lora_next;
 
-        slot.prompt_save(*prompt_cache);
+        save_prompt(slot, &task.tokens);
 
         prompt_cache->next_tokens = nullptr;
         prompt_cache->next_lora   = nullptr;
@@ -3604,7 +3631,7 @@ private:
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
 
                 // the next turn of this chat finds its prompt here, as after a new task that clears the idle slots
-                if (params_base.cache_idle_slots && slot.prompt_save(*prompt_cache)) {
+                if (params_base.cache_idle_slots && save_prompt(slot)) {
                     prompt_cache->update();
                 }
 
@@ -4644,7 +4671,7 @@ private:
         GGML_ASSERT(child_slots.size() == parent_task.child_tasks.size());
         for (auto * slot : child_slots) {
             // keep the state that the child task is about to overwrite
-            if (prompt_cache && slot->prompt_save(*prompt_cache)) {
+            if (prompt_cache && save_prompt(*slot)) {
                 prompt_cache->update();
             }
 
@@ -4807,7 +4834,7 @@ private:
                 }
             }
             slot.t_idle_saved = slot.t_last_used;
-            if (slot.prompt_save(*prompt_cache)) {
+            if (save_prompt(slot)) {
                 prompt_cache->update();
             }
         }
@@ -4868,9 +4895,16 @@ private:
 
         auto & ckpts = slot.prompt.checkpoints;
         const size_t n_ckpts = ckpts.size();
+        const auto drop = [&](auto it) {
+            freed += it->use_count() == 1 ? (*it)->size() : 0;
+            return ckpts.erase(it);
+        };
+        for (auto it = ckpts.begin(); it != ckpts.end() && freed < (size_t) missing; ) {
+            it = slot.prompt.forks.is_fork((*it)->n_tokens) ? drop(it) : std::next(it);
+        }
         while (freed < (size_t) missing && ckpts.size() > 1) {
-            freed += ckpts.front().use_count() == 1 ? ckpts.front()->size() : 0;
-            ckpts.erase(ckpts.begin());
+            slot.prompt.forks = {}; // it has fewer than without forks from here on
+            drop(ckpts.begin());
         }
         if (ckpts.size() < n_ckpts) {
             common_state_trim(); // the freed checkpoints are kept for reuse otherwise
@@ -4884,18 +4918,137 @@ private:
         return fits;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+    // everything that holds context checkpoints, the ones to take from first come first: cached prompts from the oldest on, idle slots, the others, `last`
+    // next: the prompt of the next task, the checkpoint it can go back to stays
+    std::vector<server_ckpt_budget::view> ckpt_views(server_slot * last, const server_tokens * next) {
+        std::vector<server_ckpt_budget::view> res;
+        const auto add = [&](server_prompt & prompt) {
+            int64_t n_restart = -1;
+            if (next != nullptr) {
+                const int64_t n = prompt.tokens.get_common_prefix(*next);
+                for (const auto & c : prompt.checkpoints) {
+                    n_restart = c->n_tokens <= n ? std::max(n_restart, c->n_tokens) : n_restart;
+                }
+            }
+            res.push_back({ &prompt.checkpoints, &prompt.forks, prompt.last_user_pos, n_restart });
+        };
+        if (prompt_cache) {
+            for (auto & state : prompt_cache->states) {
+                add(state.prompt);
+            }
+        }
+        for (const bool busy : { false, true }) {
+            for (auto & slot : slots) {
+                if (&slot != last && slot.is_processing() == busy) {
+                    add(slot.prompt);
+                }
+            }
+        }
+        for (auto & slot : slots) {
+            if (!slot.preempt_checkpoints.empty()) {
+                res.push_back({ &slot.preempt_checkpoints, &slot.preempt_forks, slot.prompt.last_user_pos });
+            }
+        }
+        if (last != nullptr) {
+            add(last->prompt);
+        }
+        return res;
+    }
+
+    // the other states of chats in host RAM
+    size_t ckpt_other_bytes() const {
+        size_t res = preempt_ram_used();
+        for (const auto & slot : slots) {
+            res += server_prompt_data::size_of(slot.spec_ckpt.data_tgt.capacity(), slot.spec_ckpt.data_dft.capacity(), 0); // kept once a slot has it
+        }
+        if (prompt_cache) {
+            res += prompt_cache->staged.data.size();
+            for (const auto & state : prompt_cache->states) {
+                res += state.data.size();
+            }
+        }
+        return res;
+    }
+
+    void ckpt_note() {
+        if (ckpt_fork_min > 0) {
+            const auto use = ckpt_budget.note(ckpt_views(nullptr, nullptr), ckpt_other_bytes());
+            const size_t kept = common_state_set_extra(use.extra, use.now - std::min(use.now, use.before)); // in place of buffers kept for reuse, not next to them
+            SRV_TRC("saved states of all chats: %zu bytes, without the checkpoints where prompts part %zu, their peak %zu, %zu for these checkpoints, %zu in kept buffers\n",
+                    use.now, use.before, ckpt_budget.peak, use.extra, kept);
+        }
+    }
+
+    // the slot can hold an older prompt with the same start than the one that got a checkpoint at the fork (the oldest one comes back from the prompt cache):
+    // takes over the checkpoint of another chat, if it makes the prompt start far behind n_past. The state is not copied
+    bool ckpt_adopt_fork(server_slot & slot, int32_t n_past, int32_t n_prefix) {
+        std::shared_ptr<const common_prompt_checkpoint> best;
+        const auto look = [&](const server_prompt & prompt) {
+            for (const auto & c : prompt.checkpoints) {
+                if (prompt.forks.is_fork(c->n_tokens) && c->n_tokens <= n_prefix && c->n_tokens >= n_past + ckpt_fork_min && (!best || c->n_tokens > best->n_tokens) &&
+                        are_lora_equal(prompt.lora, slot.prompt.lora) && (int64_t) prompt.tokens.get_common_prefix(slot.task->tokens) >= c->n_tokens) {
+                    best = c;
+                }
+            }
+        };
+        if (prompt_cache) {
+            for (const auto & state : prompt_cache->states) {
+                look(state.prompt);
+            }
+        }
+        for (const auto & other : slots) {
+            if (other.id != slot.id) {
+                look(other.prompt);
+            }
+        }
+        if (!best) {
+            return false;
+        }
+        SLT_TRC(slot, "takes over the context checkpoint at n_tokens = %" PRId64 " of another chat with the same start\n", best->n_tokens);
+        slot.prompt.forks.add_fork(slot.prompt.checkpoints, std::move(best));
+        return true;
+    }
+
+    // see server_ckpt_budget::settle
+    bool ckpt_settle(server_slot & slot, size_t n_now, size_t n_before, bool may_drop, const server_tokens * next = nullptr) {
+        return ckpt_budget.settle(ckpt_views(&slot, next), ckpt_other_bytes(), n_now, n_before, may_drop);
+    }
+
+    // saves the prompt of a slot to the prompt cache
+    bool save_prompt(server_slot & slot, const server_tokens * next = nullptr) {
+        if (ckpt_fork_min > 0 && slot.prompt.n_tokens() > 0) {
+            const size_t size = slot.preempt_state_required();
+            ckpt_settle(slot, size, size, true, next);
+        }
+        const bool res = slot.prompt_save(*prompt_cache);
+        ckpt_note();
+        return res;
+    }
+    // SPDX-SnippetEnd
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // data_tgt: the target state saved at an in-call cut (LLAMA_SERVER_CKPT_INCALL), else it is read from ctx_tgt now
+    // extra: it is only made because the prompts part here
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max,
             const uint8_t * data_tgt = nullptr, size_t size_tgt = 0,
-            const common_state_data * data_dft = nullptr, const std::vector<uint8_t> * data_spec = nullptr) try {
-        const int id_task = slot.task->id;
+            const common_state_data * data_dft = nullptr, const std::vector<uint8_t> * data_spec = nullptr, bool extra = false) try {
+        const int     id_task      = slot.task->id;
+        const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
+
+        auto & forks = slot.prompt.forks;
+        if (!extra) {
+            forks.set_before(n_tokens_new);
+        }
 
         // The task went back to a checkpoint (a recurrent state: exactly to it) and nothing was decoded since: a new one at the same place would copy the same state again
         // (70 MiB, 30 to 45 ms of the first token of a short Qwen4 chat). LLAMA_SERVER_CKPT_KEEP_RESTORED=0: copied again
         static const bool keep_restored = [] { const char * e = getenv("LLAMA_SERVER_CKPT_KEEP_RESTORED"); return e == nullptr || atoi(e) != 0; }();
         const int64_t n_restored = std::exchange(slot.n_ckpt_restored, -1);
-        if (keep_restored && data_tgt == nullptr && data_dft == nullptr && n_restored >= 0 && n_restored == slot.prompt.n_tokens() - n_tokens_cur) {
+        if (keep_restored && data_tgt == nullptr && data_dft == nullptr && n_restored >= 0 && n_restored == n_tokens_new) {
             for (const auto & cur : slot.prompt.checkpoints) {
                 if (cur->n_tokens == n_restored && cur->pos_max == pos_max) {
                     slot.n_ckpt_kept = n_restored;
@@ -4909,47 +5062,15 @@ private:
             return;
         }
 
-        // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
-        // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
-        {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
-
-            int64_t next = n_tokens_new;
-            for (auto it = slot.prompt.checkpoints.end(); it != slot.prompt.checkpoints.begin(); ) {
-                --it;
-                const auto & cur = **it;
-
-                const bool keep =
-                    cur.id_task == id_task || cur.n_tokens == slot.n_ckpt_kept ||
-                    it == slot.prompt.checkpoints.begin() ||
-                    cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
-                    cur.n_tokens + params_base.checkpoint_min_step <= next;
-
-                if (!keep) {
-                    SLT_TRC(slot, "erasing context checkpoint too close to a later one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                            cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-
-                    it = slot.prompt.checkpoints.erase(it);
-                    continue;
-                }
-
-                next = cur.n_tokens;
-            }
-        }
-
-        while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
-
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+        if (!extra) {
+            forks.make_room(slot.prompt.checkpoints, n_tokens_new, id_task, slot.n_ckpt_kept, params_base.checkpoint_min_step, params_base.n_ctx_checkpoints, [&](const server_ckpt_forks::before & cur, bool full) {
+                SLT_TRC(slot, "%s (n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                        full ? "erasing old context checkpoint" : "erasing context checkpoint too close to a later one", cur.n_tokens, (float) cur.size / 1024 / 1024);
+            });
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
         {
-            const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if ((*it)->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
@@ -4957,6 +5078,19 @@ private:
                 } else {
                     ++it;
                 }
+            }
+        }
+
+        if (!extra) {
+            // it is there again
+            forks.given_up.erase(std::remove_if(forks.given_up.begin(), forks.given_up.end(), [&](const auto & g) { return g->n_tokens == n_tokens_new; }), forks.given_up.end());
+        }
+        if (ckpt_fork_min > 0) {
+            const size_t size = data_tgt != nullptr ? server_prompt_data::size_of(size_tgt, data_dft != nullptr ? data_dft->size() : 0, 0) :
+                server_prompt_data::size_of(llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY), ckpt_size_last[1], 0);
+            if (!ckpt_settle(slot, size, extra ? 0 : size, !extra) && extra) {
+                SLT_TRC(slot, "no room for a context checkpoint where the prompts part (n_tokens = %" PRId64 ")\n", n_tokens_new);
+                return;
             }
         }
 
@@ -5000,7 +5134,14 @@ private:
         ckpt_size_last[0] = cur.data_tgt.size();
         ckpt_size_last[1] = cur.data_dft.size();
 
-        slot.prompt.checkpoints.push_back(std::move(ckpt));
+        if (extra) {
+            common_state_no_keep(cur.data_tgt.data());
+            common_state_no_keep(cur.data_dft.data());
+            forks.add_fork(slot.prompt.checkpoints, std::move(ckpt));
+        } else {
+            slot.prompt.checkpoints.push_back(std::move(ckpt));
+        }
+        ckpt_note();
 
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
@@ -5061,11 +5202,15 @@ private:
         }
         const uint32_t magic   = SLOT_CKPT_MAGIC;
         const uint32_t version = SLOT_CKPT_VERSION;
-        const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
+        const auto     is_fork = [&](const auto & c) { return slot.prompt.forks.is_fork(c->n_tokens); }; // the file is as large as without them
+        const uint32_t count   = (uint32_t) (slot.prompt.checkpoints.size() - std::count_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(), is_fork));
         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
         for (const auto & ckpt : slot.prompt.checkpoints) {
+            if (is_fork(ckpt)) {
+                continue;
+            }
             const auto & cur = *ckpt;
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
@@ -5140,6 +5285,7 @@ private:
             }
         }
         slot.prompt.checkpoints.assign(checkpoints.begin(), checkpoints.end());
+        slot.prompt.forks = {};
         SLT_INF(slot, "restored %zu context checkpoint(s) from '%s'\n", slot.prompt.checkpoints.size(), filepath.c_str());
         return n_read;
     }
@@ -6736,7 +6882,7 @@ private:
         SLT_INF(slot, "drops its cached prompt of %d tokens: it waits, and %s\n", slot.prompt.n_tokens(), why);
 
         if (params_base.cache_idle_slots && slot.task && slot_reuses_prefix(*slot.task)) {
-            if (slot.prompt_save(*prompt_cache)) {
+            if (save_prompt(slot)) {
                 prompt_cache->update();
             }
 
@@ -7142,6 +7288,10 @@ private:
         }
 
         // [TAG_PREEMPT] Budget checks do not guarantee the allocation; preempt_save() unwinds on failure, so fall back to a recompute park.
+        if (!recompute && ckpt_fork_min > 0) {
+            const size_t size = slot.preempt_state_extra();
+            ckpt_settle(slot, size, size, true);
+        }
         if (!recompute && !slot.preempt_save()) {
             SLT_WRN(slot, "%s", "the park could not take the host memory the budget allowed, so it drops its cells instead and the resume re-prefills its tokens\n");
 
@@ -8121,6 +8271,7 @@ private:
                 slot.state = slot.preempt_state;
                 slot.preempt_tokens.clear();
                 slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
+                slot.prompt.forks       = std::exchange(slot.preempt_forks, {});
 
                 send_preempt_notice(slot, false, true);
 
@@ -8597,6 +8748,11 @@ private:
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
 
                 if (use_ckpt_tgt) {
+                    if (ckpt_fork_min > 0 && ckpt.data_tgt.capacity() == 0) {
+                        const size_t size = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        ckpt_settle(slot, size, size, true);
+                    }
+
                     //const int64_t t_start = ggml_time_us();
 
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -8762,6 +8918,8 @@ private:
                         slot.ckpt_restored = slot.preempt_ckpt_restored;
                         slot.n_ckpt_restored = -1;
                         slot.n_ckpt_kept     = -1;
+                        slot.n_ckpt_fork     = -1;
+                        slot.n_ckpt_start    = -1;
                         slot.preempt_ckpt_restored = false;
 
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
@@ -9019,6 +9177,10 @@ private:
                                 }
 
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                if (ckpt_fork_min > 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION && n_prefix - reuse.n_past >= ckpt_fork_min &&
+                                        ckpt_adopt_fork(slot, reuse.n_past, n_prefix)) {
+                                    reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                }
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
@@ -9042,6 +9204,7 @@ private:
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
                                         slot.ckpt_restored = true;
                                         slot.n_ckpt_restored = reuse.n_past == cur.n_tokens ? cur.n_tokens : -1;
+                                        slot.n_ckpt_start    = slot.prompt.forks.is_extra(cur.n_tokens) ? reuse.n_past : -1;
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
@@ -9067,6 +9230,23 @@ private:
                                         ++it;
                                     }
                                 }
+                            }
+
+                            // without forks the prompt would go back to the last one of these as well
+                            slot.prompt.forks.keep_first(slot.prompt.checkpoints, n_prefix - (has_new_tokens ? 0 : 1));
+                            ckpt_note();
+                            const int64_t n_past_before = std::max<int64_t>(n_past, slot.prompt.forks.given_up.empty() ? 0 : slot.prompt.forks.given_up.back()->n_tokens);
+
+                            // behind the fixed start, prompts part at another place almost every time: only 1 of 5 checkpoints there was used again
+                            // there has to be room for it next to the two that every prompt gets
+                            const size_t ckpt_size = server_prompt_data::size_of(ckpt_size_last[0], ckpt_size_last[1], 0);
+                            if (ckpt_fork_min > 0 && params_base.n_ctx_checkpoints > 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                    n_prefix - n_past_before >= ckpt_fork_min * (slot.prompt.has_fork() ? 4 : 1) &&
+                                    n_prefix != slot.task->params.message_spans.last_user_message_pos()) {
+                                const bool room = ckpt_settle(slot, 3*ckpt_size, 2*ckpt_size, false);
+                                slot.n_ckpt_fork = room ? n_prefix : -1;
+                                SLT_TRC(slot, "%d shared tokens are evaluated again, %s (n_past = %d, n_prefix = %d)\n", n_prefix - n_past,
+                                        room ? "a checkpoint is made at their end" : "there is no room for a checkpoint at their end", n_past, n_prefix);
                             }
                         }
 
@@ -9324,7 +9504,7 @@ private:
 
                     // the checkpoints of the slot as the separate calls would see them: the list, then those created at the cuts
                     auto incall_ck_empty = [&]() {
-                        return slot.prompt.checkpoints.empty() && std::none_of(ckpt_incall_cuts.begin(), ckpt_incall_cuts.end(),
+                        return slot.prompt.last_ckpt() < 0 && std::none_of(ckpt_incall_cuts.begin(), ckpt_incall_cuts.end(),
                             [&](const ckpt_incall_cut & c) { return c.create && c.n_tokens < incall_start; });
                     };
                     auto incall_ck_back = [&]() -> int64_t {
@@ -9333,7 +9513,7 @@ private:
                                 return it->n_tokens;
                             }
                         }
-                        return slot.prompt.checkpoints.back()->n_tokens;
+                        return slot.prompt.last_ckpt();
                     };
 
                     // the tail fuse of a call that starts at start, with the batch empty
@@ -9358,16 +9538,19 @@ private:
                             return false;
                         }
                         const bool near_end = n_input_tokens < e + n_ubatch;
-                        bool ck = do_checkpoint && (spans.is_user_start(incall_start) || near_end);
+                        const bool user_start = spans.is_user_start(incall_start);
+                        const bool fork       = do_checkpoint && !has_mtmd && incall_start == slot.n_ckpt_fork; // the start of a batch, see below
+                        const bool end        = near_end && !slot.is_ckpt_place(incall_start);
+                        bool ck = do_checkpoint && (user_start || end);
                         ck = ck && !(incall_start == incall_first && has_mtmd);
-                        ck = ck && (incall_ck_empty() || incall_start == last_user_pos || near_end ||
+                        ck = ck && (incall_ck_empty() || incall_start == last_user_pos || end ||
                                 incall_start > incall_ck_back() + params_base.checkpoint_min_step);
                         if (incall_start == incall_first) {
                             // the first call: its checkpoint holds the state before the batch, as now
                             const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                             const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
-                            if (ck && pos_min >= 0) {
-                                create_checkpoint(slot, e - incall_start, pos_min, pos_max);
+                            if ((ck || fork) && pos_min >= 0) {
+                                create_checkpoint(slot, e - incall_start, pos_min, pos_max, nullptr, 0, nullptr, nullptr, !ck);
                             }
                         } else {
                             ckpt_incall_cuts.back().create = ck;
@@ -9405,6 +9588,18 @@ private:
                     if (spec) {
                         // the tokens of a re-prefill after a pause include generated ones: the drafter reads all of them
                         common_speculative_set_prompt_end(spec.get(), slot.id, slot.preempt_reprefill ? -1 : slot.task->tokens.pos_next());
+                    }
+
+                    // the prompts part within this batch: end it at the last place before that where an ubatch ends anyway. A cut inside an
+                    // ubatch makes one more of them (Qwen4 on a W6800: 0.2 s), and the next prompt reads less than one ubatch more
+                    int32_t n_fork_cut = slot.n_ckpt_fork;
+                    if (do_checkpoint && !has_mtmd && n_fork_cut > slot.prompt.n_tokens() && n_fork_cut - slot.prompt.n_tokens() <= n_batch - batch.size()) {
+                        const int32_t n_full = (n_fork_cut - slot.prompt.n_tokens()) / n_ubatch * n_ubatch;
+                        if (n_full > 0) {
+                            n_fork_cut = slot.prompt.n_tokens() + n_full;
+                        } else if (slot.prompt.n_tokens() - (int32_t) slot.stats.n_prompt_cached >= ckpt_fork_min) {
+                            slot.n_ckpt_fork = n_fork_cut = slot.prompt.n_tokens(); // the start of this batch
+                        }
                     }
 
                     // add prompt tokens for processing in the current batch
@@ -9449,6 +9644,12 @@ private:
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
+                        // the prompts part here. This happens once: the batch ends, also with LLAMA_SERVER_CKPT_INCALL=1 (one state less in memory)
+                        if (do_checkpoint && !fuse_rest && slot.prompt.n_tokens() == n_fork_cut) {
+                            slot.n_ckpt_fork = n_fork_cut;
+                            break;
+                        }
+
                         // LLAMA_SERVER_CKPT_INCALL=1: the breaks below, with the checkpoints the separate calls would have made
                         if (incall) {
                             bool brk = false;
@@ -9471,9 +9672,9 @@ private:
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && !fuse_rest && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
-                            const auto & checkpoints = slot.prompt.checkpoints;
+                            const auto n_last = slot.prompt.last_ckpt();
 
-                            if ((pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) &&
+                            if ((pos == last_user_pos || n_last < 0 || pos > n_last + params_base.checkpoint_min_step) &&
                                     !span_skip(ckpt_span.n_user)) {
                                 break;
                             }
@@ -9555,10 +9756,12 @@ private:
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    const bool near_prompt_end = n_input_tokens < slot.prompt.n_tokens() + n_ubatch;
+                    const bool is_place = slot.is_ckpt_place(n_tokens_start);
+                    const bool near_prompt_end = n_input_tokens < slot.prompt.n_tokens() + n_ubatch && !is_place;
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    bool is_fork = do_checkpoint && !has_mtmd && n_tokens_start == slot.n_ckpt_fork;
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == n_input_tokens) {
@@ -9597,6 +9800,10 @@ private:
                         do_checkpoint = false;
                     }
 
+                    if (is_place && !is_user_start) {
+                        do_checkpoint = false;
+                    }
+
                     if (incall && (incall_start != incall_first || incall_final_decided)) {
                         // the last virtual call: its checkpoint is created after the decode from the state at its cut (the memory
                         // checks are made then); a call that ends at its break was decided there
@@ -9605,6 +9812,7 @@ private:
                                 near_prompt_end || n_tokens_start > incall_ck_back() + params_base.checkpoint_min_step);
                         }
                         do_checkpoint = false;
+                        is_fork       = false;
                     }
 
                     const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
@@ -9621,15 +9829,15 @@ private:
 
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
-                            slot.prompt.checkpoints.empty() ||
+                            slot.prompt.last_ckpt() < 0 ||
                             is_last_user_message || near_prompt_end || span_need_start ||
-                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                            n_tokens_start > slot.prompt.last_ckpt() + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
-                    if (do_checkpoint) {
-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                    if (do_checkpoint || (is_fork && pos_min >= 0)) {
+                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, nullptr, 0, nullptr, nullptr, !do_checkpoint);
                     }
                 }
 
@@ -9848,6 +10056,7 @@ private:
         if (victim->state != SLOT_STATE_PREEMPTED) {
             victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
             victim->preempt_checkpoints = std::move(victim->prompt.checkpoints);
+            victim->preempt_forks       = std::exchange(victim->prompt.forks, {});
             victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
         }
 

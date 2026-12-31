@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-slot-sched.h"
 
 #include "common.h"
@@ -13,8 +15,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <cinttypes>
 #include <iterator>
 #include <regex>
+#include <unordered_set>
 
 //
 // server_prompt
@@ -72,8 +76,283 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     return res;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+bool server_prompt::has_fork() const {
+    return std::any_of(checkpoints.begin(), checkpoints.end(), [&](const auto & c) { return c->n_tokens == forks.n_fork[0]; });
+}
+
+static size_t server_ckpt_size(const common_prompt_checkpoint & c) {
+    return server_prompt_data::size_of(c.data_tgt.size(), c.data_dft.size(), c.data_spec.size());
+}
+
+bool server_ckpt_forks::is_extra(int64_t n_tokens) const {
+    return is_fork(n_tokens) || std::find(stand_in.begin(), stand_in.end(), n_tokens) != stand_in.end();
+}
+
+std::vector<server_ckpt_forks::before> server_ckpt_forks::get_before(const ckpt_list & checkpoints) const {
+    std::vector<before> res;
+    auto it = given_up.begin();
+    const auto add_given_up = [&](int64_t n_tokens) {
+        for (; it != given_up.end() && (*it)->n_tokens < n_tokens; ++it) {
+            res.push_back({ (*it)->n_tokens, (*it)->id_task, (*it)->size });
+        }
+    };
+    for (const auto & c : checkpoints) {
+        if (!is_extra(c->n_tokens)) {
+            add_given_up(c->n_tokens);
+            res.push_back({ c->n_tokens, c->id_task, server_ckpt_size(*c) });
+        }
+    }
+    add_given_up(INT64_MAX);
+    return res;
+}
+
+int64_t server_ckpt_forks::last_before(const ckpt_list & checkpoints) const {
+    const auto it = std::find_if(checkpoints.rbegin(), checkpoints.rend(), [&](const auto & c) { return !is_extra(c->n_tokens); });
+    const int64_t n_last = it == checkpoints.rend() ? -1 : (*it)->n_tokens;
+    return given_up.empty() ? n_last : std::max(n_last, given_up.back()->n_tokens);
+}
+
+void server_ckpt_forks::set_before(int64_t n_tokens) {
+    std::replace(n_fork.begin(), n_fork.end(), n_tokens, (int64_t) -1);
+    stand_in.erase(std::remove(stand_in.begin(), stand_in.end(), n_tokens), stand_in.end());
+}
+
+void server_ckpt_forks::tidy(ckpt_list & checkpoints) {
+    stand_in.erase(std::remove_if(stand_in.begin(), stand_in.end(), [&](int64_t n) {
+        // the next one to go back to
+        int64_t next = INT64_MAX;
+        for (const auto & c : checkpoints) {
+            next = c->n_tokens > n && !is_fork(c->n_tokens) ? std::min(next, c->n_tokens) : next;
+        }
+        if (std::any_of(given_up.begin(), given_up.end(), [&](const auto & g) { return g->n_tokens > n && g->n_tokens < next; })) {
+            return false;
+        }
+        checkpoints.remove_if([&](const auto & c) { return c->n_tokens == n; });
+        return true;
+    }), stand_in.end());
+}
+
+void server_ckpt_forks::drop_before(ckpt_list & checkpoints, int64_t n_tokens) {
+    const auto it = std::find_if(given_up.begin(), given_up.end(), [&](const auto & g) { return g->n_tokens == n_tokens; });
+    if (it != given_up.end()) {
+        given_up.erase(it);
+    } else {
+        stand_in.push_back(n_tokens); // it goes at once if nothing relies on it
+    }
+    tidy(checkpoints);
+}
+
+void server_ckpt_forks::make_room(ckpt_list & checkpoints, int64_t n_new, int id_task, int64_t n_kept, int64_t min_step, int32_t n_max,
+        const std::function<void(const before & cur, bool full)> & on_drop) {
+    auto ckpts = get_before(checkpoints);
+
+    const auto drop = [&](const before & cur, bool full) {
+        on_drop(cur, full);
+        drop_before(checkpoints, cur.n_tokens);
+    };
+
+    int64_t next = n_new;
+    for (auto it = ckpts.end(); it != ckpts.begin(); ) {
+        --it;
+
+        const bool keep = it->id_task == id_task || it->n_tokens == n_kept || it == ckpts.begin() ||
+            it->n_tokens + min_step >= n_new || it->n_tokens + min_step <= next;
+
+        if (!keep) {
+            drop(*it, false);
+            it = ckpts.erase(it);
+            continue;
+        }
+
+        next = it->n_tokens;
+    }
+
+    for (size_t i = 0; i + n_max <= ckpts.size(); ++i) {
+        drop(ckpts[i], true);
+    }
+}
+
+int64_t server_ckpt_forks::get_loss(const ckpt_list & checkpoints, int64_t n_tokens) const {
+    if (is_extra(n_tokens)) {
+        return -1;
+    }
+    int64_t prev = -1;
+    int64_t next = INT64_MAX;
+    for (const auto & c : checkpoints) {
+        if (is_fork(c->n_tokens)) {
+            continue; // it can be dropped later
+        }
+        prev = c->n_tokens < n_tokens ? std::max(prev, c->n_tokens) : prev;
+        next = c->n_tokens > n_tokens ? std::min(next, c->n_tokens) : next;
+    }
+    int64_t last = n_tokens;
+    for (const auto & g : given_up) {
+        last = g->n_tokens < next ? std::max(last, g->n_tokens) : last;
+    }
+    return prev < 0 || next == INT64_MAX || last - prev > n_loss_max ? -1 : last - prev;
+}
+
+void server_ckpt_forks::insert(std::shared_ptr<const server_ckpt_given_up> gone) {
+    const auto it = std::find_if(given_up.begin(), given_up.end(), [&](const auto & g) { return g->n_tokens > gone->n_tokens; });
+    given_up.insert(it, std::move(gone));
+}
+
+void server_ckpt_forks::give_up(ckpt_list & checkpoints, std::shared_ptr<const server_ckpt_given_up> gone) {
+    checkpoints.remove_if([&](const auto & c) { return c->n_tokens == gone->n_tokens; });
+    insert(std::move(gone));
+}
+
+void server_ckpt_forks::add_fork(ckpt_list & checkpoints, std::shared_ptr<const common_prompt_checkpoint> ckpt) {
+    const bool has_first = std::any_of(checkpoints.begin(), checkpoints.end(), [&](const auto & c) { return c->n_tokens == n_fork[0]; });
+    if (has_first && n_fork[1] >= 0) {
+        checkpoints.remove_if([&](const auto & c) { return c->n_tokens == n_fork[1]; });
+    }
+    n_fork[has_first ? 1 : 0] = ckpt->n_tokens;
+
+    const auto it = std::find_if(checkpoints.begin(), checkpoints.end(), [&](const auto & c) { return c->n_tokens > ckpt->n_tokens; });
+    checkpoints.insert(it, std::move(ckpt));
+}
+
+void server_ckpt_forks::drop_forks(ckpt_list & checkpoints) {
+    checkpoints.remove_if([&](const auto & c) { return is_fork(c->n_tokens); });
+    n_fork = { -1, -1 };
+}
+
+void server_ckpt_forks::keep_first(ckpt_list & checkpoints, int64_t n_tokens) {
+    given_up.erase(std::remove_if(given_up.begin(), given_up.end(), [&](const auto & g) { return g->n_tokens > n_tokens; }), given_up.end());
+    tidy(checkpoints);
+}
+
+server_ckpt_budget::usage server_ckpt_budget::measure(const std::vector<view> & views, size_t n_bytes) {
+    usage res;
+    res.now = res.before = n_bytes;
+    std::unordered_set<const void *> seen_now, seen_before;
+    for (const auto & v : views) {
+        for (const auto & c : *v.checkpoints) {
+            const bool   extra = v.forks->is_extra(c->n_tokens);
+            const size_t size  = server_ckpt_size(*c);
+            if (seen_now.insert(c.get()).second) {
+                res.now   += size;
+                res.extra += extra ? size : 0;
+            }
+            res.before += !extra && seen_before.insert(c.get()).second ? size : 0;
+        }
+        for (const auto & g : v.forks->given_up) {
+            res.before += seen_before.insert(g.get()).second ? g->size : 0;
+        }
+    }
+    return res;
+}
+
+bool server_ckpt_budget::settle(const std::vector<view> & views, size_t n_bytes, size_t n_now, size_t n_before, bool may_drop) {
+    if (may_drop) {
+        return give_up(views, n_bytes, n_now, n_before, true);
+    }
+
+    // nothing is given up if it does not suffice
+    std::vector<std::pair<ckpt_list, server_ckpt_forks>> copies;
+    std::vector<view> v = views;
+    copies.reserve(views.size());
+    for (size_t i = 0; i < v.size(); ++i) {
+        copies.emplace_back(*views[i].checkpoints, *views[i].forks);
+        v[i].checkpoints = &copies[i].first;
+        v[i].forks       = &copies[i].second;
+    }
+    if (!give_up(v, n_bytes, n_now, n_before, false)) {
+        return false;
+    }
+    for (size_t i = 0; i < v.size(); ++i) {
+        views[i].checkpoints->swap(copies[i].first);
+        std::swap(*views[i].forks, copies[i].second);
+    }
+    return true;
+}
+
+bool server_ckpt_budget::give_up(const std::vector<view> & views, size_t n_bytes, size_t n_now, size_t n_before, bool may_drop) {
+    const auto too_much = [&]() {
+        const auto use = measure(views, n_bytes);
+        return (use.extra > 0 || n_now > n_before) && use.now + n_now > std::max(peak, use.before + n_before) + extra;
+    };
+
+    const auto get = [](const view & v, const common_prompt_checkpoint * c) {
+        return std::find_if(v.checkpoints->begin(), v.checkpoints->end(), [&](const auto & it) { return it.get() == c; });
+    };
+
+    // in the middle of a chat: not one of the last request from the last user message on
+    const auto get_loss = [](const view & v, const common_prompt_checkpoint & c) -> int64_t {
+        if (c.n_tokens == v.last_user_pos || c.n_tokens == v.n_restart || (v.last_user_pos >= 0 && c.n_tokens > v.last_user_pos) ||
+                c.id_task == v.checkpoints->back()->id_task) {
+            return -1;
+        }
+        return v.forks->get_loss(*v.checkpoints, c.n_tokens);
+    };
+
+    while (too_much()) {
+        // the one that costs the least, in the first prompt that has one
+        std::shared_ptr<const common_prompt_checkpoint> best;
+        for (const auto & v : views) {
+            int64_t loss_best = 0;
+            for (const auto & c : *v.checkpoints) {
+                // a copy of the prompt can need it as well
+                int64_t loss = 0;
+                for (const auto & o : views) {
+                    if (loss >= 0 && get(o, c.get()) != o.checkpoints->end()) {
+                        const int64_t n = get_loss(o, *c);
+                        loss = n < 0 ? n : std::max(loss, n);
+                    }
+                }
+                if (loss >= 0 && (!best || loss < loss_best)) {
+                    best      = c;
+                    loss_best = loss;
+                }
+            }
+            if (best) {
+                SRV_TRC("gave up the context checkpoint at n_tokens = %" PRId64 " (%.3f MiB) for one where prompts parted: %" PRId64 " tokens behind another one\n",
+                        best->n_tokens, best->size() / (1024.0 * 1024.0), loss_best);
+                break;
+            }
+        }
+        if (best) {
+            const auto gone = std::make_shared<const server_ckpt_given_up>(server_ckpt_given_up { best->n_tokens, best->id_task, server_ckpt_size(*best) });
+            for (const auto & v : views) {
+                if (get(v, best.get()) != v.checkpoints->end()) {
+                    v.forks->give_up(*v.checkpoints, gone);
+                }
+            }
+            continue;
+        }
+        if (!may_drop) {
+            return false;
+        }
+
+        // the last way: a checkpoint at a fork itself, one of the running chat last
+        for (const bool last : { false, true }) {
+            for (const auto & v : views) {
+                for (const auto & c : *v.checkpoints) {
+                    if (!best && v.forks->is_fork(c->n_tokens) && (last || get(views.back(), c.get()) == views.back().checkpoints->end())) {
+                        best = c;
+                    }
+                }
+            }
+        }
+        if (!best) {
+            return false;
+        }
+        for (const auto & v : views) {
+            v.checkpoints->remove(best);
+        }
+        SRV_TRC("dropped the context checkpoint at n_tokens = %" PRId64 " where prompts parted: no room\n", best->n_tokens);
+    }
+    return true;
+}
+// SPDX-SnippetEnd
+
 server_ckpt_restart server_prompt::ckpt_restart(int64_t n_start, bool can_start, int32_t n_min) const {
-    const int64_t n_last = checkpoints.empty() ? 0 : checkpoints.back()->n_tokens;
+    const int64_t n_last = std::max<int64_t>(0, last_ckpt());
 
     if (can_start && n_start - n_last > n_min) {
         return { n_start, true };
@@ -329,9 +608,14 @@ static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_check
         return { prompt.checkpoints.begin(), prompt.checkpoints.end() };
     }
 
+    // a checkpoint at a fork is not saved: files are as large as without forks
+
     const common_prompt_checkpoint * ckpt_system = nullptr;
     const common_prompt_checkpoint * ckpt_user   = nullptr;
     for (const auto & ckpt : prompt.checkpoints) {
+        if (prompt.forks.is_fork(ckpt->n_tokens)) {
+            continue;
+        }
         if (ckpt->n_tokens <= prompt.n_system) {
             ckpt_system = ckpt.get();
         }
@@ -341,7 +625,7 @@ static std::vector<std::shared_ptr<const common_prompt_checkpoint>> select_check
     }
 
     for (const auto & ckpt : prompt.checkpoints) {
-        if (ckpt->id_task == id_task || ckpt.get() == ckpt_system || ckpt.get() == ckpt_user) {
+        if (!prompt.forks.is_fork(ckpt->n_tokens) && (ckpt->id_task == id_task || ckpt.get() == ckpt_system || ckpt.get() == ckpt_user)) {
             res.push_back(ckpt);
         }
     }
@@ -674,6 +958,31 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
 // server_prompt_cache
 //
 
+size_t server_prompt_cache_state::size_before() const {
+    size_t res = data.size();
+    for (const auto & c : prompt.forks.get_before(prompt.checkpoints)) {
+        res += c.size;
+    }
+    return res;
+}
+
+size_t server_prompt_cache::size_before() const {
+    size_t res = 0;
+    for (const auto & state : states) {
+        res += state.size_before();
+    }
+    return res;
+}
+
+void server_prompt_cache::drop_forks(size_t n_more) {
+    for (auto & state : states) {
+        if (limit_size == 0 || size() + n_more <= limit_size) {
+            return;
+        }
+        state.prompt.forks.drop_forks(state.prompt.checkpoints);
+    }
+}
+
 size_t server_prompt_cache::size() const {
     size_t res = 0;
 
@@ -717,8 +1026,8 @@ void server_prompt_cache::forget(const server_prompt & prompt) {
 
 bool server_prompt_cache::make_idle_room(const server_prompt & prompt, size_t state_size) {
     size_t need = state_size;
-    for (const auto & ckpt : prompt.checkpoints) {
-        need += server_prompt_data::size_of(ckpt->data_tgt.size(), ckpt->data_dft.size(), ckpt->data_spec.size());
+    for (const auto & c : prompt.forks.get_before(prompt.checkpoints)) {
+        need += c.size;
     }
     size_t n_tok = prompt.n_tokens();
     for (const auto & state : states) {
@@ -726,7 +1035,7 @@ bool server_prompt_cache::make_idle_room(const server_prompt & prompt, size_t st
             return false;
         }
         if (!server_prompt_contains(prompt, state.prompt)) {
-            need  += state.size();
+            need  += state.size_before();
             n_tok += state.prompt.n_tokens();
         }
     }
@@ -756,8 +1065,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     // calculate checkpoints size to see if it will fit with the prompt
     size_t checkpoints_size = 0;
-    for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += server_prompt_data::size_of(ckpt->data_tgt.size(), ckpt->data_dft.size(), ckpt->data_spec.size());
+    for (const auto & c : prompt.forks.get_before(prompt.checkpoints)) {
+        checkpoints_size += c.size;
     }
 
     // LLAMA_SERVER_CACHE_CKPT_TRIM: a hybrid/recurrent slot keeps one checkpoint per turn (tens of MiB each), so its
@@ -766,9 +1075,15 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     // of them. restoring the entry is exact (state at its last token); only a later divergence before the newest kept
     // checkpoint falls back further.
     size_t n_ckpt_drop = 0;
+    auto kept_checkpoints = prompt.checkpoints;
+    auto kept_forks       = prompt.forks;
     if (ckpt_trim && limit_size > 0 && state_size <= limit_size) {
-        for (auto it = prompt.checkpoints.begin(); it != prompt.checkpoints.end() && state_size + checkpoints_size > limit_size; ++it) {
-            checkpoints_size -= server_prompt_data::size_of((*it)->data_tgt.size(), (*it)->data_dft.size(), (*it)->data_spec.size());
+        for (const auto & c : prompt.forks.get_before(prompt.checkpoints)) {
+            if (state_size + checkpoints_size <= limit_size) {
+                break;
+            }
+            checkpoints_size -= c.size;
+            kept_forks.drop_before(kept_checkpoints, c.n_tokens);
             n_ckpt_drop++;
         }
         if (n_ckpt_drop > 0) {
@@ -803,7 +1118,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     // above cannot remove it: find_better only picks an entry that shares more with the new task than the saved
     // prompt does, so it is never a prefix of the saved prompt.
     if (keep != nullptr && limit_size > 0) {
-        while (!states.empty() && size() + state_size_new > limit_size) {
+        while (!states.empty() && size_before() + state_size_new > limit_size) {
             auto it = states.begin();
             if (&*it == keep) {
                 ++it;
@@ -828,11 +1143,26 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
-        while (!states.empty() && size() + state_size_new > limit_size) {
+        while (!states.empty() && size_before() + state_size_new > limit_size) {
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     states.front().size() / (1024.0 * 1024.0));
 
             pop_oldest();
+        }
+    }
+
+    // the checkpoints at forks do not push the cache over its limit
+    {
+        const auto get_size = [&]() {
+            size_t res = state_size;
+            for (const auto & ckpt : kept_checkpoints) {
+                res += server_ckpt_size(*ckpt);
+            }
+            return res;
+        };
+        drop_forks(get_size());
+        if (limit_size > 0 && size() + get_size() > limit_size) {
+            kept_forks.drop_forks(kept_checkpoints);
         }
     }
 
@@ -881,9 +1211,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         },
     });
 
-    for (size_t i = 0; i < n_ckpt_drop; ++i) {
-        states.back().prompt.checkpoints.pop_front();
-    }
+    states.back().prompt.checkpoints = std::move(kept_checkpoints);
+    states.back().prompt.forks       = std::move(kept_forks);
 
     return &states.back();
 }
@@ -1125,15 +1454,16 @@ void server_prompt_cache::update() {
             common_state_trim(n_free()); // the buffers kept for reuse count as well
         }
 
-        while (!states.empty() && size() > limit_size) {
+        while (!states.empty() && size_before() > limit_size) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 
             pop_oldest();
         }
+        drop_forks(0);
     }
 
     // average size per token
-    const float size_per_token = std::max<float>(1.0f, float(size()) / (std::max<size_t>(1, n_tokens())));
+    const float size_per_token = std::max<float>(1.0f, float(size_before()) / (std::max<size_t>(1, n_tokens())));
 
     // dynamically increase the token limit if it can fit in the memory limit
     const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size/size_per_token) : limit_tokens;

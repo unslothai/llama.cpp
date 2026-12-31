@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -4103,6 +4105,33 @@ struct common_state_pool {
     size_t limit;
     bool   limit_env; // the user set it
 
+    // see common_state_set_extra
+    size_t used  = 0;
+    size_t more  = 0;
+    size_t bytes = 0; // all buffers, in use and kept
+    size_t peak  = 0; // most of them at once in common_state_set_extra, without `more`
+    bool   tight = false; // `more` was there once
+    std::unordered_set<const void *> no_keep; // see common_state_no_keep
+
+    size_t max_free() const {
+        return limit - std::min(limit, used);
+    }
+
+    // gives kept buffers back that are too much, the oldest first. n_new: bytes of a buffer that comes next
+    void shrink(size_t n_new, std::vector<void *> & release) {
+        // the rest of the process grows slowly. Without `more` the buffers reach their peak once, with it they come back to it later, next to more of
+        // that rest. So they stay a little below it from then on
+        const size_t n_max = tight ? peak - peak / 32 : SIZE_MAX;
+        while (!free_list.empty() && (free_bytes > max_free() || bytes + n_new > n_max)) {
+            const auto oldest = free_list.front();
+            free_bytes -= oldest.second;
+            bytes      -= oldest.second;
+            capacity.erase(oldest.first);
+            release.push_back(oldest.first);
+            free_list.erase(free_list.begin());
+        }
+    }
+
     // the buffer that common_state_prepare is working on: the pages of the first part_done bytes exist
     void * part_ptr  = nullptr;
     size_t part_cap  = 0;
@@ -4150,6 +4179,7 @@ struct common_state_pool {
             }
             release.push_back(free_list[i]);
             free_bytes -= free_list[i].second;
+            bytes      -= free_list[i].second;
             capacity.erase(free_list[i].first);
             free_list.erase(free_list.begin() + i);
             used.erase(used.begin() + i);
@@ -4291,6 +4321,7 @@ static void * common_state_alloc_impl(size_t size) {
             const size_t done = pool.part_done;
             const size_t cap  = pool.part_cap;
             pool.capacity[ptr] = cap;
+            pool.bytes += cap;
             lock.unlock();
             common_state_populate(ptr + done, cap - done);
             return ptr;
@@ -4298,6 +4329,14 @@ static void * common_state_alloc_impl(size_t size) {
     }
 
     const size_t cap = GGML_PAD(size, COMMON_STATE_HUGE_ALIGN);
+    std::vector<void *> release;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        pool.shrink(cap, release);
+    }
+    for (void * p : release) {
+        free(p);
+    }
     void * ptr = nullptr;
     if (posix_memalign(&ptr, COMMON_STATE_HUGE_ALIGN, cap) != 0) {
         throw std::bad_alloc();
@@ -4314,6 +4353,7 @@ static void * common_state_alloc_impl(size_t size) {
     std::lock_guard<std::mutex> lock(pool.mutex);
     try {
         pool.capacity[ptr] = cap;
+        pool.bytes += cap;
     } catch (...) {
         free(ptr);
         throw;
@@ -4338,20 +4378,15 @@ void common_state_free(void * ptr, size_t size) {
         std::lock_guard<std::mutex> lock(pool.mutex);
         auto it = pool.capacity.find(ptr);
         GGML_ASSERT(it != pool.capacity.end());
-        if (!keep) {
+        if (pool.no_keep.erase(ptr) > 0 || !keep) {
+            pool.bytes -= it->second;
             pool.capacity.erase(it);
             release.push_back(ptr);
         } else {
             pool.free_list.emplace_back(ptr, it->second);
             pool.free_bytes += it->second;
         }
-        while (pool.free_bytes > pool.limit) {
-            auto & oldest = pool.free_list.front();
-            pool.free_bytes -= oldest.second;
-            pool.capacity.erase(oldest.first);
-            release.push_back(oldest.first);
-            pool.free_list.erase(pool.free_list.begin());
-        }
+        pool.shrink(0, release);
     }
     for (void * p : release) {
         free(p);
@@ -4374,6 +4409,48 @@ void common_state_set_limit(size_t limit, bool exact) {
     GGML_UNUSED(exact);
 #endif
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+size_t common_state_set_extra(size_t used, size_t more) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    auto & pool = common_state_get_pool();
+    std::vector<void *> release;
+    size_t res;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        pool.used = used;
+        pool.more = more;
+        pool.tight |= more > 0;
+        pool.peak = std::max(pool.peak, pool.bytes - std::min(pool.bytes, more));
+        pool.shrink(0, release);
+        res = pool.free_bytes;
+    }
+    for (void * p : release) {
+        free(p);
+    }
+    return res;
+#else
+    GGML_UNUSED(used);
+    GGML_UNUSED(more);
+    return 0;
+#endif
+}
+
+void common_state_no_keep(const void * ptr) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    auto & pool = common_state_get_pool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    if (pool.capacity.count(const_cast<void *>(ptr)) > 0) {
+        pool.no_keep.insert(ptr);
+    }
+#else
+    GGML_UNUSED(ptr);
+#endif
+}
+// SPDX-SnippetEnd
 
 size_t common_state_buffer_size(size_t size) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
@@ -4437,6 +4514,7 @@ bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit) {
     if (pool.part_done == pool.part_cap) {
         void * ptr = std::exchange(pool.part_ptr, nullptr);
         pool.capacity[ptr] = pool.part_cap;
+        pool.bytes += pool.part_cap;
         pool.free_list.emplace_back(ptr, pool.part_cap);
         pool.free_bytes += pool.part_cap;
     }
