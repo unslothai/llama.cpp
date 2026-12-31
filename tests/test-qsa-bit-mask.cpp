@@ -2,7 +2,8 @@
 // The one-bit-per-cell selection mask (ggml_top_k_mask_bits) against the fp16 mask (ggml_top_k_mask) in flash attention: same picks,
 // same K/V. Where both run the same kernel (up to 8,192 cells without GGML_HIP_FA_256_GROUP=1) the outputs must be equal bit for bit, else
 // each is compared with a sum in double precision and the bit mask may not be the less exact one. K/V once as [cells, heads] and once as the
-// cache stores them, [heads, cells]. GGML_HIP_FA_256_Q8=1 in addition: Q8_0 K/V take the grouped kernel too. No ROCm device: skipped.
+// cache stores them, [heads, cells]. GGML_HIP_FA_256_Q8=1 in addition: Q8_0 K/V take the grouped kernel too. Metal: the same kernels in
+// both, so every size must be equal. No ROCm or Metal device: skipped.
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
@@ -195,14 +196,17 @@ int main() {
     ggml_backend_load_all();
     ggml_time_init();
     ggml_backend_t be = nullptr;
+    bool metal = false;
     for (size_t i = 0; i < ggml_backend_dev_count() && !be; ++i) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-        if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0) {
+        const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+        metal = strcmp(reg, "MTL") == 0;
+        if (metal || strcmp(reg, "ROCm") == 0) {
             be = ggml_backend_dev_init(dev, nullptr);
         }
     }
     if (!be) {
-        printf("no ROCm device, skipped\n");
+        printf("no ROCm or Metal device, skipped\n");
         return 0;
     }
     const auto on = [](const char * name) { return getenv(name) && atoi(getenv(name)) != 0; };
@@ -222,7 +226,7 @@ int main() {
                     continue;
                 }
                 ++n;
-                const bool same = nkv <= 8192 && !(kt == GGML_TYPE_F16 ? group : group_q8);
+                const bool same = metal || (nkv <= 8192 && !(kt == GGML_TYPE_F16 ? group : group_q8));
                 const bool fail = same ? nb != 0 : !(eb <= 1.5*ea || eb <= 1e-3);
                 bad += fail;
                 printf("%s %s%s nkv %6d nq %4d  different values %zu%s  rms error mask %.4f%% bits %.4f%%  mask %.0f us  bits %.0f us\n", fail ? "FAIL" : "OK  ",

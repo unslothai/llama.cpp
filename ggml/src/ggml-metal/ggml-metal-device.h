@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "ggml.h"
@@ -153,6 +155,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_p
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_sigmul          (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_conv_step        (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_delta_step       (ggml_metal_library_t lib, int nr);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_idx_bits(ggml_metal_library_t lib, int32_t gt, bool runs);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask_bits      (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_topk             (ggml_metal_library_t lib, enum ggml_type type, bool has_blocks, bool has_extra);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0    (ggml_metal_library_t lib, int ne02, int ne20);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map_part(ggml_metal_library_t lib, const char * part, int ne02, int ne20);

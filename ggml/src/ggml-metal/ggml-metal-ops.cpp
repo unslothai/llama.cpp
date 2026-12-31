@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-ops.h"
 
 #include "ggml.h"
@@ -1478,7 +1480,7 @@ static void ggml_metal_op_encode_lightning_indexer(ggml_metal_op_t ctx, const gg
                 k->type == GGML_TYPE_Q8_0 ||
                 k->type == GGML_TYPE_F8_E4M3);
     GGML_ASSERT(w->type == GGML_TYPE_F32);
-    GGML_ASSERT(m->type == GGML_TYPE_F16);
+    GGML_ASSERT(m->type == GGML_TYPE_F16 || (m->type == GGML_TYPE_I32 && m->ne[0] == 2));
     GGML_ASSERT(op->type == GGML_TYPE_F32);
 
     GGML_ASSERT(q->ne[0] == OP_LIGHTNING_INDEXER_DK);
@@ -1499,6 +1501,7 @@ static void ggml_metal_op_encode_lightning_indexer(ggml_metal_op_t ctx, const gg
         /*.nbm1      =*/ m->nb[1],
         /*.nbm3      =*/ m->nb[3],
         /*.w_val     =*/ w_fill ? ggml_get_op_params_f32(w_fill, 0) : 0.0f,
+        /*.m_range   =*/ m->type == GGML_TYPE_I32,
     };
 
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(q),  1);
@@ -1557,11 +1560,14 @@ static int ggml_metal_op_qsa_topk(ggml_metal_op_t ctx, int idx, int n_fuse) {
     const ggml_tensor * blocks = tm->src[3];
     const ggml_tensor * extra  = tm->src[4];
 
+    // one bit per cell, see ggml_top_k_mask_bits: there is no mask
+    const bool bits = tm->type == GGML_TYPE_I32;
+
     ggml_metal_kargs_qsa_topk args = {
-        /*.n_kv    =*/ (int32_t) mask->ne[0],
-        /*.m1      =*/ (int32_t) mask->ne[1],
-        /*.m2      =*/ (int32_t) mask->ne[2],
-        /*.m3      =*/ (int32_t) mask->ne[3],
+        /*.n_kv    =*/ (int32_t) (bits ? 32*tm->ne[0] : mask->ne[0]),
+        /*.m1      =*/ (int32_t) (bits ? 1 : mask->ne[1]),
+        /*.m2      =*/ (int32_t) (bits ? 1 : mask->ne[2]),
+        /*.m3      =*/ (int32_t) (bits ? 1 : mask->ne[3]),
         /*.ne1     =*/ (int32_t) tm->ne[1],
         /*.ne2     =*/ (int32_t) tm->ne[2],
         /*.n_top   =*/ (int32_t) tm->src[1]->ne[0],
@@ -1571,9 +1577,9 @@ static int ggml_metal_op_qsa_topk(ggml_metal_op_t ctx, int idx, int n_fuse) {
         /*.nb1     =*/ tm->nb[1],
         /*.nb2     =*/ tm->nb[2],
         /*.nb3     =*/ tm->nb[3],
-        /*.nbm1    =*/ mask->nb[1],
-        /*.nbm2    =*/ mask->nb[2],
-        /*.nbm3    =*/ mask->nb[3],
+        /*.nbm1    =*/ bits ? 0 : mask->nb[1],
+        /*.nbm2    =*/ bits ? 0 : mask->nb[2],
+        /*.nbm3    =*/ bits ? 0 : mask->nb[3],
         /*.nbs1    =*/ score->nb[1],
         /*.nbs2    =*/ score->nb[2],
         /*.nbs3    =*/ score->nb[3],
@@ -1598,10 +1604,10 @@ static int ggml_metal_op_qsa_topk(ggml_metal_op_t ctx, int idx, int n_fuse) {
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mask),  1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(bits ? score : mask), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(score), 2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(blocks ? blocks : mask), 3);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(extra  ? extra  : mask), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(blocks ? blocks : score), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(extra  ? extra  : score), 4);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(tm), 5);
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
@@ -1611,8 +1617,82 @@ static int ggml_metal_op_qsa_topk(ggml_metal_op_t ctx, int idx, int n_fuse) {
     return n_fuse;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// ggml_top_k_mask_bits
+static int ggml_metal_op_top_k_mask_bits(ggml_metal_op_t ctx, int idx) {
+    const ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * top_k  = op->src[1];
+    const ggml_tensor * score  = op->src[2];
+    const ggml_tensor * blocks = op->src[3];
+    const ggml_tensor * extra  = op->src[4];
+
+    ggml_metal_kargs_top_k_mask args = {
+        /*.n_kv    =*/ (int32_t) (32*op->ne[0]),
+        /*.m1      =*/ 1,
+        /*.m2      =*/ 1,
+        /*.m3      =*/ 1,
+        /*.n_top   =*/ (int32_t) top_k->ne[0],
+        /*.n_pick  =*/ (int32_t) blocks->ne[1],
+        /*.n_blk   =*/ (int32_t) blocks->ne[0],
+        /*.n_extra =*/ (int32_t) extra->ne[0],
+        /*.n_elems =*/ ggml_nelements(op),
+        /*.nb1     =*/ op->nb[1],
+        /*.nb2     =*/ op->nb[2],
+        /*.nb3     =*/ op->nb[3],
+        /*.nbm1    =*/ 0,
+        /*.nbm2    =*/ 0,
+        /*.nbm3    =*/ 0,
+        /*.nbk0    =*/ top_k->nb[0],
+        /*.nbk1    =*/ top_k->nb[1],
+        /*.nbk2    =*/ top_k->nb[2],
+        /*.nbk3    =*/ top_k->nb[3],
+        /*.nbs0    =*/ score->nb[0],
+        /*.nbs1    =*/ score->nb[1],
+        /*.nbs2    =*/ score->nb[2],
+        /*.nbs3    =*/ score->nb[3],
+        /*.nbb0    =*/ blocks->nb[0],
+        /*.nbb1    =*/ blocks->nb[1],
+        /*.nbe0    =*/ extra->nb[0],
+        /*.nbe1    =*/ extra->nb[1],
+        /*.nbe2    =*/ extra->nb[2],
+        /*.nbe3    =*/ extra->nb[3],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_top_k_mask_bits(ctx->lib);
+
+    const int nth_max = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
+
+    int nth = 32; // SIMD width
+    while (2*nth <= nth_max && nth < std::max<int32_t>(args.n_top, args.n_kv/32)) {
+        nth *= 2;
+    }
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(top_k),  1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(score),  2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(blocks), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(extra),  4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),     5);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2], op->ne[3], nth, 1, 1);
+
+    return 1;
+}
+// SPDX-SnippetEnd
+
 int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    if (op->type == GGML_TYPE_I32) {
+        return ggml_metal_op_top_k_mask_bits(ctx, idx);
+    }
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
@@ -4626,6 +4706,14 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
     return n_kv_max;
 }
 
+// a mask with one bit per cell (ggml_top_k_mask_bits) only sizes and fills the index lists
+bool ggml_metal_op_flash_attn_ext_mask_bits_ok(const ggml_tensor * op) {
+    float max_bias;
+    memcpy(&max_bias, ((const int32_t *) op->op_params) + 1, sizeof(max_bias));
+
+    return op->op == GGML_OP_FLASH_ATTN_EXT && max_bias == 0.0f && op->src[3]->ne[2] == 1 && ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) > 0;
+}
+
 // GGML_METAL_FA_SPARSE_TENSOR=N (default off): the sparse path takes the matrix units from N query rows on, -1 = always,
 // 1 = from 128 rows on while the cache has at least 1,024 cells: written tokens with their drafts and short prompts are faster without
 // Same cells and mask as the vector kernels, 16-bit operands, 32-bit sums
@@ -5075,7 +5163,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     GGML_ASSERT(ne11 == ne21);
     GGML_ASSERT(ne12 == ne22);
 
-    GGML_ASSERT(!op->src[3] || op->src[3]->type == GGML_TYPE_F16);
+    // one bit per cell, see ggml_top_k_mask_bits
+    const bool mask_bits = op->src[3] && op->src[3]->type == GGML_TYPE_I32;
+
+    GGML_ASSERT(!op->src[3] || op->src[3]->type == GGML_TYPE_F16 || (mask_bits && ggml_metal_op_flash_attn_ext_mask_bits_ok(op)));
     GGML_ASSERT(!op->src[3] || op->src[3]->ne[1] >= op->src[0]->ne[1] &&
             "the Flash-Attention Metal kernel requires the mask to be at least n_queries big");
 
@@ -5907,7 +5998,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         if (use_sparse) {
             assert(ggml_metal_op_flash_attn_ext_extra_idx(op) != 0);
 
-            GGML_ASSERT(ne30 == ne11);
+            GGML_ASSERT((mask_bits ? 32*ne30 : ne30) == ne11);
 
             ggml_metal_kargs_flash_attn_ext_vec_idx args0 = {
                 /*.ne30              =*/ ne30,
@@ -5921,7 +6012,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 /*.n_kv_max_padded   =*/ n_kv_max_padded,
             };
 
-            auto pipeline0 = runs_tensor > 0 ?
+            auto pipeline0 = mask_bits ?
+                ggml_metal_library_get_pipeline_flash_attn_ext_idx_bits(lib, gt_tensor, runs_tensor > 0) : runs_tensor > 0 ?
                 ggml_metal_library_get_pipeline_flash_attn_ext_sel_runs(lib, gt_tensor) : gt_tensor > 1 ?
                 ggml_metal_library_get_pipeline_flash_attn_ext_sel_idx(lib, gt_tensor) :
                 ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(lib, op);
@@ -6055,6 +6147,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.nb_s2         =*/ nb_s2,
             /*.nb_i1         =*/ nb_i1,
             /*.nb_i3         =*/ nb_i3,
+            /*.mask_bits     =*/ mask_bits,
         };
         ggml_metal_op_flash_attn_ext_set_ib(args, ib_tab, ne01);
 

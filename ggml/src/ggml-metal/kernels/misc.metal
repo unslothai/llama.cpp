@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 kernel void kernel_argmax_f32(
@@ -1106,6 +1108,59 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// ggml_top_k_mask_bits: one bit per cell, one threadgroup per row. args.n_kv is the number of cells
+kernel void kernel_top_k_mask_bits(
+        constant ggml_metal_kargs_top_k_mask & args,
+        device const char * top_k,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i1 = tgpig.x;
+    const int i2 = tgpig.y;
+    const int i3 = tgpig.z;
+
+    top_k += i1*args.nbk1 + i2*args.nbk2 + i3*args.nbk3;
+    score += i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3;
+    extra += i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3;
+
+    device atomic_uint * drow = (device atomic_uint *) (dst + i1*args.nb1 + i2*args.nb2 + i3*args.nb3);
+
+    for (int i = tiitg; i < args.n_kv/32; i += ntg.x) {
+        atomic_store_explicit(&drow[i], 0u, memory_order_relaxed);
+    }
+
+    threadgroup_barrier(mem_flags::mem_device);
+
+    for (int i = tiitg; i < args.n_top; i += ntg.x) {
+        const int32_t p = *(device const int32_t *) (top_k + i*args.nbk0);
+        if (p < 0 || p >= args.n_pick || !(*(device const float *) (score + p*args.nbs0) > -INFINITY)) {
+            continue;
+        }
+        for (int k = 0; k < args.n_blk; ++k) {
+            const int32_t c = *(device const int32_t *) (blocks + k*args.nbb0 + p*args.nbb1);
+            if (c >= 0 && c < args.n_kv) {
+                atomic_fetch_or_explicit(&drow[c/32], 1u << (c%32), memory_order_relaxed);
+            }
+        }
+    }
+
+    for (int i = tiitg; i < args.n_extra; i += ntg.x) {
+        const int32_t c = *(device const int32_t *) (extra + i*args.nbe0);
+        if (c >= 0 && c < args.n_kv) {
+            atomic_fetch_or_explicit(&drow[c/32], 1u << (c%32), memory_order_relaxed);
+        }
+    }
+}
+// SPDX-SnippetEnd
+
 constant bool FC_qsa_topk_has_blocks [[function_constant(FC_QSA_TOPK + 0)]];
 constant bool FC_qsa_topk_has_extra  [[function_constant(FC_QSA_TOPK + 1)]];
 
@@ -1122,7 +1177,8 @@ static inline uint qsa_topk_key(float f) {
 
 // TOP_K + TOP_K_MASK, one threadgroup per row: the picks are selected as the radix kernel_top_k_f32_i32 selects them
 // (same keys and 8-bit passes, ties by the lowest pick index), then masked as kernel_top_k_mask_fill + kernel_top_k_mask
-template <typename T>
+// BITS: dst holds one bit per cell (ggml_top_k_mask_bits), there is no mask
+template <typename T, bool BITS>
 kernel void kernel_qsa_topk_mask(
         constant ggml_metal_kargs_qsa_topk & args,
         device const char * mask,
@@ -1151,8 +1207,16 @@ kernel void kernel_qsa_topk_mask(
     threadgroup uint        * sinfo = shmem + 256;                       // [2]: prefix, remaining
     threadgroup uint        * ssum  = shmem + 256 + 32;                  // [32]: per simdgroup counts
 
-    for (int c = tiitg; c < args.n_kv; c += nth) {
-        drow[c] = T(-INFINITY);
+    device atomic_uint * dbit = (device atomic_uint *) drow;
+
+    if (BITS) {
+        for (int c = tiitg; c < args.n_kv/32; c += nth) {
+            atomic_store_explicit(&dbit[c], 0u, memory_order_relaxed);
+        }
+    } else {
+        for (int c = tiitg; c < args.n_kv; c += nth) {
+            drow[c] = T(-INFINITY);
+        }
     }
 
     const bool all = args.n_top >= n;
@@ -1275,10 +1339,14 @@ kernel void kernel_qsa_topk_mask(
                 for (int k = 0; k < args.n_blk; ++k) {
                     const int32_t c = *(device const int32_t *) (blocks + k*args.nbb0 + p*args.nbb1);
                     if (c >= 0 && c < args.n_kv) {
-                        drow[c] = mrow[c];
+                        if (BITS) {
+                            atomic_fetch_or_explicit(&dbit[c/32], 1u << (c%32), memory_order_relaxed);
+                        } else {
+                            drow[c] = mrow[c];
+                        }
                     }
                 }
-            } else if (p < args.n_kv) {
+            } else if (!BITS && p < args.n_kv) {
                 drow[p] = mrow[p];
             }
         }
@@ -1288,14 +1356,19 @@ kernel void kernel_qsa_topk_mask(
         for (int i = tiitg; i < args.n_extra; i += nth) {
             const int32_t c = *(device const int32_t *) (extra + i*args.nbe0 + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3);
             if (c >= 0 && c < args.n_kv) {
-                drow[c] = mrow[c];
+                if (BITS) {
+                    atomic_fetch_or_explicit(&dbit[c/32], 1u << (c%32), memory_order_relaxed);
+                } else {
+                    drow[c] = mrow[c];
+                }
             }
         }
     }
 }
 
-typedef decltype(kernel_qsa_topk_mask<half>)  kernel_qsa_topk_mask_h_t;
-typedef decltype(kernel_qsa_topk_mask<float>) kernel_qsa_topk_mask_f_t;
+typedef decltype(kernel_qsa_topk_mask<half,  false>) kernel_qsa_topk_mask_h_t;
+typedef decltype(kernel_qsa_topk_mask<float, false>) kernel_qsa_topk_mask_f_t;
 
-template [[host_name("kernel_qsa_topk_mask_f16")]] kernel kernel_qsa_topk_mask_h_t kernel_qsa_topk_mask<half>;
-template [[host_name("kernel_qsa_topk_mask_f32")]] kernel kernel_qsa_topk_mask_f_t kernel_qsa_topk_mask<float>;
+template [[host_name("kernel_qsa_topk_mask_f16")]] kernel kernel_qsa_topk_mask_h_t kernel_qsa_topk_mask<half,  false>;
+template [[host_name("kernel_qsa_topk_mask_f32")]] kernel kernel_qsa_topk_mask_f_t kernel_qsa_topk_mask<float, false>;
+template [[host_name("kernel_qsa_topk_mask_i32")]] kernel kernel_qsa_topk_mask_h_t kernel_qsa_topk_mask<half,  true>;

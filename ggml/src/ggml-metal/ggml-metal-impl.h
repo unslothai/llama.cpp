@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #ifndef GGML_METAL_IMPL
 #define GGML_METAL_IMPL
 
@@ -585,6 +587,7 @@ typedef struct {
     uint64_t nb_s2;
     uint64_t nb_i1;   // indexed bias: bins row of one query (0 without it)
     uint64_t nb_i3;
+    int32_t  mask_bits; // the mask holds one bit per cell (ggml_top_k_mask_bits): every listed cell is seen
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {
@@ -1585,6 +1588,7 @@ typedef struct {
     uint64_t nbm1;
     uint64_t nbm3;
     float    w_val;  // FC_lightning_indexer_w_const: every head weight
+    int32_t  m_range; // the mask holds the range [first, last) of the keys that a row sees (I32)
 } ggml_metal_kargs_lightning_indexer;
 
 typedef struct {

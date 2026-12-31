@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #ifdef GGML_SHARED
@@ -2708,7 +2710,7 @@ extern "C" {
             struct ggml_tensor  * extra);
 
     // the same selection over an all-zero mask, one bit per cell: I32 [n_kv/32, top_k->ne[1..3]], bit c%32 of word c/32 is set when
-    // cell c is kept. Only for the mask argument of ggml_flash_attn_ext (see there), ROCm backend only
+    // cell c is kept. Only for the mask argument of ggml_flash_attn_ext (see there), ROCm and Metal backends only
     GGML_API struct ggml_tensor * ggml_top_k_mask_bits(
             struct ggml_context * ctx,
             int64_t               n_kv,

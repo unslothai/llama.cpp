@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -616,7 +618,7 @@ kernel void kernel_flash_attn_ext_sel_tensor(
             const int i11 = ic + tiitg < args.n_kv_max_padded ? pidx[ic + tiitg] : -1;
 
             si[tiitg] = i11;
-            sm[tiitg] = i11 >= 0 ? (float) pm[i11] : -FLT_MAX/2;
+            sm[tiitg] = i11 >= 0 ? (args.mask_bits ? 0.0f : (float) pm[i11]) : -FLT_MAX/2;
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -925,7 +927,13 @@ kernel void kernel_flash_attn_ext_sel4_tensor(
         FOR_UNROLL (short c = 0; c < CS; ++c) {
             const int i11 = sc[c];
 
-            s[c] = row_ok && i11 >= 0 ? sl[tiisg*CS + c] + (float) pm[i11] : -INFINITY;
+            s[c] = -INFINITY;
+            if (row_ok && i11 >= 0) {
+                // the list holds the cells that any of the rows sees
+                const float x = !args.mask_bits ? (float) pm[i11] : (((device const uint *) pm)[i11/32] >> (i11%32)) & 1 ? 0.0f : -INFINITY;
+
+                s[c] = sl[tiisg*CS + c] + x;
+            }
 
             m = max(m, s[c]);
         }
