@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// How several chats share the steps of the server. Host arithmetic only, both parts are off by default.
+// How several chats share the steps of the server. Host arithmetic only, all parts are off by default.
 //
 // LLAMA_SERVER_WRITE_SHARE=P (percent, 1..90): while the prompt of one chat is read in several batches, the other chats keep
 //   writing with P percent of the time. Without it a writing chat gets one step per prompt batch (n_batch tokens), and its rows
@@ -11,6 +11,18 @@
 //   the server times the step for a few lengths once per number of chats, keeps the acceptance per draft position, and uses the
 //   length with the most tokens per millisecond. All chats of a step draft the same length, so their rows stay one micro batch.
 //   One chat alone and n-gram drafts keep their length. LLAMA_SPEC_DEPTH_LOAD=2:1,4:0 = fixed lengths from that many chats on.
+//
+// LLAMA_SERVER_PROMPT_SHARE=P (percent, 1..50): which prompts does the next step read when the prompts of several chats do not fit into
+//   one batch? Without it the first slot fills whole batches until its prompt is done, and the later ones get nothing, not even the
+//   response headers. With it the prompt that came first leads, and
+//   - waiting prompts of at most one micro batch go ahead: between two steps of the leader they get up to one micro batch together, and
+//     one that has begun goes on until it is read (its last tokens can need a step of their own),
+//   - a longer waiting prompt gets one step in 100/P (P = 25: one in four), the one that waited longest first. Only while the KV cache can
+//     hold the rest of all of them: one that does not fit would be read in part and then be paused or dropped.
+//   Such a step holds no tokens of the leader. A slow machine needs minutes for a full batch, and a prompt group needs micro batches of
+//   one chat.
+//   Counted in steps and not in time, so the order depends on the requests only. One prompt alone, prompts that all fit into one batch
+//   and prompts of at most one micro batch each are read as before.
 #pragma once
 
 #include <algorithm>
@@ -301,4 +313,102 @@ private:
     std::map<int32_t, state_t> state;
     std::vector<float> num, den;
     int32_t seen_chats = 0, seen_draft = -1, n_skip = 0;
+};
+
+struct server_prompt_share {
+    struct prompt {
+        int32_t id_slot   = -1;
+        int32_t id_task   = -1; // requests are numbered as they arrive
+        int64_t n_pending = 0;  // tokens left to read
+    };
+
+    int32_t pct = 0; // 0: off
+
+    static int32_t parse(const char * s) {
+        const int32_t v = s ? atoi(s) : 0;
+        return v <= 0 ? 0 : std::min(v, 50);
+    }
+
+    // the slots whose prompts the next step reads, in this order. Empty: all of them in slot order, as without the switch.
+    // n_room: tokens the batch can take. n_free: tokens the KV cache can still take
+    std::vector<int32_t> next(std::vector<prompt> p, int64_t n_room, int64_t n_ubatch, int64_t n_free) {
+        int64_t n_all = 0;
+        int64_t n_max = 0;
+        for (const auto & x : p) {
+            n_all += x.n_pending;
+            n_max  = std::max(n_max, x.n_pending);
+        }
+        if (pct <= 0 || p.size() < 2 || n_all <= n_room || n_max <= n_ubatch) {
+            served.clear();
+            begun.clear();
+            n_ahead     = 0;
+            n_lead_long = 0;
+            return {};
+        }
+        std::sort(p.begin(), p.end(), [](const prompt & a, const prompt & b) { return a.id_task < b.id_task; });
+        for (auto * m : { &served, &begun }) { // forget the prompts that are done
+            for (auto it = m->begin(); it != m->end();) {
+                const bool alive = std::any_of(p.begin(), p.end(), [&](const prompt & x) { return x.id_task == it->first; });
+                it = alive ? std::next(it) : m->erase(it);
+            }
+        }
+
+        std::vector<int32_t> res;
+        n_step++;
+
+        int64_t n = 0;
+        for (size_t i = 1; i < p.size(); ++i) {
+            const auto it      = begun.find(p[i].id_task);
+            const bool goes_on = it != begun.end() && p[i].n_pending < it->second;
+            // a step costs something even for a few tokens
+            const int64_t n_cost = goes_on ? 0 : std::max(p[i].n_pending, n_ubatch/8);
+            if (n + p[i].n_pending <= std::min(n_ubatch, n_room) && n_ahead + n_cost <= n_ubatch) {
+                res.push_back(p[i].id_slot);
+                begun[p[i].id_task] = p[i].n_pending;
+                n       += p[i].n_pending;
+                n_ahead += n_cost;
+            }
+        }
+        if (!res.empty()) {
+            n_short++;
+        }
+        if (res.empty() && n_all <= n_free && n_lead_long >= (100 + pct - 1)/pct - 1) {
+            const prompt * best = nullptr;
+            for (size_t i = 1; i < p.size(); ++i) {
+                if (p[i].n_pending > n_ubatch && (best == nullptr || last_served(p[i]) < last_served(*best))) {
+                    best = &p[i];
+                }
+            }
+            if (best != nullptr) {
+                res.push_back(best->id_slot);
+                served[best->id_task] = n_step;
+                n_lead_long = 0;
+                n_long++;
+            }
+        }
+        if (res.empty()) {
+            n_ahead = 0;
+            n_lead_long++;
+            // the last tokens of the leader can leave room in the batch: the others fill it in the order they came
+            for (const auto & x : p) {
+                res.push_back(x.id_slot);
+            }
+        }
+        return res;
+    }
+
+    int64_t n_short = 0; // steps for short waiting prompts
+    int64_t n_long  = 0; // steps for longer ones
+
+private:
+    int64_t last_served(const prompt & x) const {
+        const auto it = served.find(x.id_task);
+        return it == served.end() ? -1 : it->second;
+    }
+
+    int64_t n_step      = 0;
+    int64_t n_ahead     = 0; // tokens of short prompts since the last step of the leader
+    int64_t n_lead_long = 0; // steps of the leader since the last step for a longer prompt
+    std::map<int32_t, int64_t> served; // task -> its last step as a longer prompt
+    std::map<int32_t, int64_t> begun;  // task -> what it had left before its last step as a short prompt
 };
