@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Threads of a CPU graph wait for each other at every node. While other programs use the cores they must sleep there (GGML_CPU_SHARED_CORES), give the
+// Threads of a CPU graph wait for each other at every node. While other programs use the cores for longer they must sleep there (GGML_CPU_SHARED_CORES), give the
 // same results as one thread, and never miss a wake-up: with several numbers of threads, with a pool of their own and without.
 // test-cpu-shared-cores 0|1|2: the value of the switch, an own process for each
 #include "ggml.h"
@@ -42,6 +42,17 @@ static long n_sleeps() {
 #else
     return 0;
 #endif
+}
+
+static int n_runnable() {
+    int n = 0;
+    if (FILE * f = fopen("/proc/loadavg", "r")) {
+        if (fscanf(f, "%*s %*s %*s %d", &n) != 1) {
+            n = 0;
+        }
+        fclose(f);
+    }
+    return n;
 }
 
 struct net {
@@ -117,36 +128,31 @@ int main(int argc, char ** argv) {
     // other programs on every core
     std::atomic<bool> stop{false};
     std::vector<std::thread> others;
-    std::atomic<long> n_lost{0};
-    (void) n_lost; // Linux only
-    for (unsigned i = 0; i < 2*std::max(1u, std::thread::hardware_concurrency()); i++) {
-        others.emplace_back([&] {
+    const int n_cores = (int) std::max(1u, std::thread::hardware_concurrency());
+    for (int i = 0; i < 2*n_cores; i++) {
+        others.emplace_back([&stop] {
             while (!stop) {
             }
-#if defined(__linux__) && defined(RUSAGE_THREAD)
-            struct rusage ru;
-            if (getrusage(RUSAGE_THREAD, &ru) == 0) {
-                n_lost += ru.ru_nivcsw;
-            }
-#endif
         });
     }
     n = n_sleeps();
     int n_graphs = 0;
+    int n_run    = 0; // threads that want a core, as the kernel says
     for (const double t = now_ms(); now_ms() - t < 4000; n_graphs++) {
         assert(fast.run(n_max, pool) == want_fast);
+        if (n_run == 0 && now_ms() - t > 2000) {
+            n_run = n_runnable();
+        }
     }
     n = n_sleeps() - n;
     stop = true;
     for (auto & t : others) {
         t.join();
     }
-    printf("switch %s, other programs on every core: %d graphs in 4 s, %ld sleeps\n", mode, n_graphs, n);
-#if defined(__linux__)
-    if (strcmp(mode, "1") == 0 && n_lost > 0) { // else the kernel does not count lost cores
+    printf("switch %s, other programs on every core: %d graphs in 4 s, %ld sleeps, %d threads want one of %d cores\n", mode, n_graphs, n, n_run, n_cores);
+    if (strcmp(mode, "1") == 0 && n_run > n_cores) { // else the kernel does not say it
         assert(n >= 20);
     }
-#endif
     ggml_threadpool_free(pool);
     return 0;
 }
