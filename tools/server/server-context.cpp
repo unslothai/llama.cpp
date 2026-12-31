@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -1047,6 +1049,42 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 // server_context_impl (private implementation)
 //
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// MTP drafts per verify step when --spec-draft-n-max is not given. The generic default of 3 is slower than 2 on the
+// Qwen4-35B-A3B shape (qwen4exp, 256 experts, 2048 wide): its third draft is accepted too rarely to pay for the larger
+// verify batch. Other architectures and shapes keep the generic default. LLAMA_SPEC_MTP_SHAPE_DEFAULT=0 turns this off.
+static void server_mtp_default_n_max(common_params & params, const llama_model * model) {
+    if (params.speculative.draft.n_max_set) {
+        return;
+    }
+    const char * env = getenv("LLAMA_SPEC_MTP_SHAPE_DEFAULT");
+    if (env != nullptr && atoi(env) == 0) {
+        return;
+    }
+    char arch[64] = {0};
+    if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) < 0 || std::string(arch) != "qwen4exp") {
+        return;
+    }
+    char n_expert[32] = {0};
+    if (llama_model_meta_val_str(model, "qwen4exp.expert_count", n_expert, sizeof(n_expert)) < 0) {
+        return;
+    }
+    if (atoi(n_expert) != 256 || llama_model_n_embd(model) != 2048) {
+        return;
+    }
+    const int32_t n_max = 2;
+    if (params.speculative.draft.n_max != n_max) {
+        SRV_INF("MTP drafts %d by default for this model shape (was %d; --spec-draft-n-max sets it, LLAMA_SPEC_MTP_SHAPE_DEFAULT=0 keeps %d)\n",
+                n_max, params.speculative.draft.n_max, params.speculative.draft.n_max);
+        params.speculative.draft.n_max = n_max;
+        params.speculative.draft.n_min = std::min(params.speculative.draft.n_min, n_max);
+    }
+}
+// SPDX-SnippetEnd
+
 struct server_context_impl {
     friend struct server_context;
 
@@ -1365,6 +1403,10 @@ private:
         n_ctx = llama_n_ctx(ctx_tgt);
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
+
+        if (spec_mtp) {
+            server_mtp_default_n_max(params_base, model_tgt);
+        }
 
         if (has_spec) {
             // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
