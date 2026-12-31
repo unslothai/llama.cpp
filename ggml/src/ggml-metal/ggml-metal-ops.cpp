@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-ops.h"
 
 #include "ggml.h"
@@ -4212,6 +4214,37 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
     return n_kv_max;
 }
 
+// GGML_METAL_FA_SPARSE_TENSOR=N (default off): the sparse path takes the matrix units from N query rows on, 1 = from 32 rows on,
+// -1 = always. Same cells and mask as the vector kernels, 16-bit operands, 32-bit sums
+// returns the rows of the product: the heads that share a K/V head, rounded up to 8 or 16. 0 = the vector kernels
+static int ggml_metal_op_flash_attn_ext_sel_tensor_nh(const ggml_tensor * op, bool has_tensor) {
+    static const int rows_min = [] {
+        const char * env = getenv("GGML_METAL_FA_SPARSE_TENSOR");
+        const int n = env ? atoi(env) : 0;
+        return n == 1 ? 32 : n < 0 ? 1 : n;
+    }();
+
+    if (rows_min <= 0 || !has_tensor || op->op != GGML_OP_FLASH_ATTN_EXT || op->src[0]->ne[1] < rows_min) {
+        return 0;
+    }
+
+    float max_bias;
+    float logit_softcap;
+    memcpy(&max_bias,      ((const int32_t *) op->op_params) + 1, sizeof(max_bias));
+    memcpy(&logit_softcap, ((const int32_t *) op->op_params) + 2, sizeof(logit_softcap));
+
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+    const int64_t nh = op->src[0]->ne[2]/k->ne[2];
+
+    const bool ok = max_bias <= 0.0f && logit_softcap == 0.0f && !op->src[4] && !op->src[6] && op->src[3]->ne[2] == 1 &&
+        (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0) && k->type == v->type &&
+        (k->ne[0] == 128 || k->ne[0] == 256) && k->ne[0] == v->ne[0] && nh*k->ne[2] == op->src[0]->ne[2] && nh <= 16 &&
+        op->src[0]->nb[0] == sizeof(float);
+
+    return !ok ? 0 : nh <= 8 ? 8 : 16;
+}
+
 // in some models (e.g. MLA-based), V is a view of K (the first ne20 elements of each K row);
 // the dequantized V is then a view of the dequantized K and does not need its own dequant or scratch
 // - ref: https://github.com/ggml-org/llama.cpp/pull/13435
@@ -5411,6 +5444,13 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_op_concurrency_reset(ctx);
         }
 
+        const int nh_tensor = use_sparse ? ggml_metal_op_flash_attn_ext_sel_tensor_nh(op, props_dev->has_tensor) : 0;
+
+        ggml_metal_pipeline_with_params pipeline_tensor = {};
+        if (nh_tensor > 0) {
+            pipeline_tensor = ggml_metal_library_get_pipeline_flash_attn_ext_sel_tensor(lib, op, nh_tensor);
+        }
+
         // note: for simplicity assume the K is larger or equal than V
         GGML_ASSERT(ne10 >= ne20);
 
@@ -5519,6 +5559,41 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.nb_i3         =*/ nb_i3,
         };
         ggml_metal_op_flash_attn_ext_set_ib(args, ib_tab, ne01);
+
+        if (pipeline_tensor.pipeline) {
+            static const bool logged = [] {
+                GGML_LOG_INFO("ggml_metal: the sparse attention path uses the matrix units (GGML_METAL_FA_SPARSE_TENSOR)\n");
+                return true;
+            }();
+            (void) logged;
+
+            constexpr int64_t C   = 64;
+            constexpr int64_t NSG = 4;
+
+            const auto & pipeline = pipeline_tensor;
+
+            GGML_ASSERT(NSG*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+
+            const int64_t H = nh_tensor;
+            const size_t smem = GGML_PAD((size_t) (H*ne00*2 + NSG*H*C*4 + H*C*2 + C*4 + C*4 + H*4 + 4), 16);
+
+            GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_k,    2);
+            ggml_metal_encoder_set_buffer  (enc, bid_v,    3);
+            ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
+            ggml_metal_encoder_set_buffer  (enc, bid_idx,  5);
+            ggml_metal_encoder_set_buffer  (enc, bid_dst,  6);
+
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne12, ne03, 32*NSG, 1, 1);
+
+            return 1;
+        }
 
         auto pipeline = has_hot ?
             ggml_metal_library_get_pipeline_flash_attn_ext_vec_hot(lib, op, has_mask, has_sinks, has_bias, has_scap, cfg.NE, nsg, nwg) :

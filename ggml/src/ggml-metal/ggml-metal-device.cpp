@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-device.h"
 #include "ggml-metal-common.h"
 
@@ -2461,6 +2463,26 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
     }
 
     GGML_UNUSED(op);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sel_tensor(
+        ggml_metal_library_t lib,
+        const ggml_tensor * op,
+        int32_t nh) {
+    char name[256];
+
+    snprintf(name, 256, "kernel_flash_attn_ext_sel_tensor_%s_dk%d_h%d", ggml_type_name(op->src[1]->type), (int) op->src[1]->ne[0], nh);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        // an older OS does not have the kernel
+        if (!ggml_metal_library_has_function(lib, name)) {
+            return res;
+        }
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
 
     return res;
 }
