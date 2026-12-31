@@ -4,6 +4,13 @@
 #include "common-context.cuh"
 #include "ggml-backend-impl.h"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include <unordered_map>
+
+using ggml_cuda_qsa_plans = std::unordered_map<const ggml_tensor *, ggml_tensor *>;
+void ggml_cuda_qsa_checkpoint(ggml_cuda_qsa_plans & saved, bool restore);
+#endif
+
 // FLASH_ATTN_EXT masked by a TOP_K_MASK: a one-query sparse gather lists the picked cells directly, other kernels get the dense
 // mask at the attention node. GGML_CUDA_QSA_TOPK_SPARSE=0 turns it off.
 
