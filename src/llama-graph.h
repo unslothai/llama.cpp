@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama-arch.h"
@@ -1226,6 +1228,14 @@ struct llm_graph_context {
     ggml_tensor * build_draft_head(
               ggml_tensor * w,
               ggml_tensor * cur) const;
+
+    // the same logits from views of the subset's row ranges of w (LLAMA_MTP_DRAFT_HEAD_VIEW, no copy of the rows)
+    ggml_tensor * build_draft_head_view(
+              ggml_tensor * w,
+              ggml_tensor * cur,
+              ggml_tensor * w_s,
+              ggml_tensor * d2t,
+              const std::vector<std::pair<int64_t, int64_t>> & runs) const;
 
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
