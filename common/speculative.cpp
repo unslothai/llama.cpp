@@ -1711,6 +1711,15 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     int32_t                cut_many = 2; // LLAMA_DSPARK_P_CUM_MANY: tokens each while several sequences draft
     std::vector<uint64_t>  n_cut_len;    // drafts by length
 
+    // LLAMA_DSPARK_GROW=N or N:K (default off): a block has N tokens and grows to n_max once K drafts in a row (default 2) were kept whole,
+    // as in a copied text; the first draft with a refused token brings N back. The drafter pays for every place of its block, so a long
+    // block is only drafted where long drafts are kept
+    int32_t              grow_from = 0;
+    int32_t              grow_need = 2;
+    std::vector<int32_t> n_whole; // per sequence: drafts kept whole in a row
+    std::vector<int32_t> n_sent;  // per sequence: tokens of the last draft
+    std::vector<int32_t> n_asked; // per sequence: places of its block
+
     common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
     {
@@ -1757,6 +1766,18 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
+
+        if (const char * env = getenv("LLAMA_DSPARK_GROW")) {
+            const char * sep = strchr(env, ':');
+            grow_from = has_markov_context && atoi(env) > 0 && atoi(env) < this->params.n_max ? atoi(env) : 0;
+            grow_need = sep != nullptr ? std::max(1, atoi(sep + 1)) : 2;
+            if (grow_from > 0) {
+                LOG_WRN("%s: LLAMA_DSPARK_GROW=%s: blocks of %d tokens, %d after %d drafts kept whole\n", __func__, env, grow_from, this->params.n_max, grow_need);
+            }
+        }
+        n_whole.assign(n_seq, 0);
+        n_sent .assign(n_seq, 0);
+        n_asked.assign(n_seq, 0);
 
         const char * env_cut = getenv("LLAMA_DSPARK_P_CUM");
         if (chain_cut.parse(env_cut) && !has_markov_context) {
@@ -1825,7 +1846,26 @@ public:
             draw_seed[seq_id] = -1;
         }
 
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            n_whole[seq_id] = 0;
+            n_sent [seq_id] = 0;
+        }
+
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (grow_from > 0 && seq_id >= 0 && seq_id < (llama_seq_id) n_seq && n_sent[seq_id] > 0) {
+            // a draft that the rule of LLAMA_DSPARK_P_CUM ended early says nothing about longer ones
+            if (is_other || n_accepted < n_sent[seq_id]) {
+                n_whole[seq_id] = 0;
+            } else if (n_sent[seq_id] >= std::min(grow_from, n_asked[seq_id])) {
+                n_whole[seq_id]++;
+            }
+            n_sent[seq_id] = 0;
+        }
+
+        common_speculative_impl_draft_dflash::accept(seq_id, n_accepted, is_other);
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1842,6 +1882,14 @@ public:
         std::vector<bool>    sampled    (n_seq,  false);
 
         block_state.clear();
+
+        // the graph takes blocks of one size: they are long only when every drafting sequence has earned it
+        int32_t n_draft_all = params.n_max;
+        for (llama_seq_id seq_id = 0; grow_from > 0 && seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (dparams[seq_id].drafting && n_whole[seq_id] < grow_need) {
+                n_draft_all = grow_from;
+            }
+        }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -1872,7 +1920,9 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = n_draft_all;
+            n_asked[seq_id] = n_draft;
+            n_sent [seq_id] = 0;
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
@@ -1976,6 +2026,7 @@ public:
                     result.clear();
                     dp.result_q->clear();
                 }
+                n_sent[seq_id] = (int32_t) result.size();
                 continue;
             } else if (has_markov_context) {
                 // greedy drafts: the tokens the graph drew (argmax), read from h_nextn
@@ -1995,6 +2046,7 @@ public:
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
                 }
+                n_sent[seq_id] = (int32_t) result.size();
                 continue;
             }
 
