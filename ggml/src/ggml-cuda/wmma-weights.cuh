@@ -41,6 +41,8 @@ template <typename V> static __device__ __forceinline__ V moe_here(V v) {
     return v;
 }
 
+#include "wmma-gfx11.cuh"
+
 #if defined(__GFX12__)
 #define MOE_FFN_WMMA_DEVICE
 
