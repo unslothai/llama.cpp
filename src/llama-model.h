@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-hparams.h"
+#include "llama-lookahead.h"
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
@@ -1023,6 +1026,12 @@ struct llama_model {
 
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
+
+    // LLAMA_LAZY_LOOKAHEAD, LLAMA_LAZY_READ_ONCE: background reads of the table in can_prefetch, null if off
+    std::unique_ptr<llama_row_lookahead> lookahead;
+
+    // the rows of the lazily read table that tokens[n_prev, n_tokens) select, empty if the model does not support the lookahead
+    virtual std::vector<int32_t> lookahead_rows(const llama_token * tokens, size_t n_tokens, size_t n_prev) const;
 
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;

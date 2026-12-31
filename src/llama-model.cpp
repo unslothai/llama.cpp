@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -1588,7 +1590,15 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
 }
 
+std::vector<int32_t> llama_model::lookahead_rows(const llama_token * tokens, size_t n_tokens, size_t n_prev) const {
+    GGML_UNUSED(tokens);
+    GGML_UNUSED(n_tokens);
+    GGML_UNUSED(n_prev);
+    return {};
+}
+
 llama_model::~llama_model() {
+    lookahead.reset(); // before the mappings
     for (auto * lora : loras) {
         delete lora;
     }
@@ -2035,6 +2045,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
 
         can_prefetch.insert(per_layer_tok_embd);
+
+        if (llama_row_lookahead::n_max() > 0 || llama_row_lookahead::read_once_reserve() > 0) {
+            lookahead = std::make_unique<llama_row_lookahead>(per_layer_tok_embd);
+        }
     }
 
     // populate tensors_by_name
@@ -3798,6 +3812,47 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
 int32_t llama_model_n_expert(const struct llama_model * model) {
     return model->hparams.n_expert;
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+size_t llama_model_lookahead_n_tokens(const struct llama_model * model) {
+    const llama_token token = 0;
+    return model->lookahead && !model->lookahead_rows(&token, 1, 0).empty() ? llama_row_lookahead::n_max() : 0;
+}
+
+void llama_model_lookahead(const struct llama_model * model, llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, size_t n_tokens, size_t n_prev) {
+    if (!model->lookahead || llama_row_lookahead::n_max() == 0) {
+        return;
+    }
+    // in small parts, so that the rows of the next tokens come first
+    const size_t n_part = 512;
+    for (size_t i = n_prev; i < n_tokens; i += n_part) {
+        const size_t n_ctx = std::min<size_t>(i, 2);
+        const size_t n     = std::min(n_part, n_tokens - i);
+        model->lookahead->push(seq_id, pos + (llama_pos) (i - n_prev), n, model->lookahead_rows(tokens + i - n_ctx, n + n_ctx, n_ctx));
+    }
+}
+
+void llama_model_lookahead_read_once(const struct llama_model * model) {
+    if (model->lookahead) {
+        size_t n_mapped = 0;
+        for (const auto & [name, t] : model->tensors_by_name) {
+            if (t != model->per_layer_tok_embd && t->buffer && !t->view_src && strstr(ggml_backend_buffer_name(t->buffer), "_Mapped")) {
+                n_mapped += ggml_nbytes(t);
+            }
+        }
+        model->lookahead->read_once(n_mapped);
+    }
+}
+
+void llama_model_lookahead_clear(const struct llama_model * model, llama_seq_id seq_id) {
+    if (model->lookahead) {
+        model->lookahead->clear(seq_id);
+    }
+}
+// SPDX-SnippetEnd
 
 size_t llama_model_lazy_size(const struct llama_model * model) {
     return model->lazy_size();
