@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "server-task.h"
@@ -125,9 +127,10 @@ public:
 
     // for metrics
     // a task waits to be processed
+    // also true when the server stops: whoever asks is doing work for later
     bool has_queued() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
-        return !queue_tasks.empty();
+        return !queue_tasks.empty() || !running;
     }
 
     // whether a deferred task meets the condition

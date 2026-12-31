@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #ifndef LLAMA_H
 #define LLAMA_H
 
@@ -1110,6 +1112,17 @@ extern "C" {
                           size_t   size,
                     llama_seq_id   seq_id,
            llama_state_seq_flags   flags);
+
+    // Writes only the bytes [beg, end) of what llama_state_seq_get_data_ext puts into dst (the buffer of the whole state, `size` bytes), so that a
+    // state can be copied in steps while the sequence does not change. Host memory only. Returns the size of the whole state, 0 on error.
+    LLAMA_API size_t llama_state_seq_get_data_part(
+            struct llama_context * ctx,
+                         uint8_t * dst,
+                          size_t   size,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags,
+                          size_t   beg,
+                          size_t   end);
 
     LLAMA_API size_t llama_state_seq_set_data_ext(
             struct llama_context * ctx,
