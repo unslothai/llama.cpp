@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // Note: porting this file to C++ is a work in progress
 
 #ifdef _WIN32
@@ -2379,6 +2381,15 @@ static void ggml_backend_sched_on_realloc(ggml_backend_sched_t sched, bool backe
     }
 }
 
+// GGML_ALLOC_PLANS_COPIES=1 (default off): keep the plans with several input copies too, where each new plan waits for all cards. One plan serves
+// all copies: they are leafs with memory of their own that is never given away, and the one in use is also a node at a fixed place
+static void ggml_backend_sched_keep_plans_of_copies(ggml_backend_sched_t sched) {
+    if (sched->n_copies > 1) {
+        const char * keep = getenv("GGML_ALLOC_PLANS_COPIES");
+        ggml_gallocr_set_keep_plans(sched->galloc, keep && atoi(keep) != 0);
+    }
+}
+
 static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
     size_t size = 0;
     for (int i = 0; i < sched->n_backends; i++) {
@@ -3974,9 +3985,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     }
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
-    if (sched->n_copies > 1) {
-        ggml_gallocr_set_keep_plans(sched->galloc, false); // the copies take turns as sources of the same graph
-    }
+    ggml_backend_sched_keep_plans_of_copies(sched);
     sched->op_offload = op_offload;
 
     {
@@ -4160,9 +4169,7 @@ ggml_backend_sched_t ggml_backend_sched_new_child(
 
     ggml_gallocr_free(sched->galloc);
     sched->galloc = ggml_gallocr_new_child(parent->galloc);
-    if (sched->n_copies > 1) {
-        ggml_gallocr_set_keep_plans(sched->galloc, false);
-    }
+    ggml_backend_sched_keep_plans_of_copies(sched);
 
     return sched;
 }

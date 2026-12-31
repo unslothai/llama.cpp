@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "ggml-cpp.h"
@@ -2442,6 +2444,87 @@ static void test_sched_share_buffers_stale_plan() {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// two devices, four input copies: one plan serves the copies in turn, and steps of another shape do not cost the growing prompt steps a new plan
+static void test_sched_keeps_plans_with_copies(bool keeps) {
+#ifdef _WIN32
+    _putenv_s("GGML_ALLOC_PLANS_COPIES", keeps ? "1" : "0");
+#else
+    setenv("GGML_ALLOC_PLANS_COPIES", keeps ? "1" : "0", 1);
+#endif
+
+    dummy_backend backend_0 = dummy_backend_init(SIZE_MAX);
+    dummy_backend backend_1 = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backends[2] = { &backend_0.context->backend, &backend_1.context->backend };
+    ggml_backend_buffer_type_t bufts[2]    = { &backend_0.buffer_type,      &backend_1.buffer_type      };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 256, /*parallel =*/ true, false));
+    const int n_copies = ggml_backend_sched_get_n_copies(sched.get());
+    if (n_copies < 2) {
+        return; // built with GGML_SCHED_MAX_COPIES=1
+    }
+
+    int n_plans = 0;
+    ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * data) { ++*(int *) data; }, &n_plans);
+
+    // returns the place of the input that the second device reads in this step
+    const auto step = [&](int n_nodes, int64_t size, bool reserve) -> const char * {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * mask = make_input_1d(ctx, size);
+        ggml_tensor * x    = make_input_1d(ctx, size);
+        for (int i = 0; i < n_nodes; i++) {
+            x = ggml_add(ctx, x, mask);
+        }
+        ggml_set_output(x);
+        ggml_build_forward_expand(graph, x);
+        ggml_backend_sched_reset(sched.get());
+        for (int i = 0; i < n_nodes; i++) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), graph->nodes[i], backends[i >= n_nodes/2]);
+        }
+        if (reserve) {
+            GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+            return nullptr;
+        }
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+        const ggml_tensor * in = graph->nodes[n_nodes/2]->src[1];
+        for (int i = 0; i < n_nodes; i++) {
+            const ggml_tensor * t = graph->nodes[i];
+            GGML_ASSERT(t->buffer != nullptr && ggml_backend_buffer_get_type(t->buffer) == bufts[i >= n_nodes/2]);
+            GGML_ASSERT((const char *) t->data + ggml_nbytes(t) <=
+                (const char *) ggml_backend_buffer_get_base(t->buffer) + ggml_backend_buffer_get_size(t->buffer));
+            for (const ggml_tensor * s : { (const ggml_tensor *) graph->nodes[0]->src[0], (const ggml_tensor *) graph->nodes[0]->src[1], in }) {
+                GGML_ASSERT(t->buffer != s->buffer || (const char *) t->data + ggml_nbytes(t) <= (const char *) s->data ||
+                    (const char *) s->data + ggml_nbytes(s) <= (const char *) t->data);
+            }
+        }
+        return (const char *) in->data;
+    };
+
+    step(20, 256, true);
+    std::vector<const char *> at;
+    for (int i = 0; i < 2*n_copies; i++) {
+        at.push_back(step(20, 256, false));
+    }
+    GGML_ASSERT(n_plans == 0);
+    for (int i = 0; i < n_copies; i++) {
+        GGML_ASSERT(at[i] == at[i + n_copies]); // the same copy at the same place
+        for (int j = 0; j < i; j++) {
+            GGML_ASSERT(at[i] >= at[j] + 256*sizeof(float) || at[j] >= at[i] + 256*sizeof(float));
+        }
+    }
+
+    for (int64_t size : { 48, 64, 96, 128, 256 }) {
+        step(24, 8, false);
+        step(20, size - 8, false);
+        step(22, size - 8, false);
+        step(20, size, false);
+    }
+    GGML_ASSERT(keeps ? n_plans <= 7 : n_plans >= 20);
+}
+// SPDX-SnippetEnd
+
 static void test_sched_keeps_plans() {
     // read when a scheduler is created
     const char * env_before = getenv("GGML_ALLOC_PLANS");
@@ -3119,6 +3202,8 @@ int main() {
     run("test_sched_compact_plans", test_sched_compact_plans);
     run("test_kept_plans_base_is_dropped", test_kept_plans_base_is_dropped);
     run("test_kept_plans_same_sources", test_kept_plans_same_sources);
+    run("test_sched_keeps_plans_with_copies on",  [] { test_sched_keeps_plans_with_copies(true); });
+    run("test_sched_keeps_plans_with_copies off", [] { test_sched_keeps_plans_with_copies(false); });
     run("test_plan_of_another_graph", test_plan_of_another_graph);
     run("test_plan_in_place_of_a_smaller_source", test_plan_in_place_of_a_smaller_source);
     run("test_plan_in_place_of_a_source_read_twice", test_plan_in_place_of_a_source_read_twice);
