@@ -1144,6 +1144,19 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
+    // A short prompt or a victim selected around `keep` leaves RAM just like pop_oldest().
+    // Do not save the obsolete prefixes removed above.
+    const auto evict = [&](decltype(states)::iterator it) {
+        static const bool save = [] {
+            const char * env = getenv("LLAMA_SERVER_CACHE_DISK_EVICT");
+            return env == nullptr || *env == '\0' || atoi(env) != 0;
+        }();
+        if (save) {
+            save_to_disk(*it);
+        }
+        states.erase(it);
+    };
+
     // the same for a cached prompt that would go, or for the new copy in its place. false: no room this way, it has to go
     const auto spare = [&](server_prompt_cache_state & state) {
         if (ckpt_keep == 0) {
@@ -1155,11 +1168,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
         // a short one, such as the request for a title, goes before a long chat: it holds two states of a hybrid model too, but reading it again costs little
         const auto it = std::find_if(states.begin(), states.end(), [&](const auto & cur) {
-            return &cur != keep && cur.prompt.n_tokens() <= 1024 && cur.prompt.n_tokens() < state.prompt.n_tokens()/8;
+            return &cur != keep && is_short(cur.prompt.n_tokens(), state.prompt.n_tokens());
         });
         if (it != states.end()) {
             SRV_TRC(" - removing a short cached prompt with length %d before a chat with %d\n", it->prompt.n_tokens(), state.prompt.n_tokens());
-            states.erase(it);
+            evict(it);
             return true;
         }
         const size_t others = size_before();
@@ -1176,6 +1189,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
                 ++it;
             }
             if (it == states.end()) {
+                // room for both with fewer checkpoints, but `keep` gives up none for a short prompt
+                if (!is_short(prompt.n_tokens(), keep->prompt.n_tokens()) && spare(states.front())) {
+                    continue;
+                }
                 // only `keep` is left: keep whichever of the two costs more to re-process
                 if (keep->prompt.n_tokens() >= prompt.n_tokens()) {
                     SRV_WRN(" - not caching this prompt (%d tokens, %.3f MiB): it would evict the cached prompt the next task restores (%d tokens)\n",
@@ -1192,7 +1209,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     it->size() / (1024.0 * 1024.0));
 
-            states.erase(it);
+            evict(it);
         }
     }
 
@@ -1201,6 +1218,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         while (!states.empty() && size_before() + state_size_new > limit_size) {
             if (spare(states.front())) {
                 continue;
+            }
+            if (can_stay && ckpt_keep > 0 && !is_short(states.front().prompt.n_tokens(), prompt.n_tokens())) {
+                SRV_TRC(" - not caching a prompt with length %d in place of a chat with %d\n", prompt.n_tokens(), states.front().prompt.n_tokens());
+                refused = true;
+                return nullptr;
             }
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     states.front().size() / (1024.0 * 1024.0));
@@ -1624,6 +1646,18 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     bool update_cache = false;
 
+    // a free slot whose prompt is short next to the one of `chat`: empty, or a request such as the one for a title
+    const auto slot_of_short = [&](const server_slot_info & chat) -> const server_slot_info * {
+        if (prompt_cache != nullptr && prompt_cache->ckpt_keep > 0) {
+            for (const auto * slot : get_free_slot_infos(slots, slots.size(), -1)) {
+                if (server_prompt_cache::is_short(slot->prompt->n_tokens(), chat.prompt->n_tokens())) {
+                    return slot;
+                }
+            }
+        }
+        return nullptr;
+    };
+
     // a new request would take the cells that a paused request needs to resume, so it waits
     for (const auto & slot : slots) {
         if (slot.is_paused && !can_pass_paused(slots, task, n_release, n_ctx)) {
@@ -1696,6 +1730,15 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
         }
 
+        // a title request starts with the system prompt of a chat, but that is no reason to put the whole chat out of its slot
+        if (ret != nullptr && task.id_slot == -1 && server_prompt_cache::is_short(task.tokens.size(), ret->prompt->n_tokens())) {
+            if (const auto * slot = slot_of_short(*ret)) {
+                SLT_TRC(*ret, "a chat with %d tokens stays, the request with %d takes slot %d\n", ret->prompt->n_tokens(), (int) task.tokens.size(), slot->id);
+                ret = slot;
+                f_sim_best = float(ret->prompt->tokens.get_common_prefix(task.tokens)) / task.tokens.size();
+            }
+        }
+
         if (ret != nullptr) {
             // empty slot: nothing to keep, avoid 0/0
             const float f_keep = ret->prompt->tokens.size() > 0 ?
@@ -1715,10 +1758,15 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // find an empty slot, or the one that has been least recently used
     if (ret == nullptr) {
-        const auto free_slots = get_free_slot_infos(slots, 1, -1);
+        const auto free_slots = get_free_slot_infos(slots, slots.size(), -1);
 
         if (!free_slots.empty()) {
             ret = free_slots[0];
+
+            // a long chat stays if the slot of a short prompt, such as the request for a title, is free as well
+            if (const auto * slot = slot_of_short(*ret)) {
+                ret = slot;
+            }
 
             SLT_INF(*ret, "selected slot by LRU, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt->n_tokens(), ret->t_last_used);
 

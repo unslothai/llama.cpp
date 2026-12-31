@@ -396,10 +396,18 @@ struct server_prompt_cache {
 
     // env: LLAMA_SERVER_CACHE_KEEP_CKPT, 2 by default. When the cache is full, the oldest prompt gives up its older checkpoints but this many before it goes
     // as a whole, and a new one too if that saves a prompt worth it. Its next message starts from the last two (the last user message and the newest).
-    // Short prompts (at most 1024 tokens and 1/8 of the oldest one) go before it.
+    // Short prompts (at most 1024 tokens and 1/8 of the oldest one) go before it, and the entry that the next task restores stays (`keep`).
     // 0: whole prompts go and one that is too large with all its checkpoints is not cached, as before
     size_t ckpt_keep = get_ckpt_keep();
     static size_t get_ckpt_keep();
+
+    // a prompt of n tokens is not worth much next to a chat of n_chat: reading it again costs little
+    static bool is_short(int n, int n_chat) {
+        return n <= 1024 && n < n_chat/8;
+    }
+
+    // the prompt that alloc() gets can stay in its slot: no other chat goes for it, alloc() refuses it then (`refused`)
+    bool can_stay = false;
 
     // env: LLAMA_SERVER_CACHE_HYBRID_KEEP=1 turns on both switches below; each one also has its own variable.
     // both are default off, and with both off the cache behaves exactly as before.

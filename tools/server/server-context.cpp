@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -3431,7 +3433,7 @@ private:
     }
 
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
-    // need_cells = false: a chat that the cache does not take (--cache-ram or the RAM of the system is too small for it) stays in its slot, its cells are taken when a prompt needs them (try_clear_idle_slots)
+    // need_cells = false: a chat that the cache does not take (--cache-ram or the RAM of the system is too small for it, or another chat would have to go) stays in its slot, its cells are taken when a prompt needs them (try_clear_idle_slots)
     void cache_idle_slots(int32_t id_slot_keep = -1, bool need_cells = true) {
         if (!params_base.cache_idle_slots) {
             return;
@@ -3441,11 +3443,13 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                prompt_cache->refused = false;
+                prompt_cache->refused  = false;
+                prompt_cache->can_stay = !need_cells && ckpt_ram_keep > 0;
                 if (save_prompt(slot)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
                 }
+                prompt_cache->can_stay = false;
 
                 if (params_base.kv_unified && (need_cells || ckpt_ram_keep == 0 || !prompt_cache->refused)) {
                     // [TAG_IDLE_SLOT_CLEAR]
@@ -3464,7 +3468,7 @@ private:
         // LLAMA_SERVER_CACHE_KEEP_NEXT: the slot's prompt is saved before the task's best cached prompt is restored,
         // and making room for the save evicted the oldest entry first. with --cache-ram near one long state, a short
         // request between two agent turns pushed out the state the next turn was about to restore.
-        if (prompt_cache->keep_next) {
+        if (prompt_cache->keep_next || prompt_cache->ckpt_keep > 0) {
             int lcp = 0;
             float f_keep = -1.0f;
             const auto it_next = prompt_cache->find_better(slot.prompt, task.tokens, get_task_lora(task), lcp, f_keep);

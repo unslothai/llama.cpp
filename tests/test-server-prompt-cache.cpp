@@ -139,6 +139,34 @@ static void test_ckpt_keep(testing & t) {
         t.assert_true("the oldest went", find(other, 100000) == nullptr && find(other, 400000) != nullptr && find(other, 200000) != nullptr);
     }
     {
+        // no room for a second chat: it stays in its slot if it can, else the oldest one goes. A short prompt goes in any case
+        auto cache = make(300, 2);
+        cache.alloc(a, 100, 0);
+        cache.can_stay = true;
+        t.assert_true("refused", cache.alloc(b, 100, 0) == nullptr && cache.refused);
+        t.assert_true("the first chat stays", find(cache, 100000) != nullptr);
+        cache.can_stay = false;
+        t.assert_true("cached", cache.alloc(b, 100, 0) != nullptr && !cache.refused);
+        t.assert_true("the first chat went", find(cache, 100000) == nullptr);
+        auto other = make(300, 2);
+        other.alloc(title, 100, 0);
+        other.can_stay = true;
+        t.assert_true("in place of a title", other.alloc(b, 100, 0) != nullptr && find(other, 300000) == nullptr);
+    }
+    {
+        // the next task restores the chat in the cache: the prompt of its slot does not push it out
+        auto cache = make(300, 2);
+        cache.alloc(a, 100, 0);
+        cache.keep = &cache.states.front();
+        t.assert_true("a title is not cached", cache.alloc(title, 100, 0) == nullptr);
+        t.assert_true("the chat stays", find(cache, 100000) != nullptr);
+        auto both = make(440, 2);
+        both.alloc(a, 100, 0);
+        both.keep = &both.states.front();
+        t.assert_true("room for a second chat", both.alloc(b, 100, 0) != nullptr);
+        t.assert_true("two checkpoints each", n(find(both, 100000)) == 2 && n(find(both, 200000)) == 2);
+    }
+    {
         // still no room: the oldest one goes
         auto cache = make(300, 2);
         cache.alloc(a, 100, 0);
@@ -186,6 +214,40 @@ static void test_ckpt_trim(testing & t) {
         const auto * cur = cache.alloc(prompt, 100, 0);
         t.assert_true("on, no limit: cached with all checkpoints", cur != nullptr && cur->prompt.checkpoints.size() == 3);
     }
+}
+
+// a new request takes the slot of a short prompt, not the one of a chat that waits longer
+static void test_slot_of_short_prompt(testing & t) {
+    server_slot_sched sched;
+    sched.slot_prompt_similarity = 0.1f;
+    const auto chat  = make_prompt(2000, 100000, {});
+    const auto title = make_prompt(90, 300000, {});
+    const auto other = make_prompt(1900, 400000, {});
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.tokens = make_prompt(2100, 200000, {}).tokens.clone();
+    const auto run = [&](const server_prompt & second, size_t keep) {
+        auto cache = make_cache(0, false, false);
+        cache.ckpt_keep = keep;
+        std::vector<server_slot_info> slots(2);
+        slots[0].id = 0; slots[0].prompt = &chat;   slots[0].t_last_used = 1; slots[0].n_ctx = 4096;
+        slots[1].id = 1; slots[1].prompt = &second; slots[1].t_last_used = 2; slots[1].n_ctx = 4096;
+        return sched.select(slots, task, {}, &cache, 0, 4096).id_slot;
+    };
+    t.assert_equal("the slot of the title",  1, run(title, 2));
+    t.assert_equal("two chats: the older one", 0, run(other, 2));
+    t.assert_equal("0: the older one",       0, run(title, 0));
+
+    // a title request that shares its first tokens with both chats, of which one is in the prompt cache
+    task.tokens = make_prompt(130, 100000, {}).tokens.clone();
+    const auto empty = make_prompt(0, 0, {});
+    t.assert_equal("an empty slot, not the one of the chat", 1, run(empty, 2));
+    t.assert_equal("a short prompt, not the chat",           1, run(title, 2));
+    t.assert_equal("two chats: the one that it shares with", 0, run(other, 2));
+    t.assert_equal("0: the one that it shares with",         0, run(empty, 0));
+
+    // the next message of the chat still takes its slot
+    task.tokens = make_prompt(2100, 100000, {}).tokens.clone();
+    t.assert_equal("the slot of its chat", 0, run(empty, 2));
 }
 
 static void test_keep_next(testing & t) {
@@ -309,6 +371,7 @@ int main(int argc, char ** argv) {
 
     t.test("ckpt_trim", test_ckpt_trim);
     t.test("ckpt_keep", test_ckpt_keep);
+    t.test("slot of a short prompt", test_slot_of_short_prompt);
     t.test("keep_next", test_keep_next);
     t.test("both",      test_both);
     t.test("env",       test_env);

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import glob
 import os
 import shutil
@@ -179,6 +181,39 @@ def test_cache_disk_ram_eviction():
     assert size_saved > 1000000
     assert get_metric("save_bytes_total") == size_saved
     assert get_metric("loads_total") == 0
+
+
+def test_cache_disk_evict_next():
+    # Each fits, but not both. The larger B displaces A just as an edit of A arrives.
+    server.cache_ram = 2
+    server.n_ctx = 2048
+    server.cache_disk_min_tokens = 1024
+    server.start()
+    process_prompt(PROMPT_A * 8)
+    process_prompt(PROMPT_B * 9)
+    assert len(cache_files()) == 0
+
+    edit = PROMPT_A * 6 + [7, 8, 9]
+    timings = process_prompt(edit)
+    assert get_metric("saves_total") == 1
+    assert get_metric("loads_total") == 1
+    assert timings["cache_n"] == 1200
+    assert timings["prompt_n"] == 3
+
+
+def test_cache_disk_evict_short():
+    # A and B fit together after dropping the short entry between them.
+    server.cache_ram = 2
+    server.n_ctx = 2048
+    server.start()
+    short = [6] * 100
+    process_prompt(PROMPT_A * 7)
+    process_prompt(short)
+    process_prompt(PROMPT_B * 9)
+    process_prompt([9] * 8)
+    assert get_metric("saves_total") == 1
+    assert process_prompt(short + [7])["cache_n"] == len(short)
+    assert get_metric("loads_total") == 1
 
 
 def test_cache_disk_skip_metrics():
