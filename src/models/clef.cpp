@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 
 #include "llama-ext.h"
@@ -190,7 +192,8 @@ static clef_spans clef_get_spans(const llama_ubatch & ubatch) {
 
 // the head is sized for n_spans = min(n_tokens, LLAMA_MAX_DECISION_SPANS), so its graph depends only on n_tokens
 // n_spans counts questions and options, each question has an option, so there is always a spare question for the padding options
-static size_t clef_n_questions(int64_t n_spans) { return n_spans / 2 + 1; }
+// (one token: too short for a question, but unusable spans still count as one)
+static size_t clef_n_questions(int64_t n_spans) { return std::max<int64_t>(n_spans / 2, 1) + 1; }
 static size_t clef_n_options  (int64_t n_spans) { return std::max<int64_t>(n_spans - 1, 1); }
 
 // pooling matrices and indices computed from the spans
