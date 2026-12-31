@@ -45,7 +45,8 @@ extern "C" int pthread_create(pthread_t * thread, const pthread_attr_t * attr, v
     return real(thread, attr, fn, arg);
 }
 
-void * operator new(size_t size) {
+#define NOINLINE __attribute__((noinline)) // gcc takes an inlined free() for a mismatch
+NOINLINE void * operator new(size_t size) {
     if (n_news_left == 0) {
         n_news_left = -1; // one failure
         n_refused++;
@@ -57,10 +58,10 @@ void * operator new(size_t size) {
     }
     throw std::bad_alloc();
 }
-void * operator new(size_t size, const std::nothrow_t &) noexcept { return malloc(size ? size : 1); }
-void operator delete(void * p) noexcept { free(p); }
-void operator delete(void * p, const std::nothrow_t &) noexcept { free(p); }
-void operator delete(void * p, size_t) noexcept { free(p); }
+NOINLINE void * operator new(size_t size, const std::nothrow_t &) noexcept { return malloc(size ? size : 1); }
+NOINLINE void operator delete(void * p) noexcept { free(p); }
+NOINLINE void operator delete(void * p, const std::nothrow_t &) noexcept { free(p); }
+NOINLINE void operator delete(void * p, size_t) noexcept { free(p); }
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: FAILED: %s\n", __FILE__, __LINE__, #x); _exit(1); } } while (0)
 

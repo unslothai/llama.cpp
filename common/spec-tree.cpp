@@ -220,7 +220,7 @@ void common_draft_tree_builder::fill_row(const lattice & lat, const options & op
     const float * data = lat.row(depth);
 
     // log-softmax of the scores, averaged over the predecessors if the own one is not in the lattice
-    float ls[K_MAX];
+    float ls[K_MAX] = {};
     if (pred < 0 && !opt.fitted) {
         return;
     }

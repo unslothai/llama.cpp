@@ -10,13 +10,13 @@
 // for 4 slots, of which a chat sees 1024. After a long prompt all of them are in use, and without the switch each step reads them all.
 // A masked cell has the weight 0 and leaves the maximum as it is, so a tile of masked cells changes no sum: the results are the same to the bit.
 // The number of blocks is taken from the kernel without the switch, so that both cut the cells into the same parts.
-
-#if defined(__CUDACC__) || defined(__HIPCC__) || defined(__CUDA__)
+#if defined(_MSC_VER) && defined(__CUDACC__) && !defined(__clang__) // the CUDA compiler on Windows does not know the attribute
+#define FATTN_SKIP_FN static __host__ __device__ __forceinline__
+#elif defined(__CUDACC__) || defined(__HIPCC__) || defined(__CUDA__)
 #define FATTN_SKIP_FN static __host__ __device__ inline __attribute__((always_inline))
 #else
 #define FATTN_SKIP_FN static inline
 #endif
-
 static constexpr int FATTN_SKIP_MAX_TILES = 64; // of a block, the ones after them are always read
 
 // the kernels that have the variant (fattn-skip.cu): Inkling 2 (heads of 128, bias by index) and Gemma 3 / Gemma 4 (heads of 256, grouped queries)
