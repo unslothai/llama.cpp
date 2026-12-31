@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -3151,6 +3153,13 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     }
 
     if (layers.use_idx) {
+        llama_memory_i::layer_filter_cb filter_attn_mmap = nullptr;
+        if (arch == LLM_ARCH_QWEN4EXP) {
+            filter_attn_mmap = [&](int32_t il) {
+                return il >= 0 && (size_t) il < hparams.dsv4_compress_ratios.size() && hparams.dsv4_compress_ratios[il] > 0;
+            };
+        }
+
         // sparse attention over a per-token indexer cache, in its own memory type
         return new llama_memory_hybrid_idx(
             /* model             */ *this,
@@ -3171,7 +3180,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* unified           */ cparams.kv_unified,
             /* filter_attn       */ std::move(layers.attn),
             /* filter_recr       */ std::move(layers.recr),
-            /* filter_idx        */ std::move(layers.idx));
+            /* filter_idx        */ std::move(layers.idx),
+            /* attn_mmap_dir     */ cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str(),
+            /* filter_attn_mmap  */ std::move(filter_attn_mmap));
     }
 
     return new llama_memory_hybrid(

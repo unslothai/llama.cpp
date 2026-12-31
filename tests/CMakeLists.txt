@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -462,6 +464,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 endif()
 
 llama_build_and_test(test-moe-cache-materialize.cpp LINK llama)
+if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-moe-early-resident calls the CPU backend directly: not buildable with dynamic loading
+llama_build_and_test(test-moe-early-resident.cpp)
+endif() # test-moe-early-resident
 llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
 llama_build_and_test(test-inkling-down.cpp LINK ggml)
 
