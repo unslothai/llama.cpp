@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "speculative.h"
 
 #include "common.h"
@@ -247,8 +249,9 @@ struct common_speculative_impl {
     virtual void sync() {}
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
-    virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
+    virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+    virtual void clear_state(llama_seq_id /*seq_id*/) {}
 
     // in-call checkpoints (LLAMA_SERVER_CKPT_INCALL): process() takes a segment of the last target batch that starts at
     // target row tgt_row_off, so the segments of one target call are processed as the separate target calls were
@@ -986,7 +989,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         return llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
     }
 
-    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) override {
         if (!need_boundary_stash()) {
             return false;
         }
@@ -1020,6 +1023,12 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         pending_pos_last[seq_id] = pos;
         pending_g_last[seq_id].resize(n_embd_dec);
         std::memcpy(pending_g_last[seq_id].data(), data.data() + sizeof(llama_pos), (size_t) n_embd_dec * sizeof(float));
+    }
+
+    void clear_state(llama_seq_id seq_id) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            pending_pos_last[seq_id] = -1;
+        }
     }
 };
 
@@ -1318,10 +1327,67 @@ protected:
         store_context_features(seq_id, n_chunk);
     }
 
+    // the heads that read the context features of the token before the block keep them for the last rows positions of each sequence:
+    // pos[seq_id*rows + p % rows] == p if the row of position p is there
+    struct context_ring {
+        size_t rows = 0;
+        std::vector<llama_pos> * pos  = nullptr;
+        std::vector<float>     * embd = nullptr;
+    };
+    virtual context_ring get_context_ring() { return {}; }
+
 public:
     void sync() override {
         store_pending_context_features();
     }
+
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+    // the rows go with the cells: a sequence that gets the cells of another one (an answer of the same request, a chat from the prompt
+    // cache) reads no token before its first draft, and has no row for it, or that of an older chat at the same position
+    // data: the positions of all rows, then the rows
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) override {
+        const auto ring = get_context_ring();
+        if (ring.rows == 0 || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return false;
+        }
+        store_pending_context_features();
+        const size_t n_pos  = ring.rows * sizeof(llama_pos);
+        const size_t n_embd = ring.rows * (size_t) n_embd_dec * sizeof(float);
+        data.resize(n_pos + n_embd);
+        std::memcpy(data.data(),         ring.pos->data()  + (size_t) seq_id * ring.rows,                       n_pos);
+        std::memcpy(data.data() + n_pos, ring.embd->data() + (size_t) seq_id * ring.rows * (size_t) n_embd_dec, n_embd);
+        return true;
+    }
+
+    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+        const auto ring = get_context_ring();
+        if (ring.rows == 0 || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        clear_state(seq_id);
+        const size_t n_pos  = ring.rows * sizeof(llama_pos);
+        const size_t n_embd = ring.rows * (size_t) n_embd_dec * sizeof(float);
+        if (data.size() != n_pos + n_embd) {
+            return;
+        }
+        std::memcpy(ring.pos->data()  + (size_t) seq_id * ring.rows,                       data.data(),         n_pos);
+        std::memcpy(ring.embd->data() + (size_t) seq_id * ring.rows * (size_t) n_embd_dec, data.data() + n_pos, n_embd);
+    }
+
+    void clear_state(llama_seq_id seq_id) override {
+        const auto ring = get_context_ring();
+        if (ring.rows == 0 || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        store_pending_context_features();
+        std::fill_n(ring.pos->begin()  + (size_t) seq_id * ring.rows, ring.rows, -1);
+        // LiliCorr reads the row without a look at its position
+        std::fill_n(ring.embd->begin() + (size_t) seq_id * ring.rows * (size_t) n_embd_dec, ring.rows * (size_t) n_embd_dec, 0.0f);
+    }
+    // SPDX-SnippetEnd
 
     ~common_speculative_impl_draft_dflash() override {
         auto * ctx_dft = this->params.ctx_dft;
@@ -1699,6 +1765,10 @@ protected:
         }
     }
 
+    context_ring get_context_ring() override {
+        return has_markov_context ? context_ring{ ctx_rows, &ctx_pos, &ctx_embd } : context_ring{};
+    }
+
     // context state of the token before the block, nullptr if it was not injected
     const float * get_context_state(llama_seq_id seq_id, llama_pos pos) const {
         if (pos < 0) {
@@ -1998,6 +2068,10 @@ protected:
                     projected + (size_t) i * n_embd_dec, (size_t) n_embd_dec * sizeof(float));
             context_pos[slot] = pos;
         }
+    }
+
+    context_ring get_context_ring() override {
+        return { context_rows, &context_pos, &context_embd };
     }
 
 public:
@@ -2604,6 +2678,10 @@ protected:
                 lilicorr_pos[slot] = pos;
             }
         }
+    }
+
+    context_ring get_context_ring() override {
+        return { lilicorr_rows, &lilicorr_pos, &lilicorr_embd };
     }
 
 public:
@@ -3476,7 +3554,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
     }
 
-    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return false;
         }
@@ -3497,6 +3575,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+    }
+
+    void clear_state(llama_seq_id seq_id) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            forget_last_row(seq_id);
+        }
     }
 };
 
@@ -5319,6 +5403,17 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 
     for (auto & impl : spec->impls) {
         impl->set_state(seq_id, data);
+    }
+}
+
+void common_speculative_clear_state(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    common_speculative_sync(spec);
+    for (auto & impl : spec->impls) {
+        impl->clear_state(seq_id);
     }
 }
 
