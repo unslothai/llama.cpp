@@ -74,7 +74,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
     // LLAMA_RS_PENDING_FIRST=1: gather the pending inputs of all delta-net layers (rs_replay) before the first layer, one gather after
     // the other. They depend only on the previous step, so a backend can copy them together. Call it right before the layer loop, cur
     // is the last tensor that the loop starts from. Without the switch, or with the layers on several devices, it adds nothing.
-    void build_rs_pending_first(llm_graph_input_rs * inp, ggml_tensor * cur);
+    // n_tokens_max: larger batches gather layer by layer (all rows at once need more compute buffer, and a prompt batch wins nothing)
+    void build_rs_pending_first(llm_graph_input_rs * inp, ggml_tensor * cur, int64_t n_tokens_max = INT64_MAX);
 
     // the rows gathered by build_rs_pending_first, by cache tensor
     std::unordered_map<const ggml_tensor *, ggml_tensor *> rs_pending_rows;

@@ -10,6 +10,8 @@
 #include "convert.cuh"
 #include "quantize.cuh"
 #include "fusion.cuh"
+#include "gdp-step.cuh"
+#include "mmq-few.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
@@ -378,11 +380,17 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
 // The src1 of the quantized MUL_MAT that reads the output of node i whole through mul_mat_vec_q, when node i is an F32 UNARY: its
 // kernel then writes the q8_1 copy of its output into the src1 cache, so the reader skips its quantize_q8_1. nullptr: no such
 // reader, or a node in between would overwrite the output or replace the cache entry. GGML_CUDA_DISABLE_PRODUCER_Q8_1=1 turns this off.
-const ggml_tensor * ggml_cuda_q8_1_producer_reader(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
+const ggml_tensor * ggml_cuda_q8_1_producer_reader(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
     static const bool disabled = [] { const char * env = getenv("GGML_CUDA_DISABLE_PRODUCER_Q8_1"); return env != nullptr && atoi(env) != 0; }();
     const ggml_tensor * out = cgraph->nodes[i];
-    const int i_out = i;
-    if (out->op != GGML_OP_UNARY) {
+    // the chain of GGML_CUDA_SOFTCAP_RELU_SQR ends four nodes later and packs its result for a MUL_MAT_ID too
+    // and so does the group of GGML_CUDA_GDP_OUTPUT
+    const int  gdp   = out->op == GGML_OP_CONT ? ggml_cuda_gdp_output_end(cuda_ctx, cgraph, i) : -1;
+    const bool chain = gdp >= 0 || (out->op == GGML_OP_SCALE && ggml_cuda_match_softcap_relu_sqr(cuda_ctx, cgraph, i));
+    const int  i_out = gdp >= 0 ? gdp : chain ? i + 4 : i;
+    if (chain) {
+        out = cgraph->nodes[i_out];
+    } else if (out->op != GGML_OP_UNARY) {
         return nullptr;
     }
     if (disabled || out == nullptr || out->type != GGML_TYPE_F32 || out->data == nullptr || !ggml_is_contiguous(out)) {
@@ -412,9 +420,14 @@ const ggml_tensor * ggml_cuda_q8_1_producer_reader(const ggml_backend_cuda_conte
             ggml_nbytes(src1) == ggml_nbytes(out) && t->type == GGML_TYPE_F32;
         if (t->op == GGML_OP_MUL_MAT_ID) {
             if (reads) {
-                return nullptr; // a MUL_MAT_ID quantizes its own src1
+                // a MUL_MAT_ID quantizes its own src1, only the chain packs it before
+                return chain && quant && src0->type != GGML_TYPE_Q4_U && t->ne[3] == 1 && src1->ne[3] == 1 && t->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc) &&
+                    !ggml_cuda_should_use_mmq_few(src0, src1, t->src[2], t, cc) ? src1 : nullptr;
             }
         } else if (reads) {
+            if (chain && ggml_cuda_should_use_mmq_few(src0, src1, nullptr, t, cc)) {
+                return nullptr; // packs in another layout
+            }
             return quant && (ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) ||
                 ggml_cuda_mmvq_wide_applies(src0, src1, t, cc)) ? src1 : nullptr;
         } else if (quant) {
@@ -3094,6 +3107,12 @@ static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const gg
     const size_t  ts_src1     = ggml_type_size(src1->type);
     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
     const size_t  nbytes_src1_q8_1 = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    if (!reuse && ggml_cuda_softcap_relu_sqr_enabled()) {
+        if (const void * src1_q8_1_d = ggml_cuda_src1_cache_peek(ctx, src1)) {
+            ctx.src1_cache.n_hit++;
+            return src1_q8_1_d;
+        }
+    }
     // a previous MUL_MAT of the same graph may have quantized the same src1 already
     bool   src1_q8_1_cached = false;
     void * src1_q8_1_reuse  = reuse ? ggml_cuda_src1_cache_get(ctx, src1, /*layout =*/ 0, nbytes_src1_q8_1, &src1_q8_1_cached) : nullptr;

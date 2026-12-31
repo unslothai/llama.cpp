@@ -49,6 +49,7 @@
 #include "ggml-cuda/mmid.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq-few.cuh"
+#include "ggml-cuda/hc-streams.cuh"
 #include "ggml-cuda/mmvq-wide.h"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq-f32.cuh"
@@ -81,6 +82,7 @@
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
+#include "ggml-cuda/gdp-step.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/moe-cache.cuh"
 #include "ggml-cuda/copy-regions.cuh"
@@ -1666,6 +1668,15 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         GGML_LOG_INFO("%s: %lld joined expert products, %lld of them read the packed activations of the one before\n", __func__,
             (long long) mm_id_joined, (long long) mm_id_reused);
     }
+    if (n_miss_passes > 0) {
+        GGML_LOG_INFO("%s: GGML_CUDA_MOE_MISS_STREAM=1: %lld second expert passes ran beside the first ones\n", __func__, (long long) n_miss_passes);
+    }
+    if (ggml_cuda_softcap_relu_sqr_enabled()) {
+        GGML_LOG_INFO("%s: GGML_CUDA_SOFTCAP_RELU_SQR=1: %lld chains in one kernel, %lld of them packed for their product, %lld separate\n", __func__,
+            (long long) softcap_relu_sqr.joined, (long long) softcap_relu_sqr.packed, (long long) softcap_relu_sqr.separate);
+    }
+    ggml_cuda_hc_streams_report(*this);
+    ggml_cuda_gdp_report(*this);
 #ifndef GGML_USE_HIP // mmq.cu has it only for CUDA: a call here leaves the ROCm library without a symbol, and it does not load
     ggml_cuda_mmq_pipe_tma_report();
 #endif
@@ -4641,6 +4652,7 @@ static void ggml_cuda_graph_evaluate(ggml_backend_cuda_context * cuda_ctx, ggml_
 
             // logged where it runs: the plan is also made for graphs that are only measured, with the log off
             if (concurrent_event->miss_pass_tokens > 0) {
+                cuda_ctx->n_miss_passes++;
                 static std::atomic<uint32_t> logged{0};
                 const uint32_t form = concurrent_event->late_node != nullptr ? 1 : 2;
                 if ((logged.fetch_or(form) & form) == 0) {
@@ -4908,6 +4920,7 @@ static void ggml_cuda_graph_evaluate(ggml_backend_cuda_context * cuda_ctx, ggml_
                 src1_cache.produce = src1_cache_disabled || is_concurrent_event_active || stream_ctx.concurrent_events.count(node) ? nullptr :
                     ggml_cuda_q8_1_producer_reader(cuda_ctx, cgraph, i);
 
+                cuda_ctx->region_active = is_concurrent_event_active;
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 src1_cache.enabled = false;
@@ -5248,6 +5261,12 @@ struct ggml_cuda_moe_passes {
     int merge = -1; // ADD(first pass, second pass)
 };
 
+// what may stand between the two products of a pass: a gated unit, or the capped squared ReLU of NemoChonk
+static bool ggml_cuda_moe_pass_activation(const ggml_tensor * t) {
+    return t->op == GGML_OP_GLU || t->op == GGML_OP_SCALE || t->op == GGML_OP_SQR ||
+        (t->op == GGML_OP_UNARY && (ggml_get_unary_op(t) == GGML_UNARY_OP_TANH || ggml_get_unary_op(t) == GGML_UNARY_OP_RELU));
+}
+
 // the first pair of passes in the nodes [lo, hi) whose second pass reads nothing of the first one
 static bool ggml_cuda_find_moe_passes(ggml_tensor * const * nodes, const int lo, const int hi, ggml_cuda_moe_passes & res) {
     const auto source = [](const ggml_tensor * t) { // the node that computes the values of t
@@ -5275,6 +5294,17 @@ static bool ggml_cuda_find_moe_passes(ggml_tensor * const * nodes, const int lo,
             continue;
         }
         const int first = e1->second + 1;
+        // the first pass: back from its last node to the first product of the experts
+        int hit = e1->second;
+        for (int k = hit; k >= lo; --k) {
+            if (nodes[k]->op == GGML_OP_MUL_MAT_ID) {
+                hit = k;
+            } else if (!ggml_cuda_moe_pass_activation(nodes[k]) && !ggml_cuda_is_view_or_noop(nodes[k])) {
+                break;
+            }
+        }
+        // NemoChonk computes the input of the experts before the lookup is read, so it may stand anywhere before the first pass, where the streams part
+        const bool input_before = std::any_of(nodes + first, nodes + j, [](const ggml_tensor * t) { return t->op == GGML_OP_SQR; });
         bool ok    = true;
         bool fills = false;
         for (int k = first; k < j && ok; ++k) {
@@ -5282,7 +5312,7 @@ static bool ggml_cuda_find_moe_passes(ggml_tensor * const * nodes, const int lo,
             if (ggml_cuda_is_view_or_noop(n)) {
                 continue;
             }
-            ok = (n->op == GGML_OP_MUL_MAT_ID || n->op == GGML_OP_GLU) && n->view_src == nullptr;
+            ok = (n->op == GGML_OP_MUL_MAT_ID || ggml_cuda_moe_pass_activation(n)) && n->view_src == nullptr;
             for (int s = 0; s < GGML_MAX_SRC && ok; ++s) {
                 const ggml_tensor * t = source(n->src[s]);
                 const auto it = t != nullptr ? idx.find(t) : idx.end();
@@ -5291,20 +5321,11 @@ static bool ggml_cuda_find_moe_passes(ggml_tensor * const * nodes, const int lo,
                 }
                 const bool fill = cache_op(t, "ggml_internal_cache_fill");
                 fills = fills || fill;
-                ok    = fill || cache_op(t, "ggml_internal_cache_assign");
+                ok    = fill || cache_op(t, "ggml_internal_cache_assign") || (input_before && it->second < hit);
             }
         }
         if (!ok || !fills) {
             continue;
-        }
-        // the first pass: back from its last node to the first product of the experts
-        int hit = e1->second;
-        for (int k = hit; k >= lo; --k) {
-            if (nodes[k]->op == GGML_OP_MUL_MAT_ID) {
-                hit = k;
-            } else if (nodes[k]->op != GGML_OP_GLU && !ggml_cuda_is_view_or_noop(nodes[k])) {
-                break;
-            }
         }
         res = { hit, first, j };
         return true;

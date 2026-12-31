@@ -130,7 +130,7 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
 // the window is rounded to T as the copy of the state to T does
 static constexpr int64_t conv_state_seg = 64;
 
-template <typename T, size_t split_d_inner, size_t d_conv>
+template <typename T, size_t split_d_inner, size_t d_conv, bool parts = false>
 static __global__ void ssm_conv_state(const ggml_cuda_ssm_conv_state<T> args, const float * w_ptr, const int64_t src1_nb1,
                                       T * dst, const int64_t dst_nb1, const int64_t dst_nb2, const int64_t n_t) {
     ggml_cuda_pdl_lc();
@@ -153,6 +153,14 @@ static __global__ void ssm_conv_state(const ggml_cuda_ssm_conv_state<T> args, co
     T *           y_block = (T *) ((char *) dst + bidx * dst_nb2) + bidy * split_d_inner;
     const float * s_seq   = args.state + bidx * args.state_ss + c * args.state_sc;
     const T *     x_seq   = args.x + bidx * args.x_ss + c;
+    int64_t       x_st    = args.x_st;
+    if constexpr (parts) {
+        const int64_t c1 = args.part_n[0];
+        const int64_t c2 = c1 + args.part_n[1];
+        const int     k  = c < c1 ? 0 : c < c2 ? 1 : 2;
+        x_st  = args.part_n[k];
+        x_seq = args.part[k] + bidx * n_t * x_st + (c - (k == 0 ? 0 : k == 1 ? c1 : c2));
+    }
 
     float x[d_conv] = { 0.0f };
     float w[d_conv] = { 0.0f };
@@ -174,7 +182,7 @@ static __global__ void ssm_conv_state(const ggml_cuda_ssm_conv_state<T> args, co
     }
 
     const auto col = [&](const int64_t k) -> float {
-        return k < (int64_t) d_conv - 1 ? win[k] : ggml_cuda_cast<float>(x_seq[(k - ((int64_t) d_conv - 1)) * args.x_st]);
+        return k < (int64_t) d_conv - 1 ? win[k] : ggml_cuda_cast<float>(x_seq[(k - ((int64_t) d_conv - 1)) * x_st]);
     };
 
     const float b = 0.0f;
@@ -225,6 +233,11 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
 
     const dim3 blocks(n_s, nr / threads, (n_t + conv_state_seg - 1) / conv_state_seg);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
+    if (args.part[0] != nullptr) {
+        ggml_cuda_kernel_launch(ssm_conv_state<T, threads, 4, true>, launch_params, args, (const float *) conv_w->data, (int64_t) conv_w->nb[1],
+                                (T *) silu_dst->data, (int64_t) silu_dst->nb[1], (int64_t) silu_dst->nb[2], n_t);
+        return;
+    }
     ggml_cuda_kernel_launch(ssm_conv_state<T, threads, 4>, launch_params, args, (const float *) conv_w->data, (int64_t) conv_w->nb[1],
                             (T *) silu_dst->data, (int64_t) silu_dst->nb[1], (int64_t) silu_dst->nb[2], n_t);
 }
