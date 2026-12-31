@@ -101,7 +101,7 @@ rc, d, out = run()
 check("no pins, nothing to do", rc == 0, out)
 
 own = Path(tempfile.mkdtemp(prefix="mpr_"))
-for n in ("merge_pins.py", "additive_merge.py"):
+for n in ("merge_pins.py", "additive_merge.py", "license_header.py"):
     (own / n).write_text((SCRIPT.parent / n).read_text())
 sys.path.insert(0, str(SCRIPT.parent))
 import additive_merge as am  # noqa: E402

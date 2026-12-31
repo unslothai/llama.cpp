@@ -338,6 +338,8 @@ jobs:
               RECORDED="$(cat "${RUNNER_TEMP}/recorded.txt")"
               PHASE='reconcile ggml op counts'
               python3 "${RUNNER_TEMP}/us/reconcile_op_count.py" --root . --base-ref "refs/tags/${BASE}"
+              # Adds nothing while every pin branch has the header on the upstream files it edits.
+              python3 "${RUNNER_TEMP}/us/license_header.py" --root . --base "refs/tags/${BASE}"
               python3 "${RUNNER_TEMP}/us/add_license_files.py" "${RUNNER_TEMP}/us" .
               # Commit the rewrite so HEAD:ggml below (the ABI key) is the tree that ships.
               git diff --quiet HEAD || git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \

@@ -34,6 +34,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import additive_merge  # noqa: E402
+
 # Branches we may push to. Anything else gets a report line and no write.
 OWNED = ("unslothai/", "danielhanchen/")
 
@@ -157,7 +160,7 @@ def repin_one(pin: dict, base: str, work: Path) -> dict:
     # an edit/edit conflict is indistinguishable from an add/add one.
     git_id = ["-c", "user.name=unsloth-repin-bot",
               "-c", "user.email=unsloth-repin-bot@users.noreply.github.com"]
-    m = run(["git", "-c", "merge.conflictStyle=diff3", *git_id, "merge", "--no-ff",
+    m = run(["git", *additive_merge.merge_args(), *git_id, "merge", "--no-ff",
              "--no-edit", "-m", f"Merge {base} into {head_ref}", f"refs/tags/{base}"],
             cwd=repo, check=False)
 

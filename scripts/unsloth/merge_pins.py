@@ -82,8 +82,7 @@ ANSWERED: dict[str, list[str]] = {}
 
 def merge(pin: dict, base: str) -> None:
     sha, name = pin["sha"], f"{pin['repo']}#{pin['number']}"
-    # diff3 shows additive_merge.py the merge base.
-    if git(*BOT, "-c", "merge.conflictStyle=diff3", "merge", "--no-ff", "--no-edit", "--no-stat",
+    if git(*BOT, *additive_merge.merge_args(), "merge", "--no-ff", "--no-edit", "--no-stat",
            "-m", f"Merge {name} @ {sha}", sha).returncode == 0:
         return
     # Refuses all but a pure add/add or a recorded answer, so a real disagreement still fails.
@@ -98,7 +97,11 @@ def merge(pin: dict, base: str) -> None:
             for f in dict.fromkeys(known):
                 ANSWERED.setdefault(f, []).append(name)
                 print(f"::notice::recorded answer used for {f}, pin {name}", flush=True)
-            if not known:
+            if known:
+                pass
+            elif not additive_merge.UNION.search(r.stdout):
+                print(f"{name}: only license lines of ours were in the way", flush=True)
+            else:
                 print(f"::warning::{name} needed an additive merge; every conflict was a pure add/add and both sides "
                       "were kept", flush=True)
             return
