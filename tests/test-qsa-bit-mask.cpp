@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The one-bit-per-cell selection mask (ggml_top_k_mask_bits) against the fp16 mask (ggml_top_k_mask) in flash attention: same picks,
 // same K/V. Where both run the same kernel (up to 8,192 cells without GGML_HIP_FA_256_GROUP=1) the outputs must be equal bit for bit, else
-// each is compared with a sum in double precision and the bit mask may not be the less exact one. No ROCm device: skipped.
+// each is compared with a sum in double precision and the bit mask may not be the less exact one. K/V once as [cells, heads] and once as the
+// cache stores them, [heads, cells]. GGML_HIP_FA_256_Q8=1 in addition: Q8_0 K/V take the grouped kernel too. No ROCm device: skipped.
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
@@ -14,7 +15,7 @@
 #include <random>
 #include <vector>
 
-struct tcase { int64_t dk, nh, nhkv, nq, nkv, kpool, ntop; ggml_type kt; };
+struct tcase { int64_t dk, nh, nhkv, nq, nkv, kpool, ntop; ggml_type kt; bool cache; };
 
 // flip: change one bit of the selection of the bit arm (the comparison must then fail)
 static bool run(ggml_backend_t be, const tcase & c, bool flip, double & us_mask, double & us_bits, size_t & n_bad, double & e_mask, double & e_bits) {
@@ -22,8 +23,10 @@ static bool run(ggml_backend_t be, const tcase & c, bool flip, double & us_mask,
     ggml_init_params ip = { 64*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(ip);
     ggml_tensor * q      = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.dk, c.nq, c.nh, 1);
-    ggml_tensor * k      = ggml_new_tensor_4d(ctx, c.kt, c.dk, c.nkv, c.nhkv, 1);
-    ggml_tensor * v      = ggml_new_tensor_4d(ctx, c.kt, c.dk, c.nkv, c.nhkv, 1);
+    ggml_tensor * ks     = c.cache ? ggml_new_tensor_4d(ctx, c.kt, c.dk, c.nhkv, c.nkv, 1) : ggml_new_tensor_4d(ctx, c.kt, c.dk, c.nkv, c.nhkv, 1);
+    ggml_tensor * vs     = ggml_dup_tensor(ctx, ks);
+    ggml_tensor * k      = c.cache ? ggml_permute(ctx, ks, 0, 2, 1, 3) : ks;
+    ggml_tensor * v      = c.cache ? ggml_permute(ctx, vs, 0, 2, 1, 3) : vs;
     ggml_tensor * score  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pool, c.nq);
     ggml_tensor * topk   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.ntop, c.nq);
     ggml_tensor * topk2  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.ntop, c.nq);
@@ -69,7 +72,16 @@ static bool run(ggml_backend_t be, const tcase & c, bool flip, double & us_mask,
         }
         h = std::move(f);
     };
-    fill(q, 2.0f, host[0]); fill(k, 1.0f, host[1]); fill(v, 1.0f, host[2]);
+    fill(q, 2.0f, host[0]); fill(ks, 1.0f, host[1]); fill(vs, 1.0f, host[2]);
+    for (int a = 1; c.cache && a < 3; ++a) { // to [cells, heads], the order of the reference below
+        std::vector<float> t(host[a].size());
+        for (int64_t h = 0; h < c.nhkv; ++h) {
+            for (int64_t i = 0; i < c.nkv; ++i) {
+                std::copy_n(&host[a][(i*c.nhkv + h)*c.dk], c.dk, &t[(h*c.nkv + i)*c.dk]);
+            }
+        }
+        host[a] = std::move(t);
+    }
     std::vector<ggml_fp16_t> z(c.nkv, ggml_fp32_to_fp16(0.0f));
     ggml_backend_tensor_set(keep, z.data(), 0, ggml_nbytes(keep));
     std::vector<int32_t> bl(c.kpool*n_pool), tk(c.ntop*c.nq), ex((c.kpool - 1)*c.nq);
@@ -193,31 +205,34 @@ int main() {
         printf("no ROCm device, skipped\n");
         return 0;
     }
-    const bool group = getenv("GGML_HIP_FA_256_GROUP") && atoi(getenv("GGML_HIP_FA_256_GROUP")) != 0;
+    const auto on = [](const char * name) { return getenv(name) && atoi(getenv(name)) != 0; };
+    const bool group = on("GGML_HIP_FA_256_GROUP"), group_q8 = group && on("GGML_HIP_FA_256_Q8");
     int n = 0, bad = 0, skipped = 0;
-    for (ggml_type kt : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+    for (int form = 0; form < 4; ++form) {
+        const ggml_type kt = form & 1 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        const bool cache = form >= 2;
         for (int64_t nkv : { 1024, 8192, 32768, 131072 }) {
             for (int64_t nq : { 32, 77, 512, 1024, 2048 }) {
-                const tcase c = { 256, 16, 2, nq, nkv, 4, std::min<int64_t>(512, nkv/4), kt };
+                const tcase c = { 256, 16, 2, nq, nkv, 4, std::min<int64_t>(512, nkv/4), kt, cache };
                 double a, b, ea, eb;
                 size_t nb;
                 if (!run(be, c, false, a, b, nb, ea, eb)) {
-                    printf("SKIP %s nkv %6d nq %4d\n", ggml_type_name(kt), (int) nkv, (int) nq);
+                    printf("SKIP %s%s nkv %6d nq %4d\n", ggml_type_name(kt), cache ? " cache" : "", (int) nkv, (int) nq);
                     ++skipped;
                     continue;
                 }
                 ++n;
-                const bool same = nkv <= 8192 && !(group && kt == GGML_TYPE_F16);
+                const bool same = nkv <= 8192 && !(kt == GGML_TYPE_F16 ? group : group_q8);
                 const bool fail = same ? nb != 0 : !(eb <= 1.5*ea || eb <= 1e-3);
                 bad += fail;
-                printf("%s %s nkv %6d nq %4d  different values %zu%s  rms error mask %.4f%% bits %.4f%%  mask %.0f us  bits %.0f us\n", fail ? "FAIL" : "OK  ",
-                    ggml_type_name(kt), (int) nkv, (int) nq, nb, same ? " (0 required)" : "", 100*ea, 100*eb, a, b);
+                printf("%s %s%s nkv %6d nq %4d  different values %zu%s  rms error mask %.4f%% bits %.4f%%  mask %.0f us  bits %.0f us\n", fail ? "FAIL" : "OK  ",
+                    ggml_type_name(kt), cache ? " cache" : "", (int) nkv, (int) nq, nb, same ? " (0 required)" : "", 100*ea, 100*eb, a, b);
             }
         }
     }
     double a, b, ea, eb;
     size_t nb = 0;
-    const tcase c = { 256, 16, 2, 512, 8192, 4, 512, GGML_TYPE_F16 };
+    const tcase c = { 256, 16, 2, 512, 8192, 4, 512, GGML_TYPE_F16, false };
     const bool ran = run(be, c, true, a, b, nb, ea, eb);
     printf("control (one pick changed): %s, %zu different values\n", !ran ? "skipped" : nb ? "found" : "NOT FOUND", nb);
     ggml_backend_free(be);

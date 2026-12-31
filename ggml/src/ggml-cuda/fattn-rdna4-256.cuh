@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// RDNA4: prompt attention for heads of size 256, F16 K/V, fp16 matrix instructions, every sum in fp32.
+// RDNA4: prompt attention for heads of size 256, F16 or Q8_0 K/V, fp16 matrix instructions, every sum in fp32.
 //
 // One block owns 128 Q columns (all heads of one K/V head x 128/heads queries). It first collects the cells that at least one of its queries
 // may read, 4096 cells of the cache at a time, and then works on tiles of 32 collected cells: with a sparse selection (Qwen4) the work follows
 // the number of selected cells, not the length of the cache. 16 waves = 8 groups of 16 columns x 2:
 //   K*Q:  each wave has 16 of the 32 cells and the whole head (Q: 64 registers),
 //   V*KQ: each wave has all 32 cells and half of the head (fp32 sum: 64 registers).
+// Q8_0: only the collected cells are read, and their values become fp16 on the way into the tile, code * scale rounded once: the same numbers
+// as in the F16 copy of the cache that the generic kernels make first.
 #pragma once
 
 #include "wmma-weights.cuh"
@@ -22,12 +24,35 @@ typedef float    fa256_f8 __attribute__((ext_vector_type(8)));
 
 enum fa256_mask { FA256_MASK_NONE = 0, FA256_MASK_F16 = 1, FA256_MASK_BITS = 2 };
 
-// q: [256, n_q, n_head] f32, k and v: [256, n_kv, n_head_kv] f16, dst: [256, n_head, n_q] f32
-// mask: [n_kv, n_q] f16, or bits [n_kv/32, n_q] u32 (bit set: the query reads the cell); strides in values (bits: in words)
+// 16 values of a row, 8 per uint4. p: first byte of the row, i: first value, a multiple of 16
+template <bool Q8>
+static __device__ __forceinline__ void fa256_load(const char * p, const int i, uint4 & a, uint4 & b) {
+    if constexpr (Q8) {
+        const char * bl = p + (i >> 5)*34; // 2-byte aligned: the scale, then 32 codes
+        uint32_t c[4];
+        memcpy(c, bl + 2 + (i & 16), 16);
+        const _Float16 d = __builtin_bit_cast(_Float16, *(const uint16_t *) bl);
+        const moe_h2 s = { d, d }, z = { (_Float16) 0.0f, (_Float16) 0.0f }, off = { (_Float16) -1152.0f, (_Float16) -1152.0f };
+        uint32_t o[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            moe_codes(c[j] ^ 0x80808080u, off, s, z, o[2*j], o[2*j + 1]);
+        }
+        a = make_uint4(o[0], o[1], o[2], o[3]);
+        b = make_uint4(o[4], o[5], o[6], o[7]);
+    } else {
+        a = ((const uint4 *) (p + 2*i))[0];
+        b = ((const uint4 *) (p + 2*i))[1];
+    }
+}
+
+// q: [256, n_q, n_head] f32, k and v: [256, n_kv, n_head_kv] f16 or q8_0, dst: [256, n_head, n_q] f32
+// mask: [n_kv, n_q] f16, or bits [n_kv/32, n_q] u32 (bit set: the query reads the cell)
+// strides in values (bits: in words, k and v: in bytes)
 // blockIdx.x: group of FA256_NC/gqa queries, blockIdx.y: K/V head
-template <int MM>
+template <int MM, bool Q8>
 static __global__ void __launch_bounds__(FA256_NT, 2) fa256_kernel(
-        const float * __restrict__ q, const _Float16 * __restrict__ k, const _Float16 * __restrict__ v, const void * __restrict__ mask,
+        const float * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v, const void * __restrict__ mask,
         float * __restrict__ dst, const int n_q, const int n_kv, const int gqa, const int n_head, const float scale,
         const int64_t sq1, const int64_t sq2, const int64_t sk1, const int64_t sk2, const int64_t sv1, const int64_t sv2, const int64_t sm1) {
 #ifdef MOE_FFN_WMMA_DEVICE
@@ -45,7 +70,7 @@ static __global__ void __launch_bounds__(FA256_NT, 2) fa256_kernel(
     const int col = 16*cg + l16, nqb = FA256_NC/gqa, jq = col/gqa;
     const int iq0 = blockIdx.x*nqb, iq = iq0 + jq, ih = blockIdx.y*gqa + col % gqa;
     const bool on = iq < n_q;
-    const _Float16 * kh = k + blockIdx.y*sk2, * vh = v + blockIdx.y*sv2;
+    const char * kh = k + blockIdx.y*sk2, * vh = v + blockIdx.y*sv2;
 
     // addresses in the tiles. The chunks of 8 values are mixed so that the lanes of one access hit different banks: K by the cell, V by the dim
     const int ra = moe_row(l16), kc = 16*s + ra, swz = (col >> 1) & 3;
@@ -143,19 +168,17 @@ static __global__ void __launch_bounds__(FA256_NT, 2) fa256_kernel(
         }
         const auto cell = [&](const int i) { return seg + (int) list[i < nl ? i : 0]; };
 
-        const _Float16 * kp = kh + cell(lc)*sk1 + ld;
-        uint4 k0 = ((const uint4 *) kp)[0], k1 = ((const uint4 *) kp)[1];
+        uint4 k0, k1;
+        fa256_load<Q8>(kh + cell(lc)*sk1, ld, k0, k1);
         *(uint4 *) &tk[ks + (((ld >> 3) + 0) ^ (lc & 7))*8] = k0;
         *(uint4 *) &tk[ks + (((ld >> 3) + 1) ^ (lc & 7))*8] = k1;
 #pragma unroll 1
         for (int t = 0; t < nl; t += FA256_NB) {
-            const _Float16 * vp = vh + cell(t + lc)*sv1 + ld;
-            const uint4 v0 = ((const uint4 *) vp)[0], v1 = ((const uint4 *) vp)[1];
+            uint4 v0, v1;
+            fa256_load<Q8>(vh + cell(t + lc)*sv1, ld, v0, v1);
             const bool next = t + FA256_NB < nl;
             if (next) {
-                const _Float16 * kn = kh + cell(t + FA256_NB + lc)*sk1 + ld;
-                k0 = ((const uint4 *) kn)[0];
-                k1 = ((const uint4 *) kn)[1];
+                fa256_load<Q8>(kh + cell(t + FA256_NB + lc)*sk1, ld, k0, k1);
             }
             __syncthreads(); // tk is this tile, tv is free
 
