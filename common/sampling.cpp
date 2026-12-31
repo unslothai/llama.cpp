@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "sampling.h"
 
 #include "common.h"
@@ -937,7 +939,21 @@ struct common_sampler * common_sampler_init(
                     samplers.push_back(llama_sampler_init_min_p(params.min_p, params.min_keep));
                     break;
                 case COMMON_SAMPLER_TYPE_XTC:
-                    samplers.push_back(llama_sampler_init_xtc(params.xtc_probability, params.xtc_threshold, params.min_keep, params.seed));
+                    {
+                        // XTC draws a float and dist draws a double. With the same seed a later
+                        // XTC gate can reuse a word that already selected an earlier token.
+                        static const bool separate = [] {
+                            const char * env = std::getenv("LLAMA_XTC_SEPARATE_SEED");
+                            return !env || std::strcmp(env, "0") != 0;
+                        }();
+                        uint32_t seed = params.seed;
+                        if (separate && seed != LLAMA_DEFAULT_SEED && params.temp > 0.0f &&
+                                params.xtc_probability > 0.0f && params.xtc_probability < 1.0f && params.xtc_threshold <= 0.5f) {
+                            // Rotate only the explicit seeds. Never turn one into the random-seed sentinel.
+                            seed = uint32_t((uint64_t(seed) + 0x40000000u) % LLAMA_DEFAULT_SEED);
+                        }
+                        samplers.push_back(llama_sampler_init_xtc(params.xtc_probability, params.xtc_threshold, params.min_keep, seed));
+                    }
                     break;
                 case COMMON_SAMPLER_TYPE_TYPICAL_P:
                     samplers.push_back(llama_sampler_init_typical(params.typ_p, params.min_keep));
