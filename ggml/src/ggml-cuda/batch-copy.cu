@@ -1,4 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "batch-copy.cuh"
+#include "staged-copy.h"
 #include "common-context.cuh"
 #include "common-math.cuh"
 #include "ggml-cpp.h"
@@ -163,6 +166,19 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
         // Preserve the ordered copy path when destinations overlap.
         if (ranges[i].first < ranges[i - 1].second) {
             return false;
+        }
+    }
+    // Without work for the kernel the data goes through a small pinned buffer that stays, so the CPU span is not pinned.
+    if (n_reads_small < min_batch_reads && ggml_cuda_staged_copy_state_enabled()) {
+        std::vector<ggml_cuda_staged_seg> segs;
+        segs.reserve(n_reads);
+        for (size_t i = 0; i < n_tensors; ++i) {
+            if (sizes[i]) {
+                segs.push_back({ (char *) tensors[i]->data + offsets[i], (char *) const_cast<void *>(data[i]), sizes[i] });
+            }
+        }
+        if (ggml_cuda_staged_copy(device, to_host, segs.data(), segs.size(), true)) {
+            return true;
         }
     }
     // Limit gaps in the CPU span without underflow when sources overlap.

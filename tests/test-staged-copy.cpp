@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Tensor data to the first GPU and back with sizes, offsets and strides around the pieces of GGML_HIP_STAGED_COPY=1 (state saved and restored), from two threads at once. Every byte must
-// come back, and no byte beside the target may change. Runs on every GPU backend; the switch only changes HIP.
+// Tensor data to the first GPU and back, from two threads at once: every byte must come back, and no byte beside the target may change.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -79,14 +78,17 @@ static int run(ggml_backend_t backend, const int seed) {
         check("get_2d", ok, r[0]*r[1]);
     }
     // a state: many pieces of three tensors in one buffer
-    for (int rep = 0; rep < 6; ++rep) {
+    for (int rep = 0; rep < 9; ++rep) {
+        // CUDA copies 128 small pieces or more with a kernel, so the last ones have fewer
+        const int n_get = rep < 6 ? 400 : 120;
+        const int n_set = rep < 6 ? 4000 : 120;
         for (ggml_tensor * x : t) {
             ggml_backend_tensor_set(x, src.data(), 0, cap);
         }
         std::vector<const ggml_tensor *> ts;
         std::vector<size_t> offs, szs, data;
         size_t pos = rng() % 100;
-        for (int i = 0; i < 400; ++i) {
+        for (int i = 0; i < n_get; ++i) {
             const size_t n = i % 50 == 0 ? rng() % (4*M) : i % 7 == 0 ? 0 : rng() % 40000;
             if (pos + n > cap) {
                 break;
@@ -105,6 +107,19 @@ static int run(ggml_backend_t backend, const int seed) {
         }
         check("get_n", ok, pos);
 
+        // reads of the same bytes of the host: the last one wins
+        const size_t n_same = 3*M + 5;
+        ts.assign(12, t[0]);
+        szs.assign(ts.size(), n_same);
+        data.assign(ts.size(), 7);
+        offs.clear();
+        for (size_t i = 0; i < ts.size(); ++i) {
+            offs.push_back(i*5*M);
+        }
+        memset(dst.data(), GUARD, dst.size());
+        ggml_backend_tensor_get_n(ts.data(), dst.data(), offs.data(), szs.data(), data.data(), ts.size());
+        check("get_n to the same place", memcmp(dst.data() + 7, src.data() + offs.back(), n_same) == 0 && dst[6] == GUARD && dst[7 + n_same] == GUARD, n_same);
+
         // and back: pieces that do not overlap, whole or as small as one row of a K/V cell
         for (ggml_tensor * x : t) {
             ggml_backend_tensor_memset(x, 0, 0, cap);
@@ -116,7 +131,7 @@ static int run(ggml_backend_t backend, const int seed) {
         data.clear();
         size_t at[3] = { 0, 0, 0 };
         pos = rng() % 100;
-        for (int i = 0; i < 4000; ++i) {
+        for (int i = 0; i < n_set; ++i) {
             const size_t n = rep % 2 == 0 ? 544*(1 + rng() % 5) : i % 50 == 0 ? rng() % (4*M) : 1 + rng() % 9000;
             const int    k = i % 3;
             if (pos + n > cap || at[k] + n > cap) {
@@ -143,7 +158,7 @@ static int run(ggml_backend_t backend, const int seed) {
     return bad;
 }
 
-// HIP says once that it copies through the pinned buffer, and with how many pieces
+// HIP and CUDA say once that it copies through the pinned buffer, and with how many pieces
 static int g_pieces = 0;
 
 static void on_log(ggml_log_level, const char * text, void *) {
@@ -189,6 +204,16 @@ int main() {
         const bool   ok = (e != nullptr && *e != 0 && atoi(e) == 0) == (g_pieces == 0);
         printf("GGML_HIP_STAGED_COPY=%s: first copy through the pinned buffer has %d pieces: %s\n", e != nullptr ? e : "", g_pieces, ok ? "OK" : "FAIL");
         bad[0] += !ok;
+    }
+#endif
+#if defined(__linux__) && defined(__x86_64__)
+    if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0) {
+        const char * e = getenv("GGML_CUDA_STAGED_COPY");
+        if (e != nullptr && *e != 0) {
+            const bool ok = (atoi(e) == 0) == (g_pieces == 0);
+            printf("GGML_CUDA_STAGED_COPY=%s: first copy through the pinned buffer has %d pieces: %s\n", e, g_pieces, ok ? "OK" : "FAIL");
+            bad[0] += !ok;
+        }
     }
 #endif
     return bad[0] + bad[1] == 0 ? 0 : 1;

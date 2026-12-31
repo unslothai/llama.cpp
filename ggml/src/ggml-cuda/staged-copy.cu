@@ -1,33 +1,35 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "staged-copy.h"
 
-#if defined(GGML_USE_HIP)
+#if !defined(GGML_USE_MUSA)
 
 #include "common-context.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cctype>
 #include <cstring>
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
+#if defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 
-// A direct copy between the card and pageable host memory leaves that memory registered with the driver for as long as it is mapped. From then on the
-// driver stops all queues of the process whenever the kernel changes one of those pages: when it packs them into huge pages, when they are given back,
-// when they are reclaimed. A checkpoint of 200 MiB stopped the card for 0.1 to 0.2 s that way, and for seconds when the RAM was short.
-// Copies through a pinned buffer that stays never register the caller's memory.
-// On an R9700 behind Thunderbolt (Linux, IOMMU on) every saved chat that came back from RAM was followed by wrong K/V values and "non-finite logits"
-// (unslothai/unsloth#24619). Never seen on a card in a slot. The direct copies are the likely cause, so such cards use the buffer for single tensors too.
-// Saved chats use it on every card but RDNA2 (RX 6000): on an R9700 a save took 74 ms instead of 121 and a restore 52 instead of 94, on a Radeon PRO
-// W6800 it was slower than the direct copy. Loading a model stays as it was.
+// A direct copy leaves pageable memory registered with the driver, which then stops all queues whenever the kernel moves or reclaims those pages.
+// On an R9700 behind Thunderbolt every saved chat that came back that way was followed by wrong K/V values (unslothai/unsloth#24619), cause not proven.
+// NVIDIA: batch-copy.cu would pin the memory of the whole chat for each save and restore, page by page.
 
 static constexpr int    STAGED_N_SLOTS   = 4;
 static constexpr size_t STAGED_MIN_BYTES = 64*1024; // a single copy of less than this goes through the runtime's own buffer
 static constexpr int    STAGED_MAX_THREADS = 4;
 
+#ifdef GGML_USE_HIP
 // Linux marks a PCI device below an external port (Thunderbolt, USB4) as removable
 static bool staged_card_is_external(const int device) {
 #ifdef __linux__
@@ -45,8 +47,10 @@ static bool staged_card_is_external(const int device) {
     return false;
 #endif
 }
+#endif
 
 bool ggml_cuda_staged_copy_enabled(const int device, const bool many) {
+#ifdef GGML_USE_HIP
     static const int mode = [] {
         const char * e = getenv("GGML_HIP_STAGED_COPY");
         return getenv("GGML_CUDA_NO_PINNED") != nullptr ? 0 : e != nullptr && *e != 0 ? (atoi(e) != 0 ? 1 : 0) : -1;
@@ -67,12 +71,36 @@ bool ggml_cuda_staged_copy_enabled(const int device, const bool many) {
         return res;
     }();
     return device >= 0 && (size_t) device < external.size() && external[device];
+#else
+    GGML_UNUSED(device);
+    GGML_UNUSED(many);
+    return false;
+#endif
 }
 
-// a quarter of the buffer: GGML_HIP_STAGED_COPY_MIB for all of it (default 8)
+bool ggml_cuda_staged_copy_state_enabled() {
+#if !defined(GGML_USE_HIP) && defined(__linux__) && defined(__x86_64__)
+    static const bool res = [] {
+        const char * e = getenv("GGML_CUDA_STAGED_COPY");
+        // with fewer threads the processor moves the data slower than the card reads pinned memory
+        return getenv("GGML_CUDA_NO_PINNED") == nullptr && (e != nullptr && *e != 0 ? atoi(e) != 0 : std::thread::hardware_concurrency() >= 2*STAGED_MAX_THREADS);
+    }();
+    return res;
+#else
+    return false;
+#endif
+}
+
+#ifdef GGML_USE_HIP
+#define STAGED_ENV "GGML_HIP_STAGED_COPY"
+#else
+#define STAGED_ENV "GGML_CUDA_STAGED_COPY"
+#endif
+
+// a quarter of the buffer: GGML_HIP_STAGED_COPY_MIB or GGML_CUDA_STAGED_COPY_MIB for all of it (default 8)
 static size_t staged_slot_size() {
     static const size_t size = [] {
-        const char * e = getenv("GGML_HIP_STAGED_COPY_MIB");
+        const char * e = getenv(STAGED_ENV "_MIB");
         return (size_t) std::min(256, std::max(1, e != nullptr && *e != 0 ? atoi(e) : 8))*1024*1024/STAGED_N_SLOTS;
     }();
     return size;
@@ -107,6 +135,29 @@ struct staged_state {
     }
 };
 
+// past the processor's cache: a normal copy reads each line of the target before it writes it
+void staged_copy_to_host(char * dst, const char * src, size_t size) {
+#if !defined(GGML_USE_HIP) && defined(__x86_64__)
+    if (size >= 4096) {
+        const size_t head = -(uintptr_t) dst & 63;
+        memcpy(dst, src, head);
+        dst += head, src += head, size -= head;
+        for (; size >= 64; dst += 64, src += 64, size -= 64) {
+            const __m128i a = _mm_loadu_si128((const __m128i *) src + 0);
+            const __m128i b = _mm_loadu_si128((const __m128i *) src + 1);
+            const __m128i c = _mm_loadu_si128((const __m128i *) src + 2);
+            const __m128i d = _mm_loadu_si128((const __m128i *) src + 3);
+            _mm_stream_si128((__m128i *) dst + 0, a);
+            _mm_stream_si128((__m128i *) dst + 1, b);
+            _mm_stream_si128((__m128i *) dst + 2, c);
+            _mm_stream_si128((__m128i *) dst + 3, d);
+        }
+        _mm_sfence();
+    }
+#endif
+    memcpy(dst, src, size);
+}
+
 // what one filled slot holds
 struct staged_part {
     char * dev;
@@ -115,10 +166,27 @@ struct staged_part {
     size_t size;
 };
 
+static bool staged_host_overlaps(const ggml_cuda_staged_seg * segs, const size_t n_segs) {
+    std::vector<std::pair<const char *, const char *>> ranges;
+    ranges.reserve(n_segs);
+    for (size_t i = 0; i < n_segs; ++i) {
+        if (segs[i].size > 0) {
+            ranges.emplace_back(segs[i].host, segs[i].host + segs[i].size);
+        }
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i) {
+        if (ranges[i].first < ranges[i - 1].second) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda_staged_seg * segs, const size_t n_segs, const bool many) {
-    if (!ggml_cuda_staged_copy_enabled(device, many)) {
+    if (!ggml_cuda_staged_copy_enabled(device, many) && !(many && ggml_cuda_staged_copy_state_enabled())) {
         return false;
     }
     size_t total = 0;
@@ -146,7 +214,6 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
     cudaStream_t stream = cudaStreamPerThread; // the one of the direct copies: a stream of its own costs RAM for another queue
     const size_t slot_size = staged_slot_size();
 
-    // cut the segments into slots
     std::vector<staged_part> parts;
     std::vector<size_t>      slot_begin = { 0 }; // first part of each slot
     size_t used = 0;
@@ -165,19 +232,18 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
     slot_begin.push_back(parts.size());
     const size_t n_fill = slot_begin.size() - 1;
 
-    // This thread gives the copies to the card, in order. The others move the data between the slots and the caller's memory.
-    //   to the host: card -> slot (event), slot -> host
-    //   to the card: host -> slot, slot -> card (event)
+    // this thread gives the copies to the card in order, the others move the data between the slots and the caller's memory
     std::mutex              m;
     std::condition_variable cv;
     std::vector<char>       issued(n_fill, 0); // the copy of the card is in the stream
     std::vector<char>       moved (n_fill, 0); // the processor has moved the data
+    std::atomic<size_t>     next { 0 };        // taken in order, so any number of threads gets through
 
     const auto move = [&](const size_t f) {
         char * slot = st.buf + (f % STAGED_N_SLOTS)*slot_size;
         for (size_t p = slot_begin[f]; p < slot_begin[f + 1]; ++p) {
             if (to_host) {
-                memcpy(parts[p].host, slot + parts[p].offset, parts[p].size);
+                staged_copy_to_host(parts[p].host, slot + parts[p].offset, parts[p].size);
             } else {
                 memcpy(slot + parts[p].offset, parts[p].host, parts[p].size);
             }
@@ -186,13 +252,12 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
     const auto wait_card = [&](const size_t f) {
         CUDA_CHECK(cudaEventSynchronize(st.events[device][f % STAGED_N_SLOTS]));
     };
-    const auto work = [&](const int ith, const int nth, const bool set_device) {
+    const auto work = [&](const bool set_device) {
         if (set_device) {
             ggml_cuda_set_device(device);
         }
-        for (size_t f = ith; f < n_fill; f += nth) {
+        for (size_t f; (f = next.fetch_add(1)) < n_fill;) {
             {
-                // to the host: the card's copy into this slot is under way. to the card: the slot's last copy is
                 std::unique_lock<std::mutex> lock(m);
                 cv.wait(lock, [&] { return to_host ? issued[f] != 0 : f < (size_t) STAGED_N_SLOTS || issued[f - STAGED_N_SLOTS] != 0; });
             }
@@ -208,14 +273,24 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
         }
     };
 
-    const int nth = std::max(1, std::min<int>({ STAGED_MAX_THREADS, (int) std::thread::hardware_concurrency()/2, (int) n_fill/2 }));
+    int nth = std::max(1, std::min<int>({ STAGED_MAX_THREADS, (int) std::thread::hardware_concurrency()/2, (int) n_fill/2 }));
+    if (to_host && nth > 1 && staged_host_overlaps(segs, n_segs)) {
+        nth = 1; // the last piece wins, as with the direct copies
+    }
     std::vector<std::thread> threads;
     if (n_fill > 1) {
-        for (int i = 0; i < nth; ++i) {
-            threads.emplace_back(work, i, nth, true);
+        try {
+            for (int i = 0; i < nth; ++i) {
+                threads.emplace_back(work, true);
+            }
+        } catch (const std::system_error &) { // a limit of the user or of the container
+            if (threads.empty()) {
+                return false;
+            }
+            nth = (int) threads.size();
         }
     } else if (!to_host) {
-        work(0, 1, false);
+        work(false);
     }
     for (size_t f = 0; f < n_fill; ++f) {
         {
@@ -245,7 +320,7 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
         cv.notify_all();
     }
     if (n_fill == 1 && to_host) {
-        work(0, 1, false);
+        work(false);
     }
     for (std::thread & t : threads) {
         t.join();
@@ -255,7 +330,7 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
     static bool logged = false; // under the lock
     if (!logged) {
         logged = true;
-        GGML_LOG_INFO("%s: copies through a pinned buffer (GGML_HIP_STAGED_COPY=0 turns it off): engaged (%s, %zu pieces, %.1f MiB, %d threads)\n", __func__, to_host ? "to the host" : "to the card", n_segs, total/1024.0/1024.0, nth);
+        GGML_LOG_INFO("%s: copies through a pinned buffer (" STAGED_ENV "=0 turns it off): engaged (%s, %zu pieces, %.1f MiB, %d threads)\n", __func__, to_host ? "to the host" : "to the card", n_segs, total/1024.0/1024.0, nth);
     }
     return true;
 }
@@ -263,6 +338,10 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
 #else
 
 bool ggml_cuda_staged_copy_enabled(int, bool) {
+    return false;
+}
+
+bool ggml_cuda_staged_copy_state_enabled() {
     return false;
 }
 
