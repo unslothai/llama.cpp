@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include "ggml-fa-hot.h"
@@ -3096,6 +3098,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     for (int nb : { 1, 2, 3, 4 }) {
         test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, 16384, nb, true, false, 0, 0,
                 GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+    }
+
+    // Prompts of the Gemma 4 family: Q heads / KV heads 8/1, 8/2, 16/1, 16/2, 32/4
+    for (auto h : { std::array<int64_t, 2>{ 1, 8 }, { 2, 4 }, { 1, 16 }, { 2, 8 }, { 4, 8 } }) {
+        for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, h[0], {h[1], 1}, 4096, 512, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+        }
     }
 
     // A partial prefill batch with long KV fails the scalar attention check on Adreno 830.
