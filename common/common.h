@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // Various helper functions and utilities
 
 #pragma once
@@ -1331,6 +1333,9 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+void * common_state_alloc(size_t size);
+void   common_state_free(void * ptr, size_t size);
+
 // leave default-inserted elements uninitialized; callers must fill them before use
 template <typename T>
 struct common_no_init_allocator : std::allocator<T> {
@@ -1354,6 +1359,9 @@ struct common_no_init_allocator : std::allocator<T> {
     void deallocate(T * p, size_t n) {
         munmap(p, n * sizeof(T));
     }
+#else
+    T *  allocate(size_t n)          { return static_cast<T *>(common_state_alloc(n * sizeof(T))); }
+    void deallocate(T * p, size_t n) { common_state_free(p, n * sizeof(T)); }
 #endif
 };
 
