@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "ggml-metal-device.h"
@@ -39,6 +41,7 @@ size_t ggml_metal_op_mul_mat_id_extra_ids(const struct ggml_tensor * op);
 
 // return true if we should use the FA vector kernel for this op
 bool ggml_metal_op_flash_attn_ext_use_vec(const struct ggml_tensor * op);
+void ggml_metal_fa_gqa_matrix_set_default(bool has_tensor);
 
 size_t ggml_metal_op_flash_attn_ext_extra_pad(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_blk(const struct ggml_tensor * op);
@@ -46,6 +49,10 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_idx(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_rows(const struct ggml_tensor * op);
+
+// how many query heads share a matrix tile of nqptg rows (1 = off), over how many workgroups the K/V chunks are split,
+// and whether the K/V row lists are read as runs of cache rows
+int32_t ggml_metal_op_flash_attn_ext_gqa(const struct ggml_tensor * op, int32_t nqptg, int32_t * nwg, bool * has_rows);
 
 size_t ggml_metal_op_argmax_extra(const struct ggml_tensor * op);
 
