@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -66,6 +68,7 @@ struct llama_cparams {
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
     bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
     bool embeddings_nextn_dev;      // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+    uint32_t logits_topk;           // device top-k of small decodes, see llama_set_logits_topk()
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;
