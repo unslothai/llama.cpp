@@ -7050,18 +7050,31 @@ private:
                 preempt_reserved_for->id, (ggml_time_us() - preempt_reserved_for->t_preempt_us) / 1e6);
     }
 
+    // [TAG_PREEMPT] A prompt can be parked partway through. Its remaining prefill is not generation.
+    static int64_t preempt_service_start(const server_slot & slot) {
+        if (slot.n_preempt == 0) {
+            return slot.stats.t_prompt_last;
+        }
+
+        static const bool decode_time = [] {
+            const char * env = getenv("LLAMA_SERVER_PREEMPT_DECODE_TIME");
+            return env == nullptr || strcmp(env, "0") != 0;
+        }();
+
+        return decode_time ? std::max(slot.t_preempt_resume_us, slot.stats.t_prompt_last) : slot.t_preempt_resume_us;
+    }
+
     // [TAG_PREEMPT] A resumed slot is not rotated out before PREEMPT_ROTATE_MIN_GEN tokens (or one token and PREEMPT_ROTATE_US), so two slots cannot swap cells without progress.
     bool preempt_served(const server_slot & slot) const {
         const int32_t n_gen = (int32_t) slot.stats.n_gen - slot.n_gen_resume;
 
-        // a slot never parked counts from its first token, or a long prefill is rotated out after one token
-        const int64_t t_from = slot.n_preempt == 0 ? slot.stats.t_prompt_last : slot.t_preempt_resume_us;
+        const int64_t t_from = preempt_service_start(slot);
 
         return n_gen >= PREEMPT_ROTATE_MIN_GEN ||
                (n_gen > 0 && ggml_time_us() - t_from >= PREEMPT_ROTATE_US);
     }
 
-    // [TAG_PREEMPT] Time until a resident ends by itself, at its rate since it last resumed; -1 if it may never end (it context-shifts, or may shift with no output limit).
+    // [TAG_PREEMPT] Time until a resident ends by itself, at its generation rate this turn; -1 if it may never end (it context-shifts, or may shift with no output limit).
     int64_t preempt_us_to_end(const server_slot & slot) const {
         if (slot.n_ctx_shift > 0 || (params_base.ctx_shift && slot.n_remaining() < 0)) {
             return -1;
@@ -7074,7 +7087,7 @@ private:
         }
 
         const int32_t n_gen  = (int32_t) slot.stats.n_gen - slot.n_gen_resume;
-        const int64_t t_from = slot.n_preempt == 0 ? slot.stats.t_prompt_last : slot.t_preempt_resume_us;
+        const int64_t t_from = preempt_service_start(slot);
 
         if (n_gen <= 0) {
             return INT64_MAX;
