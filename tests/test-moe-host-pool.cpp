@@ -119,6 +119,11 @@ static void set_switch(const char * v) {
 }
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("LLAMA_MOE_CPU_LIMIT", "0");
+#else
+    setenv("LLAMA_MOE_CPU_LIMIT", "0", 0); // the pool does not start with a part of the CPUs, as in a container
+#endif
     std::mt19937 rng(1);
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (cpu == nullptr) {
