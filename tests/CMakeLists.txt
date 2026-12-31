@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -551,6 +553,7 @@ llama_build_and_test(test-moe-cache-ops.cpp)
 llama_build_and_test(test-moe-cache-loop-share.cpp)
 llama_build_and_test(test-moe-cache-loop-logits.cpp)
 llama_build_and_test(test-moe-prompt-by-member.cpp)
+llama_build_and_test(test-lm-few-rows.cpp)
 llama_test(test-moe-cache-loop-logits NAME test-moe-cache-loop-copy)
 set_tests_properties(test-moe-cache-loop-copy PROPERTIES ENVIRONMENT "LLAMA_MOE_CACHE_LOOP_COPY=1")
 llama_test(test-moe-cache-loop-logits NAME test-moe-cache-loop-no-copy)
