@@ -10556,6 +10556,54 @@ static void test_union_arguments() {
     }
 }
 
+// the arguments of a tool call keep to the minimum of a whole number
+static void test_tool_integer_minimum() {
+    LOG_DBG("%s\n", __func__);
+
+    const struct {
+        int minimum;
+        std::vector<std::string> good, bad;
+    } cases[] = {
+        { 100,  { "100", "101", "250", "1000" },          { "9", "10", "19", "99" } },
+        { 112,  { "112", "120", "999", "1000", "1099" },  { "11", "100", "111" } },
+        { 1000, { "1000", "1001", "2000", "30000" },      { "10", "100", "110", "199", "999" } },
+    };
+    // arguments as JSON, and in tags: the name of the rule of the argument
+    const std::pair<std::string, std::string> formats[] = {
+        { "models/templates/Qwen-Qwen3-0.6B.jinja", "-schema-ms ::= " },
+        { "models/templates/Qwen3.5-4B.jinja",      "-arg-0-schema ::= " },
+    };
+    for (const auto & [path, mark] : formats) {
+        for (const auto & c : cases) {
+            common_chat_tool tool;
+            tool.name        = "wait";
+            tool.description = "Wait";
+            tool.parameters  = R"({"type": "object", "properties": {"ms": {"type": "integer", "minimum": )" + std::to_string(c.minimum) + R"(}}, "required": ["ms"]})";
+            common_chat_templates_inputs inputs;
+            inputs.messages         = { message_user };
+            inputs.tools            = { tool };
+            inputs.tool_choice      = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+            inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+            auto tmpls = read_templates(path);
+            common_chat_session session(tmpls.get(), nullptr, inputs);
+
+            // the rule of the argument alone
+            const std::string text = "\n" + session.grammar();
+            const size_t      pos  = text.find(mark);
+            const std::string name = path + " minimum " + std::to_string(c.minimum) + ": ";
+            assert_equals(name + "has a rule", name + (pos != std::string::npos ? "has a rule" : "has no rule"));
+            const size_t      from = pos + mark.size();
+            const std::string rule = "root ::= " + text.substr(from, text.find('\n', from) - from);
+            for (const bool good : { true, false }) {
+                for (const auto & value : good ? c.good : c.bad) {
+                    const bool accepted = match_string(value, build_grammar(rule).get());
+                    assert_equals(name + value + (good ? " accepted" : " refused"), name + value + (accepted ? " accepted" : " refused"));
+                }
+            }
+        }
+    }
+}
+
 static void test_chat_json_depth() {
     LOG_DBG("%s\n", __func__);
     const auto arrays = [](size_t n) {
@@ -10908,6 +10956,7 @@ int main(int argc, char ** argv) {
         test_qwen4_chat_session();
         test_chat_session_unparsed_output();
         test_union_arguments();
+        test_tool_integer_minimum();
         test_chat_json_depth();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();
