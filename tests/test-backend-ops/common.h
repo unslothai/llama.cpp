@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // This file declares common test helpers.
@@ -557,7 +559,13 @@ struct test_top_k : public test_case {
     // the backends may break ties in different ways, but each backend must break them in the same way in each run
     bool deterministic(ggml_backend_t backend) override;
 
-    // the order in a row is not specified, so compare the sets
+    // The order in a row is not specified, so compare the sets. The kernels of CUDA and ROCm promise more: the same order in each
+    // run (a sum over the selected cells rounds in this order)
+    bool same_order = false;
+
+    // the number of rows that the operation gets
+    virtual int64_t n_rows() const { return ne[1]*ne[2]*ne[3]; }
+
     bool same_output(ggml_tensor * t1, ggml_tensor * t2) override;
 
     double err(const float * a, const float * b, size_t n) override;

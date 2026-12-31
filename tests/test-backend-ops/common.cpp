@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -1942,14 +1944,19 @@ bool test_top_k::deterministic(ggml_backend_t backend) {
     // TODO: SYCL is not deterministic yet, it gathers the ties with an atomic counter
     const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
     // ROCm and Vulkan have no cub::DeviceTopK, every row goes through their own deterministic paths
-    if (strcmp(name, "ROCm") == 0 || strcmp(name, "Vulkan") == 0) {
+    same_order = strcmp(name, "ROCm") == 0;
+    if (same_order) {
+        return true;
+    }
+    if (strcmp(name, "Vulkan") == 0) {
         return ties;
     }
     if (strcmp(name, "CUDA") != 0 && strcmp(name, "MTL") != 0) {
         return false;
     }
     // CUDA uses cub::DeviceTopK for 1 or 2 rows, which does not guarantee deterministic ties (CCCL <= 3.5)
-    return ties && ne[1]*ne[2]*ne[3] > 2;
+    same_order = strcmp(name, "CUDA") == 0 && n_rows() > 2;
+    return same_order || (ties && n_rows() > 2);
 }
 
 bool test_top_k::same_output(ggml_tensor * t1, ggml_tensor * t2) {
@@ -1957,7 +1964,7 @@ bool test_top_k::same_output(ggml_tensor * t1, ggml_tensor * t2) {
     std::vector<int32_t> i2(ggml_nelements(t2));
     ggml_backend_tensor_get(t1, i1.data(), 0, ggml_nbytes(t1));
     ggml_backend_tensor_get(t2, i2.data(), 0, ggml_nbytes(t2));
-    for (size_t r = 0; r < i1.size(); r += k) {
+    for (size_t r = 0; r < i1.size() && !same_order; r += k) {
         std::sort(i1.begin() + r, i1.begin() + r + k);
         std::sort(i2.begin() + r, i2.begin() + r + k);
     }
