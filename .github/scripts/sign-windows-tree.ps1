@@ -52,11 +52,10 @@ if ($files.Count -eq 0) {
     exit 1
 }
 
-# Leave an existing valid signature alone. Signing replaces it, and some of
-# what we bundle arrives already signed by its vendor: the OpenMP runtime is
-# signed by Microsoft, and re-signing it would strip that and substitute ours
-# for no gain. Files that are unsigned, or whose chain does not build, are ours
-# to sign. Everything is re-verified at the end either way.
+# Leave an existing valid signature alone. Signing replaces it, so re-signing a
+# file its vendor already signed would strip that and substitute ours for no
+# gain. Files that are unsigned (LLVM's libomp.dll among them), or whose chain
+# does not build, are ours to sign. Everything is re-verified at the end either way.
 $alreadySigned = @()
 $toSign = @()
 foreach ($f in $files) {
