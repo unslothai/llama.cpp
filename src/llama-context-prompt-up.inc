@@ -46,7 +46,7 @@ struct llama_context::prompt_up {
             return;
         }
         const size_t cap = std::min<size_t>(cap_max, (avail - reserve) >> 20 << 20);
-        queue.reset(ggml_backend_dev_init(dev, nullptr));
+        queue.reset(ggml_backend_dev_init(dev, "copy"));
         released.reset(ggml_backend_event_new(dev));
         ready.reset(ggml_backend_event_new(dev));
         if (!queue || !released || !ready) {
