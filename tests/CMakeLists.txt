@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -229,7 +231,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-server-argmax-reattach.cpp  LABEL behavior)
     llama_build_and_test(test-penalty-scan.cpp  LABEL behavior)
-    llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
+    llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf)
+    set_tests_properties(test-reasoning-budget PROPERTIES ENVIRONMENT "LLAMA_REASONING_BUDGET_UTF8=1")
     llama_build_and_test(test-grammar-state.cpp LABEL behavior LINK llama ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
     set_tests_properties(test-grammar-state PROPERTIES ENVIRONMENT "LLAMA_GRAMMAR_STATE_MASK=1")
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
