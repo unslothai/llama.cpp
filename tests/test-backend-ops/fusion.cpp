@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -3796,6 +3798,7 @@ struct test_topk_moe : public test_case {
     ggml_tensor * exp_probs_b {};
     const bool norm_bias;
     const int64_t router_k; // > 0: the logits come from a F32 router MUL_MAT [router_k, n_expert] x [router_k, 1]
+    const bool nan_rows; // every second row of the logits is NaN: only the ids are checked, all experts are used
     ggml_tensor * router_w {};
     ggml_tensor * router_x {};
     ggml_tensor * weights {};
@@ -3809,7 +3812,8 @@ struct test_topk_moe : public test_case {
                   float                  scale_w         = 0.0f,
                   int                    n_expert_groups = 1,
                   bool                   norm_bias       = false,
-                  int64_t                router_k        = 0) :
+                  int64_t                router_k        = 0,
+                  bool                   nan_rows        = false) :
         ne(ne),
         n_expert_used(n_expert_used),
         with_norm(with_norm),
@@ -3818,7 +3822,9 @@ struct test_topk_moe : public test_case {
         scale_w(scale_w),
         n_expert_groups(n_expert_groups),
         norm_bias(norm_bias),
-        router_k(router_k) {
+        router_k(router_k),
+        nan_rows(nan_rows) {
+        GGML_ASSERT(!nan_rows || (n_expert_used == ne[0] && router_k == 0));
         GGML_ASSERT(n_expert_used <= ne[0]);
         GGML_ASSERT(router_k == 0 || (ne[1] == 1 && ne[2] == 1 && ne[3] == 1 && router_k % 2 == 0));
         GGML_ASSERT(ne[0] % n_expert_groups == 0);
@@ -3830,6 +3836,9 @@ struct test_topk_moe : public test_case {
         std::string v = VARS_TO_STR8(ne, n_expert_used, with_norm, norm_bias, bias_probs, gating_func, scale_w, n_expert_groups);
         if (router_k > 0) {
             v += "," + VAR_TO_STR(router_k);
+        }
+        if (nan_rows) {
+            v += "," + VAR_TO_STR(nan_rows);
         }
         return v;
     }
@@ -3921,6 +3930,9 @@ struct test_topk_moe : public test_case {
                          gating_func == GATING_FUNC_SIGMOID       ? std::log(p / (1.0 - p)) :
                          gating_func == GATING_FUNC_SQRT_SOFTPLUS ? std::log(std::expm1(p*p)) :
                                                                     p;
+            }
+            if (nan_rows && r % 2 == 1) {
+                std::fill(row, row + n_expert, NAN);
             }
         }
         if (router_k > 0) {
@@ -4036,7 +4048,12 @@ struct test_topk_moe : public test_case {
         return weights;
     }
     // Verify two outputs
-    std::vector<ggml_tensor *> fusion_test_nodes() override { return { selected_experts, weights }; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (nan_rows) {
+            return { selected_experts };
+        }
+        return { selected_experts, weights };
+    }
 
     // allow output in arbitrary order
     double err(const float * a, const float * b, size_t n) override {
@@ -8271,6 +8288,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_moe_router_prec_f32(128, 64, n_tok, 8));
         test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q4_0, 128, 256, n_tok));
         test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q8_0, 128, 256, n_tok));
+    }
+
+    // NaN scores must not select an expert that does not exist
+    for (auto gate : {GATING_FUNC_SIGMOID, GATING_FUNC_SQRT_SOFTPLUS}) {
+        for (bool bias_probs : {false, true}) {
+            for (int64_t n_expert : {2, 8, 16, 32, 64}) {
+                test_cases.emplace_back(new test_topk_moe({n_expert, 22, 1, 1}, (int) n_expert, true, bias_probs, gate, 0.0f, 1, false, 0, true));
+            }
+        }
     }
 
     for (auto gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID, GATING_FUNC_SOFTMAX_WEIGHT, GATING_FUNC_SQRT_SOFTPLUS}) {

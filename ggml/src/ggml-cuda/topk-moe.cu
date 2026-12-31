@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/common-reduce.cuh"
@@ -197,11 +199,15 @@ static __device__ __forceinline__ void topk_moe_row(T_logits *            logits
         ggml_cuda_syncwarp();
     }
 
+    // With fewer experts than threads the other threads must stay at -INFINITY: sigmoid and sqrt(softplus) turn it into 0,
+    // which wins against a NaN score (-FLT_MAX below), and the thread would then return the id of an expert that does not exist.
+    constexpr bool has_padding = n_experts % warp_size != 0;
+
     if (!config.delayed_softmax) {
         if (config.use_sigmoid) {
-           sigmoid_warp_inplace<experts_per_thread, false>(wt, n_experts, lane);
+           sigmoid_warp_inplace<experts_per_thread, has_padding>(wt, n_experts, lane);
         } else if (config.use_sqrt_softplus) {
-           sqrt_softplus_warp_inplace<experts_per_thread, false>(wt, n_experts, lane);
+           sqrt_softplus_warp_inplace<experts_per_thread, has_padding>(wt, n_experts, lane);
         } else {
            softmax_warp_inplace<experts_per_thread, false>(wt, n_experts, lane);
         }
