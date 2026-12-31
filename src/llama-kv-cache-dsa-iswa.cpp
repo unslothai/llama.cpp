@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache-dsa-iswa.h"
 
 #include "llama-impl.h"
@@ -135,6 +137,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa_iswa::memory_bre
 llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     GGML_UNUSED(embd_all);
 
+    uint32_t n_rows_last = 0; // see llama_kv_cache::split_again
+
     // first try simple split
     do {
         if (!unified) {
@@ -177,13 +181,18 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
 
         assert(sinfos_mla.size() == sinfos_swa.size());
 
+        n_rows_last = kv_swa->split_again();
+        if (n_rows_last > 0) {
+            break;
+        }
+
         return std::make_unique<llama_kv_cache_dsa_iswa_context>(
                 this, std::move(sinfos_mla), std::move(sinfos_lid), std::move(sinfos_swa), std::move(ubatches));
     } while (false);
 
     // if it fails, try equal split
-    do {
-        balloc.split_reset();
+    while (true) {
+        balloc.split_reset(0, n_rows_last);
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
@@ -218,9 +227,16 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
 
         assert(sinfos_mla.size() == sinfos_swa.size());
 
+        if (n_rows_last == 0) {
+            n_rows_last = kv_swa->split_again();
+            if (n_rows_last > 0) {
+                continue;
+            }
+        }
+
         return std::make_unique<llama_kv_cache_dsa_iswa_context>(
                 this, std::move(sinfos_mla), std::move(sinfos_lid), std::move(sinfos_swa), std::move(ubatches));
-    } while (false);
+    }
 
     return std::make_unique<llama_kv_cache_dsa_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }
