@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "backend-dispatched.h"
 #include "backend-virgl-apir.h"
 #include "ggml-backend-impl.h"
@@ -67,6 +69,18 @@ uint32_t backend_backend_graph_compute(apir_encoder * enc, apir_decoder * dec, v
     }
 
     ggml_status status;
+    // its op params hold process-local pointers, which a guest must never supply: rejected whatever
+    // APIR_BACKEND_CHECK_SUPPORTS_OP says (as ggml-rpc does when deserializing)
+    for (int idx = 0; idx < cgraph->n_nodes; idx++) {
+        const ggml_tensor * op = ggml_graph_node(cgraph, idx);
+        if (op != nullptr && op->op == GGML_OP_MOE_CACHE_LOOKUP) {
+            GGML_LOG_ERROR(GGML_VIRTGPU_BCK "%s: Graph node %d (%s) is not supported over the remoting boundary\n", __func__,
+                           idx, ggml_op_desc(op));
+            status = GGML_STATUS_ABORTED;
+            apir_encode_ggml_status(enc, &status);
+            return 0;
+        }
+    }
 #if APIR_BACKEND_CHECK_SUPPORTS_OP == 1
     for (int idx = 0; idx < cgraph->n_nodes; idx++) {
         ggml_tensor * op = ggml_graph_node(cgraph, idx);
