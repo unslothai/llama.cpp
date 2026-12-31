@@ -32,6 +32,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -163,6 +164,7 @@ struct ggml_cpu_expert_pool {
 
     // waiting
     std::atomic<bool>    stop{false};
+    std::atomic<bool>    drained{false}; // the leader has left the polling loop
     std::atomic<int64_t> t_active{0}; // last job or kick
     int64_t spin_ns  = 0;
     int64_t idle_ns  = 0;
@@ -398,9 +400,22 @@ void cpx_run(ggml_cpu_expert_pool * p, int ith, int64_t gen) {
     }
 }
 
+bool cpx_guard_channels() {
+    static const bool enabled = cpx_env_i64("GGML_CPU_EXPERT_CHANNEL_GUARD", 1) != 0;
+    return enabled;
+}
+
 // the last worker to finish a job raises done_seq
 void cpx_finish(ggml_cpu_expert_pool * p) {
-    if (p->n_done.fetch_add(1, std::memory_order_acq_rel) == p->n_threads - 1) {
+    // The leader can reuse job for another channel as soon as it sees n_done == n_threads.
+    // Save the reply address and sequence before the increment that allows reuse.
+    if (cpx_guard_channels()) {
+        char * const done = p->job.ch->mb + GGML_CPU_EXPERT_MB_DONE_SEQ;
+        const int64_t seq = p->job.seq;
+        if (p->n_done.fetch_add(1, std::memory_order_acq_rel) == p->n_threads - 1) {
+            cpx_store_release(done, seq);
+        }
+    } else if (p->n_done.fetch_add(1, std::memory_order_acq_rel) == p->n_threads - 1) {
         cpx_store_release(p->job.ch->mb + GGML_CPU_EXPERT_MB_DONE_SEQ, p->job.seq);
     }
 }
@@ -412,7 +427,10 @@ void cpx_worker(ggml_cpu_expert_pool * p, int ith, int64_t gen0) {
     // the job counter when the workers were started: a worker that starts late must not take a job published meanwhile as seen
     int64_t gen_seen = gen0;
     int     spins    = 0;
-    while (!p->stop.load(std::memory_order_relaxed)) {
+    // Removing an idle channel may stop the team during another channel's job.
+    // Keep every participant in the barriers until the leader has finished polling.
+    const auto & stop = ith == 0 || !cpx_guard_channels() ? p->stop : p->drained;
+    while (!stop.load(std::memory_order_relaxed)) {
         if (ith == 0) {
             // the leader polls the mailboxes
             bool served = false;
@@ -481,6 +499,10 @@ void cpx_worker(ggml_cpu_expert_pool * p, int ith, int64_t gen0) {
             }
         }
     }
+    if (ith == 0 && cpx_guard_channels()) {
+        p->drained.store(true);
+        p->sleep_cv.notify_all();
+    }
 }
 
 ggml_cpu_expert_pool * g_pool     = nullptr;
@@ -529,14 +551,38 @@ ggml_cpu_expert_pool * cpx_acquire(int32_t n_threads) {
     return p;
 }
 
+void cpx_stop_locked(ggml_cpu_expert_pool * p);
+
 void cpx_start_locked(ggml_cpu_expert_pool * p) {
     if (!p->threads.empty()) {
         return;
     }
     // no job is in flight here, the counter is the same for all workers
     const int64_t gen0 = p->job_gen.load(std::memory_order_acquire);
-    for (int i = 0; i < p->n_threads; ++i) {
-        p->threads.emplace_back(cpx_worker, p, i, gen0);
+    if (!cpx_guard_channels()) {
+        for (int i = 0; i < p->n_threads; ++i) {
+            p->threads.emplace_back(cpx_worker, p, i, gen0);
+        }
+        return;
+    }
+    // The leader comes last: it hands out jobs for p->n_threads workers as soon as it runs. If the system has no thread left for all of them
+    // (a limit of the user or of the container), the pool goes on with as many as it got: the ranges of a job, not its results, depend on the count.
+    while (true) {
+        try {
+            for (int i = p->n_threads - 1; i >= 0; --i) {
+                p->threads.emplace_back(cpx_worker, p, i, gen0);
+            }
+            return;
+        } catch (const std::system_error & e) {
+            const int n_got = (int) p->threads.size();
+            p->drained.store(true); // there is no leader that would let the others go
+            cpx_stop_locked(p);
+            if (n_got == 0) {
+                throw;
+            }
+            GGML_LOG_WARN("%s: only %d of %d workers can be started (%s), the pool goes on with %d\n", __func__, n_got, p->n_threads, e.what(), n_got);
+            p->n_threads = n_got;
+        }
     }
 }
 
@@ -547,6 +593,7 @@ void cpx_stop_locked(ggml_cpu_expert_pool * p) {
         t.join();
     }
     p->threads.clear();
+    p->drained.store(false);
     p->stop.store(false);
 }
 
@@ -681,7 +728,7 @@ int32_t cpx_add_layer(ggml_cpu_expert_pool * p, int32_t channel, const ggml_cpu_
 // the channel goes live with its first kick: the workers start then, after the layers are known
 void cpx_kick(ggml_cpu_expert_pool * p) {
     p->t_active.store(cpx_now_ns(), std::memory_order_relaxed);
-    if (p->threads.empty()) {
+    if (!cpx_guard_channels() && p->threads.empty()) {
         std::lock_guard<std::mutex> lock(g_pool_mtx);
         cpx_start_locked(p);
     }
@@ -732,6 +779,12 @@ void cpx_kick_channels(ggml_cpu_expert_pool * p) {
         if (running) {
             cpx_start_locked(p);
         }
+    }
+    // Check the thread vector under the same lock as channel registration and removal.
+    // The workers start with a fresh time of activity: after a long pause they would go to sleep before their first look at the mailbox.
+    if (cpx_guard_channels() && p->threads.empty()) {
+        p->t_active.store(cpx_now_ns(), std::memory_order_relaxed);
+        cpx_start_locked(p);
     }
 }
 
