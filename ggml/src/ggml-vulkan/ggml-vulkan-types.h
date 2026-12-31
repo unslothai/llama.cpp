@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "ggml-vulkan.h"
@@ -1202,6 +1204,10 @@ struct vk_device_struct {
     bool fa_sparse_compact_use_subgroups;
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;
+    // K/V with blocks of cells in two types (ggml-fa-hot.h), key = specialization constants of flash_attn_hot.comp
+    std::map<std::array<uint32_t, 10>, vk_pipeline> pipeline_fa_hot;
+    vk_pipeline pipeline_dequant_transpose_hot;
+    vk_pipeline pipeline_get_rows_hot;
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;

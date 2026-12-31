@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache-dsa-iswa.h"
 
 #include "llama-impl.h"
@@ -168,7 +170,8 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
             break;
         }
 
-        auto sinfos_lid = kv_dsa->get_lid()->prepare(ubatches);
+        // a KV window places the cells of the main cache, the indexer has to use the same ones
+        auto sinfos_lid = kv_dsa->get_mla()->has_window() ? sinfos_mla : kv_dsa->get_lid()->prepare(ubatches);
         if (sinfos_lid.empty()) {
             break;
         }
@@ -214,7 +217,8 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
             break;
         }
 
-        auto sinfos_lid = kv_dsa->get_lid()->prepare(ubatches);
+        // a KV window places the cells of the main cache, the indexer has to use the same ones
+        auto sinfos_lid = kv_dsa->get_mla()->has_window() ? sinfos_mla : kv_dsa->get_lid()->prepare(ubatches);
         if (sinfos_lid.empty()) {
             break;
         }

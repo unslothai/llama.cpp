@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_library(FOUNDATION_LIBRARY Foundation REQUIRED)
 find_library(METAL_FRAMEWORK    Metal      REQUIRED)
 
@@ -39,6 +41,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/fa_f8_e4m3.metal
     kernels/fa_f16.metal
     kernels/fa_f32.metal
+    kernels/fa_hot.metal
     kernels/fa_q4_0.metal
     kernels/fa_q4_1.metal
     kernels/fa_q5_0.metal
@@ -46,6 +49,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/fa_q8_0.metal
     kernels/fa_tensor.metal
     kernels/fa_vec_f8_e4m3.metal
+    kernels/fa_vec_hot.metal
     kernels/fa_vec_f16.metal
     kernels/fa_vec_f32.metal
     kernels/fa_vec_q4_0.metal

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -160,6 +162,24 @@ struct llama_memory_i {
 
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
+
+    // see llama_memory_seq_window_start(); not pure virtual, so modules without a KV window inherit p_end
+    // see llama_memory_window_stats()
+    virtual bool window_stats(llama_memory_window_info & info) const {
+        (void) info;
+        return false;
+    }
+
+    // see llama_memory_window_seqs()
+    virtual uint32_t window_seqs(uint32_t n_want) {
+        (void) n_want;
+        return 0;
+    }
+
+    virtual llama_pos seq_window_start(llama_seq_id seq_id, llama_pos p_end) const {
+        (void) seq_id;
+        return p_end;
+    }
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 

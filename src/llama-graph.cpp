@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-graph.h"
 #include "llama-kv-resident-dsa.h"
 
@@ -252,6 +254,7 @@ static llm_attn_mask build_attn_inp_attn_mask_rows(
         attn_mask.rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv_rows, n_slices);
         ggml_set_input(attn_mask.rows);
         ggml_set_name(attn_mask.rows, "attn_inp_kv_rows");
+        mctx->note_kv_rows(attn_mask.rows);
 
         // per slice: the key of each listed row, then the key of each query of the slice
         if (use_fa_pos_mask_rows(attn_mask, ubatch, cparams)) {

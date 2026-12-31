@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -4198,6 +4200,8 @@ llama_model::memory_layers llama_model::get_memory_layers_trunk() const {
 }
 
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+    llama_kv_hot_graph hot_graph(params.res);
+
     std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
 
     // add on pooling layer
@@ -4220,6 +4224,8 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     llm->build_h_nextn_dev();
 
     llm->res->set_outputs(params);
+
+    hot_graph.finish();
 
     return llm->res->get_gf();
 }
