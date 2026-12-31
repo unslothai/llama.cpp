@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -420,6 +422,18 @@ llama_test(
 set_tests_properties(test-llama-context PROPERTIES
     FIXTURES_REQUIRED generate-models
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
+)
+
+# the same with kept plans: they are off by default, and each state operation must give the same result with them
+llama_test(
+    test-llama-context
+    NAME test-llama-context-alloc-plans
+    LABEL "main behavior backend"
+    ARGS --models "${MODEL_DIR}" --test "swa_window_rows|rf|clear|rollback_beside"
+)
+set_tests_properties(test-llama-context-alloc-plans PROPERTIES
+    FIXTURES_REQUIRED generate-models
+    ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1;GGML_ALLOC_PLANS=1;GGML_ALLOC_PLANS_COMPACT=64"
 )
 
 llama_build(test-fusion.cpp)

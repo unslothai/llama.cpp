@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "ggml.h"
@@ -100,6 +102,10 @@ GGML_API bool ggml_gallocr_has_plan(
     const int * leaf_buffer_ids);
 GGML_API bool ggml_gallocr_keeps_plans(ggml_gallocr_t galloc);
 GGML_API void ggml_gallocr_set_keep_plans(ggml_gallocr_t galloc, bool keep);
+// while paused, plans are neither compared nor kept: each graph is planned as without the switch. The kept plans stay
+GGML_API void ggml_gallocr_pause_plans(ggml_gallocr_t galloc, bool pause);
+// the last ggml_gallocr_use_plan found only a plan for a far larger ubatch: the next one is planned for the graph alone
+GGML_API bool ggml_gallocr_wants_compact(ggml_gallocr_t galloc);
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 // changes whenever a buffer of the allocator is replaced: tensors allocated earlier keep their addresses while it is unchanged
