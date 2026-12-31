@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mm.cuh"
@@ -14,6 +16,7 @@
 #include "moe-weighted-reduction.cuh"
 #include "mmvq-f32.cuh"
 #include "mm-small-k.cuh"
+#include "wmma-f32.h"
 
 #include <cctype>
 #include <cinttypes>
@@ -595,6 +598,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
     const bool f32_pedantic = src0->type == GGML_TYPE_F32 &&
         ggml_prec(dst->op_params[0]) == GGML_PREC_F32_PEDANTIC;
+#ifdef GGML_USE_HIP
+    if (!f32_pedantic && ggml_get_src_scale(dst, 0) == NULL && ggml_cuda_mm_f32_wmma_try(ctx, src0, src1, dst)) {
+        return false;
+    }
+#endif // GGML_USE_HIP
 
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
