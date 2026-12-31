@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // Note: porting this file to C++ is a work in progress
 
 #ifdef _WIN32
@@ -2618,7 +2620,7 @@ static bool ggml_backend_sched_prefetch_ensure(ggml_backend_sched_t sched, int b
     ggml_backend_sched_prefetch_sync(sched);
 
     if (pf->copy_backend == NULL) {
-        pf->copy_backend = ggml_backend_dev_init(backend->device, NULL);
+        pf->copy_backend = ggml_backend_dev_init(backend->device, "copy");
         bool ok = pf->copy_backend != NULL &&
             pf->copy_backend->iface.set_tensor_async != NULL &&
             pf->copy_backend->iface.event_record     != NULL &&
@@ -3325,7 +3327,7 @@ ggml_backend_t ggml_backend_sched_next_expert_copy(ggml_backend_sched_t sched, g
     }
     if (!sched->expert_tried) {
         sched->expert_tried = true;
-        sched->expert_copy = ggml_backend_dev_init(dev, nullptr);
+        sched->expert_copy = ggml_backend_dev_init(dev, "copy"); // no hipBLAS handle for a queue that only copies
         sched->expert_start = ggml_backend_event_new(dev);
         sched->expert_done  = ggml_backend_event_new(dev);
     }

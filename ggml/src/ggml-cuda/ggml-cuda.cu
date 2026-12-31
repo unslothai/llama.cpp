@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -6299,10 +6301,12 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
     };
 }
 
+static ggml_backend_t ggml_backend_cuda_init_impl(int device, bool copy_only);
+
 static ggml_backend_t ggml_backend_cuda_device_init_backend(ggml_backend_dev_t dev, const char * params) {
-    GGML_UNUSED(params);
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
-    return ggml_backend_cuda_init(ctx->device);
+    // "copy": the caller only moves data over this queue
+    return ggml_backend_cuda_init_impl(ctx->device, params != nullptr && strcmp(params, "copy") == 0);
 }
 
 static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_backend_dev_t dev) {
@@ -7512,7 +7516,7 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
     return &reg;
 }
 
-ggml_backend_t ggml_backend_cuda_init(int device) {
+static ggml_backend_t ggml_backend_cuda_init_impl(int device, bool copy_only) {
     if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
         GGML_LOG_ERROR("%s: invalid device %d\n", __func__, device);
         return nullptr;
@@ -7527,7 +7531,12 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
     // the cuBLAS handle and workspace (32 MiB per stream on ROCm 7, 4-32 MiB on CUDA) are created on the first cuBLAS call,
     // e.g. the first F32 matmul of a prompt, after --fit measured free memory and packed the device to its margin, where
     // their allocation could fail and abort the decode. Creating them here puts them in the measured memory (default on HIP)
-    if (ggml_cuda_blas_preinit_enabled()) {
+    // A queue that only copies never calls cuBLAS (if it did, the handle would come then): 89 MiB less per queue on ROCm
+    static const bool copy_no_blas = [] {
+        const char * env = getenv("GGML_CUDA_BLAS_PREINIT_COPY"); // 1: also for the queues that only copy, as before
+        return env == nullptr || atoi(env) == 0;
+    }();
+    if (ggml_cuda_blas_preinit_enabled() && !(copy_only && copy_no_blas)) {
         ctx->cublas_preinit();
     }
 
@@ -7544,6 +7553,10 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
     }
 
     return cuda_backend;
+}
+
+ggml_backend_t ggml_backend_cuda_init(int device) {
+    return ggml_backend_cuda_init_impl(device, false);
 }
 
 GGML_BACKEND_DL_IMPL(ggml_backend_cuda_reg)

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-ingraph.h"
 #include "llama-moe-prompt-cpu.h"
@@ -1592,7 +1594,7 @@ struct llama_moe_cache::impl {
             if (!tried) {
                 tried = true;
                 const auto dev = ggml_backend_get_device(backend);
-                queue.reset(ggml_backend_dev_init(dev, nullptr));
+                queue.reset(ggml_backend_dev_init(dev, "copy"));
                 start.reset(ggml_backend_event_new(dev));
                 ready.reset(ggml_backend_event_new(dev));
                 if (!start || !ready) {
@@ -6789,7 +6791,7 @@ struct llama_moe_cache::impl {
             ggml_backend_dev_props props = {};
             ggml_backend_dev_get_props(dev, &props);
             if (props.caps.async && props.caps.events) {
-                early.queue.reset(ggml_backend_dev_init(dev, nullptr));
+                early.queue.reset(ggml_backend_dev_init(dev, "copy"));
                 early.ev_start.reset(ggml_backend_event_new(dev));
                 early.ev_up_ready.reset(ggml_backend_event_new(dev));
                 early.ev_down_ready.reset(ggml_backend_event_new(dev));
