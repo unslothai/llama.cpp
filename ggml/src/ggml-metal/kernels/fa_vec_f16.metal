@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 #include "fa_vec_common.metal"
@@ -183,6 +185,12 @@ template [[host_name("kernel_flash_attn_ext_vec_bf16_dk576_dv512_q2_ne4")]] kern
 template [[host_name("kernel_flash_attn_ext_vec_bf16_dk576_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES_BF,  bfloat4,    1, dequantize_bf16_t4, bfloat4,     1, dequantize_bf16_t4,  576, 512, 2, 4>;
 template [[host_name("kernel_flash_attn_ext_vec_bf16_dk576_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES_BF,  bfloat4,    1, dequantize_bf16_t4, bfloat4,     1, dequantize_bf16_t4,  576, 512, 4, 4>;
 #endif
+
+// mixed K/V cache types (K = f16): baseline configuration, head sizes 64 and 128
+template [[host_name("kernel_flash_attn_ext_vec_f16_q8_0_dk64_dv64")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, half4, 1, dequantize_f16_t4, block_q8_0, 8, dequantize_q8_0_t4, 64, 64, 2>;
+template [[host_name("kernel_flash_attn_ext_vec_f16_q8_0_dk128_dv128")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, half4, 1, dequantize_f16_t4, block_q8_0, 8, dequantize_q8_0_t4, 128, 128, 1>;
+template [[host_name("kernel_flash_attn_ext_vec_f16_q4_0_dk64_dv64")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, half4, 1, dequantize_f16_t4, block_q4_0, 8, dequantize_q4_0_t4, 64, 64, 2>;
+template [[host_name("kernel_flash_attn_ext_vec_f16_q4_0_dk128_dv128")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES, half4, 1, dequantize_f16_t4, block_q4_0, 8, dequantize_q4_0_t4, 128, 128, 1>;
 
 #undef FA_TYPES
 #undef FA_TYPES_BF
