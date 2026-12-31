@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common.h"
@@ -270,6 +272,24 @@ public:
     std::string detokenize(const llama_context * ctx, bool special) const;
 
     size_t get_common_prefix(const server_tokens & b) const;
+
+    // A model does not always write its reply in the tokens that the tokenizer makes of the same text. The places where these tokens and those of `cached` are
+    // the same text in other tokens, up to the first real difference. piece: the text of a token, empty for one that only equals itself (control tokens)
+    struct respelled {
+        size_t pos;     // the first token, in `cached` ...
+        size_t pos_old; // ... and here
+        size_t n_new;   // tokens in `cached` ...
+        size_t n_old;   // ... and here
+    };
+    struct spelling {
+        size_t n_match = 0; // tokens of these that are the same text as `cached`
+        std::vector<respelled> places;
+
+        // where a token goes when the places take the tokens of `cached`
+        size_t moved(size_t idx) const;
+    };
+    spelling match_spelling(const server_tokens & cached, const std::function<std::string(llama_token)> & piece) const;
+    void     take_spelling (const server_tokens & cached, const spelling & match);
 
     // hash of the text tokens and the media ids
     prompt_hash get_hash() const;
