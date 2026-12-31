@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -10,9 +12,11 @@ static int ggml_cuda_fattn_vec_get_nthreads_host(const int cc) {
     GGML_UNUSED(cc);
 }
 
+#ifdef GGML_USE_HIP
 // read for the K/V rows of a padded row list (row < 0): zeros, so a masked padding cell adds nothing
 template<int D>
 static __device__ __constant__ __align__(16) char ggml_cuda_fattn_vec_zero_row[D*sizeof(half)] = {};
+#endif // GGML_USE_HIP
 
 static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
     return 128;
@@ -351,9 +355,15 @@ static __global__ void flash_attn_ext_vec(
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
             const char * K_row;
+            bool K_is_padding = false; // row < 0: counts as zeros. With CUDA a pointer that may lead to a zero row makes all K/V loads generic.
             if constexpr (use_kv_rows) {
                 const int32_t row = rows[k_VKQ_0 + i_KQ];
+#ifdef GGML_USE_HIP
                 K_row = row < 0 ? ggml_cuda_fattn_vec_zero_row<D> : K + int64_t(row)*s11;
+#else
+                K_row = K + int64_t(max(row, 0))*s11;
+                K_is_padding = row < 0;
+#endif // GGML_USE_HIP
             } else {
                 K_row = K + i_KQ*s11;
             }
@@ -362,6 +372,9 @@ static __global__ void flash_attn_ext_vec(
             for (int j = 0; j < ncols; ++j) {
                 float sum = vec_dot_KQ(K_row, Q_reg[j], Q_i32[j], Q_ds[j]);
                 sum = warp_reduce_sum<nthreads_KQ>(sum);
+                if (K_is_padding) {
+                    sum = 0.0f;
+                }
 
                 if (use_logit_softcap) {
                     sum = logit_softcap*tanhf(sum);
@@ -422,9 +435,15 @@ static __global__ void flash_attn_ext_vec(
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
             const char * V_row;
+            bool V_is_padding = false;
             if constexpr (use_kv_rows) {
                 const int32_t row = rows[k_VKQ_0 + k];
+#ifdef GGML_USE_HIP
                 V_row = row < 0 ? ggml_cuda_fattn_vec_zero_row<D> : V + int64_t(row)*s21;
+#else
+                V_row = V + int64_t(max(row, 0))*s21;
+                V_is_padding = row < 0;
+#endif // GGML_USE_HIP
             } else {
                 V_row = V + k*s21;
             }
@@ -453,6 +472,9 @@ static __global__ void flash_attn_ext_vec(
                 (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
                 for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+                    if (V_is_padding) {
+                        tmp[i_VKQ_1] = make_half2(0.0f, 0.0f);
+                    }
 #pragma unroll
                     for (int j = 0; j < ncols; ++j) {
                         VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1] += tmp[i_VKQ_1]*KQ_k[j];
@@ -472,6 +494,9 @@ static __global__ void flash_attn_ext_vec(
                     2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
 #pragma unroll
                 for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+                    if (V_is_padding) {
+                        tmp[i_VKQ_1] = make_float2(0.0f, 0.0f);
+                    }
 #pragma unroll
                     for (int j = 0; j < ncols; ++j) {
                         VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].x += tmp[i_VKQ_1].x*KQ_k[j];
