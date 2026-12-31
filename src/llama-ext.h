@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // this is a staging header for new llama.cpp API
@@ -331,6 +333,10 @@ LLAMA_API ggml_backend_buffer_t llama_moe_cache_materialize_mapped(struct ggml_t
 LLAMA_API uint64_t llama_moe_cache_available_memory_linux(const char * root);
 
 LLAMA_API uint64_t llama_moe_cache_available_memory(void);
+
+// bytes of memory-mapped files that a device driver holds locked in RAM for this process (experts registered for the device lookup or for faster
+// uploads): the system cannot drop these pages, but Linux and llama_moe_cache_available_memory() still count them as available
+LLAMA_API uint64_t llama_moe_cache_locked_file_bytes(void);
 
 //
 // MTP verify K/V placement (opt-in, LLAMA_MTP_VERIFY_KV=1)

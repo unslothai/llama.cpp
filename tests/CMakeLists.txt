@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -244,6 +246,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-prompt-cache.cpp  LABEL behavior)
     target_include_directories(test-server-prompt-cache PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-prompt-cache PRIVATE server-context)
+    llama_build_and_test(test-server-host-ram.cpp  LABEL behavior)
+    target_include_directories(test-server-host-ram PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-host-ram PRIVATE server-context)
+    llama_test(test-server-host-ram NAME test-server-host-ram-off LABEL behavior ARGS off)
+    llama_test(test-server-host-ram NAME test-server-host-ram-rocm LABEL behavior ARGS rocm)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
