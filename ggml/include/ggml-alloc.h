@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "ggml.h"
@@ -55,6 +57,13 @@ GGML_API void           ggml_gallocr_free(ggml_gallocr_t galloc);
 // returns false if the buffer allocation failed
 // ggml_gallocr_resrve_n_size writes the buffer sizes per galloc buffer that would be allocated by ggml_gallocr_reserve_n to sizes
 GGML_API bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
+// buffer sizes the graph needs, without touching the buffers (the next alloc plans again)
+GGML_API void ggml_gallocr_measure_n(
+    ggml_gallocr_t galloc,
+    struct ggml_cgraph * graph,
+    const int * node_buffer_ids,
+    const int * leaf_buffer_ids,
+    size_t * sizes);
 GGML_API void ggml_gallocr_reserve_n_size(
     ggml_gallocr_t galloc,
     struct ggml_cgraph * graph,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // GGML internal header
@@ -259,6 +261,20 @@ static_assert(sizeof(ggml_bitset_t) == 4, "bitset_t constants must be updated");
 
 static size_t ggml_bitset_size(size_t n) {
     return (n + BITSET_MASK) >> BITSET_SHR;
+}
+
+// index of the lowest set bit of a non-zero word
+static inline int ggml_bitset_ctz(ggml_bitset_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(x);
+#else
+    int n = 0;
+    while (!(x & 1u)) {
+        x >>= 1;
+        n++;
+    }
+    return n;
+#endif
 }
 
 static inline bool ggml_bitset_get(const ggml_bitset_t * bitset, size_t i) {
