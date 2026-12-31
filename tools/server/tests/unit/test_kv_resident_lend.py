@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from utils import *
 
-_ENV = ("LLAMA_ARG_PREEMPT_RAM", "LLAMA_ARG_KV_RESIDENT_SEQS", "LLAMA_KV_LEND", "LLAMA_KV_LEND_ANY_DEVICE", "LLAMA_SERVER_PREEMPT_EVERY", "LLAMA_ARG_OVERRIDE_KV")
+_ENV = ("LLAMA_ARG_PREEMPT_RAM", "LLAMA_ARG_KV_RESIDENT_SEQS", "LLAMA_KV_LEND", "LLAMA_KV_LEND_ANY_DEVICE", "LLAMA_KV_LEND_GROW_ANY", "LLAMA_SERVER_PREEMPT_EVERY", "LLAMA_ARG_OVERRIDE_KV")
 
 
 @pytest.mark.parametrize("var,arch", [("LLAMA_TEST_SWA_MODEL", "gemma4"), ("LLAMA_TEST_RS_MODEL", "qwen35")])
@@ -214,6 +214,61 @@ def test_no_prompt_donor_with_fewer_rows_than_slots():
         assert together == [complete(i) for i in range(4)]
         time.sleep(0.2)
         assert "of the prompt from slot" not in open(server.log_path, errors="replace").read()
+    finally:
+        server.stop()
+        for name in _ENV:
+            os.environ.pop(name, None)
+        os.remove(server.log_path)
+
+
+# The same two requests with a lent KV tail that holds both: each batch that found no room for its windows doubled the KV, up to the whole context,
+# and took that memory from the MoE cache, though the windows keep their cells in a growth.
+@pytest.mark.parametrize("grow_any", [False, True])
+def test_no_room_for_a_window_does_not_grow_the_lent_kv(grow_any):
+    test_model_path("LLAMA_TEST_SWA_MODEL")
+    server = ServerPreset.tinyllama2()
+    server.model_hf_repo = None
+    server.model_hf_file = None
+    server.model_file = os.environ["LLAMA_TEST_SWA_MODEL"]
+    server.override_kv = "gemma4.context_length=int:65536,gemma4.attention.sliding_window=int:256"
+    server.n_slots = 2
+    server.kv_unified = True
+    server.n_ctx = 16384
+    server.n_ubatch = 512
+    server.n_batch = 512
+    server.temperature = 0.0
+    server.seed = 42
+    server.debug = True
+    server.server_slots = True
+    fd, server.log_path = tempfile.mkstemp(suffix=".log")
+    os.close(fd)
+    os.environ["LLAMA_ARG_PREEMPT_RAM"] = "256"
+    os.environ["LLAMA_ARG_KV_RESIDENT_SEQS"] = "1"
+    os.environ["LLAMA_KV_LEND"] = "8192"
+    os.environ["LLAMA_KV_LEND_ANY_DEVICE"] = "1"
+    if grow_any:
+        os.environ["LLAMA_KV_LEND_GROW_ANY"] = "1"  # as before, so the case is still one
+
+    def complete(i: int, n_prompt: int, n_predict: int) -> None:
+        res = server.make_request("POST", "/completion", data={"prompt": [10 + (7 * i + 3 * k + k * k) % 100 for k in range(n_prompt)], "n_predict": n_predict, "id_slot": i,
+                                                               "temperature": 0.0, "cache_prompt": False, "ignore_eos": True, "return_tokens": True}, timeout=120)
+        assert res.status_code == 200, res.body
+        assert len(res.body["tokens"]) == n_predict
+
+    try:
+        server.start()
+        with ThreadPoolExecutor(2) as ex:
+            first = ex.submit(complete, 0, 600, 3000)
+            while server.make_request("GET", "/slots").body[0].get("next_token", [{}])[0].get("n_decoded", 0) < 300:
+                assert not first.done()
+                time.sleep(0.05)
+            ex.submit(complete, 1, 2000, 20).result()
+            first.result()
+        time.sleep(0.2)
+        log = open(server.log_path, errors="replace").read()
+        assert "KV lend: on" in log
+        assert "retrying with smaller batch size" in log
+        assert ("KV lend: growth" in log) == grow_any
     finally:
         server.stop()
         for name in _ENV:
