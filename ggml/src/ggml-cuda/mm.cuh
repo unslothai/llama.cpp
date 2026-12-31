@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common-context.cuh"
@@ -32,6 +34,10 @@ struct ggml_cuda_mm_fusion_args_device {
 };
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// memory of the pool that the MUL_MAT dst takes while it runs, an upper bound
+size_t ggml_cuda_mul_mat_pool_size(int device, const ggml_tensor * dst);
+
 bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
 
 // whether the MUL_MAT_ID dst runs with the MMQ kernels that take the experts from a tile list (ggml_cuda_mul_mat_q), when it is not fused

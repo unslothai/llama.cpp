@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "mmvq-wide.h"
 #include "mmq-f16-wmma.cuh"
 #include "common-arch.cuh"
@@ -493,22 +495,17 @@ static bool ggml_cuda_mul_mat_no_blas(ggml_backend_cuda_context & ctx, const ggm
     return true;
 }
 
-// returns true if the GEMM applied the weight scale of dst
-static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    if (ctx.cublas_handle_try() == nullptr) {
-        if (ggml_cuda_mul_mat_no_blas(ctx, src0, src1, dst)) {
-            return false; // MMVF does not apply the weight scale of dst
-        }
-        GGML_ABORT("%s: no cuBLAS handle on device %d (out of device memory) and no non-BLAS kernel for %s (%s x %s, %" PRId64 " columns)",
-            __func__, ctx.device, dst->name, ggml_type_name(src0->type), ggml_type_name(src1->type), src1->ne[1]);
-    }
+// F16 and BF16 weights that the GEMM reads as F32 are converted in pieces of this size
+static constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
 
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+// the type of both inputs of the cuBLAS GEMM
+static ggml_type ggml_cuda_cublas_compute_type(const int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    const int cc = ggml_cuda_info().devices[device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
     if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
-        if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {
+        if (ggml_cuda_info().devices[device].prefer_fp32_acc) {
             compute_type = GGML_TYPE_BF16;
         }
     } else if (compute_type == GGML_TYPE_F16 && !fast_fp16_hardware_available(cc)) {
@@ -551,6 +548,21 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     if (src0->type == GGML_TYPE_F32 && prec_acc == GGML_PREC_F32_PEDANTIC) {
         compute_type = GGML_TYPE_F32;
     }
+    return compute_type;
+}
+
+// returns true if the GEMM applied the weight scale of dst
+static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (ctx.cublas_handle_try() == nullptr) {
+        if (ggml_cuda_mul_mat_no_blas(ctx, src0, src1, dst)) {
+            return false; // MMVF does not apply the weight scale of dst
+        }
+        GGML_ABORT("%s: no cuBLAS handle on device %d (out of device memory) and no non-BLAS kernel for %s (%s x %s, %" PRId64 " columns)",
+            __func__, ctx.device, dst->name, ggml_type_name(src0->type), ggml_type_name(src1->type), src1->ne[1]);
+    }
+
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const ggml_type compute_type = ggml_cuda_cublas_compute_type(ctx.device, src0, src1, dst);
 
     // if the GEMM writes another type than dst, it writes a temporary tensor that is then converted into dst;
     // the temporary tensor takes this function again so that the F32 GEMM below is chunked for it as well
@@ -563,7 +575,6 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         return scale_applied;
     }
 
-    constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
     const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
 
     if (compute_type == GGML_TYPE_F32 &&
@@ -602,6 +613,36 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         default:
             GGML_ABORT("fatal error");
     }
+}
+
+// What a wide matmul takes from the memory pool while it runs: the inputs converted to the type of the GEMM and a result of another type than dst,
+// or the quantized src1 of MMQ. An upper bound: MMVF and MMF need less.
+size_t ggml_cuda_mul_mat_pool_size(const int device, const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const int cc = ggml_cuda_info().devices[device].cc;
+
+    if (ggml_is_quantized(src0->type) && (!GGML_CUDA_CC_IS_NVIDIA(cc) || ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A)) {
+        return ggml_nelements(src1)*9/8;
+    }
+
+    const ggml_type compute_type = ggml_cuda_cublas_compute_type(device, src0, src1, dst);
+    const ggml_type type_cublas  = ggml_cuda_cublas_preferred_type(compute_type, dst->type, cc);
+
+    size_t size = 0;
+    if (src0->type != compute_type) {
+        size = ggml_nelements(src0)*ggml_type_size(compute_type);
+        if (compute_type == GGML_TYPE_F32 && (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16)) {
+            size = std::min(size, std::max(max_src0_convert_size, src0->ne[0]*sizeof(float)));
+        }
+    }
+    if (src1->type != compute_type) {
+        size += ggml_nelements(src1)*ggml_type_size(compute_type);
+    }
+    if (type_cublas != dst->type) {
+        size += ggml_nelements(dst)*ggml_type_size(type_cublas);
+    }
+    return size;
 }
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),

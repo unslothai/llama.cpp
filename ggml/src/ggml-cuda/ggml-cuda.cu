@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -7591,8 +7593,23 @@ static int64_t ggml_backend_cuda_mm_id_reused(ggml_backend_t backend) {
     return ggml_backend_is_cuda(backend) ? ((ggml_backend_cuda_context *) backend->context)->mm_id_reused : -1;
 }
 
+// creates the cuBLAS handle and its workspace now instead of with the first GEMM, so that a caller who asks for the free memory sees them taken
+static bool ggml_backend_cuda_blas_init(ggml_backend_t backend) {
+    return ((ggml_backend_cuda_context *) backend->context)->cublas_preinit();
+}
+
+static size_t ggml_backend_cuda_mul_mat_pool_size(ggml_backend_dev_t dev, const ggml_tensor * dst) {
+    return ggml_cuda_mul_mat_pool_size(((ggml_backend_cuda_device_context *) dev->context)->device, dst);
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_blas_init") == 0) {
+        return (void *)ggml_backend_cuda_blas_init;
+    }
+    if (strcmp(name, "ggml_backend_mul_mat_pool_size") == 0) {
+        return (void *)ggml_backend_cuda_mul_mat_pool_size;
+    }
     if (strcmp(name, "ggml_backend_mm_id_join") == 0) {
         return (void *)ggml_backend_cuda_mm_id_join;
     }

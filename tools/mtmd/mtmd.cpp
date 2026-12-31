@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "mtmd-subcontext.h"
 #include "models/models.h"
 #include "mtmd-impl.h"
@@ -1858,10 +1860,15 @@ static bool mtmd_visit_encode(mtmd_context * ctx, const std::function<int32_t()>
     const size_t size   = parent ? ggml_backend_sched_get_compute_buffer_size(parent, ggml_backend_sched_get_backend(parent, 0)) : 0;
     const size_t free_0 = dev_free();
     size_t n_free = free_0;
+    size_t n_init = 0; // what the backend of the visit itself takes, gone before make_room() asks for the first time
 
     try {
         mtmd_backends visit(*ctx->backends, dev, parent);
         visit.make_room = [&](size_t n_bytes, size_t n_temp) {
+            if (need == 0) {
+                const size_t now = dev_free();
+                n_init = free_0 > now ? free_0 - now : 0;
+            }
             const mtmd_backends & cur = *ctx->backends; // they hold the scheduler of the visit now
             size_t have = ggml_backend_sched_get_compute_buffer_size(cur.sched.get(), cur.backend);
             // some drivers give freed memory back a few ms late
@@ -1905,7 +1912,7 @@ static bool mtmd_visit_encode(mtmd_context * ctx, const std::function<int32_t()>
         ret = run();
         // what is gone since the start is the pool of the backend and what the buffer grew
         const size_t have = ggml_backend_sched_get_compute_buffer_size(ctx->backends->sched.get(), ctx->backends->backend);
-        used = (size_t) std::max<int64_t>(0, (int64_t) (free_0 + lent + size) - (int64_t) (dev_free() + have));
+        used = (size_t) std::max<int64_t>(0, (int64_t) (free_0 + lent + size) - (int64_t) (dev_free() + have + n_init));
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         ret = 1;
@@ -1927,8 +1934,8 @@ static bool mtmd_visit_encode(mtmd_context * ctx, const std::function<int32_t()>
     stats.n_gpu++;
     stats.n_need = need;
     stats.n_more = more;
-    LOG_INF("%s: encoded on %s in %.1f ms with the weights in host memory: %.2f MiB, %.2f MiB of them from the text model, %.2f MiB lent by idle contexts, %.2f MiB free; pool %.2f MiB, expected %.2f MiB%s\n",
-        __func__, ggml_backend_dev_name(dev), t_ms, need/1048576.0, (need - more)/1048576.0, lent/1048576.0, n_free/1048576.0, used/1048576.0, temp/1048576.0,
+    LOG_INF("%s: encoded on %s in %.1f ms with the weights in host memory: %.2f MiB, %.2f MiB of them from the text model, %.2f MiB lent by idle contexts, %.2f MiB free; pool %.2f MiB, expected %.2f MiB, backend %.2f MiB%s\n",
+        __func__, ggml_backend_dev_name(dev), t_ms, need/1048576.0, (need - more)/1048576.0, lent/1048576.0, n_free/1048576.0, used/1048576.0, temp/1048576.0, n_init/1048576.0,
         shrunk ? ", the buffer of the text model was freed for it" : "");
     return true;
 }
