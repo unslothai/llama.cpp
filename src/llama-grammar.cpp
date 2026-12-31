@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-grammar.h"
 
 #include "llama-impl.h"
@@ -1645,6 +1647,10 @@ static bool llama_grammar_reject_step(
         } else {
             rejects.push_back(i);
         }
+    }
+
+    if (next.empty()) {
+        return false;
     }
 
     const auto * stack_pos_after = llama_grammar_match_char(stack_pos, 0).second;

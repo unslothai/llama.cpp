@@ -2,6 +2,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
 
 // Batch-1 MUL_MAT of Q8_0 weights with F32 activations: the weights are dequantized in registers and dotted with the
 // F32 src1 directly, so src1 is not quantized to q8_1 first. This changes rounding against MMVQ (whose src1 is

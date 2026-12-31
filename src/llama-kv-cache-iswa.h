@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama-kv-cache.h"
@@ -94,6 +96,9 @@ public:
 
     llama_kv_cache * get_base() const;
     llama_kv_cache * get_swa () const;
+
+    // KV lend (LLAMA_KV_LEND): a larger copy of this memory takes over the SWA cache, whose size does not change
+    void lend_swap_swa(llama_kv_cache_iswa & other) { std::swap(kv_swa, other.kv_swa); }
 
 private:
     const bool unified;
