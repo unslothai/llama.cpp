@@ -1225,6 +1225,63 @@ static inline uint nax_sub_bits(device const block_q6_K * x, short n, short i) {
     return ((r > 1 ? l >> 4 : l) & 0x0F0F0F0F) | (((h >> (2*r)) & 0x03030303) << 4);
 }
 
+// weights il*4 to il*4 + 3 of the 32 weights of sub-block n, for one row of the weights
+template<typename block_q>
+static inline void nax_sub_load(device const block_q * xb, int kb, short n, short q, thread half4 (& v)[2]) {
+    device const block_q * x = xb + kb;
+
+    float dl[2];
+    float ml[2];
+    nax_sub_scale(x, n, dl, ml);
+
+    FOR_UNROLL (short kk = 0; kk < 2; ++kk) {
+        v[kk] = half4(dl[kk]*float4(as_type<uchar4>(nax_sub_bits(x, n, kk*4 + q))) - ml[kk]);
+    }
+}
+
+// the 4-bit floats of MXFP4 and NVFP4 in the low nibbles of w, times 2^-14: exponent and mantissa in the low bits of a half
+static inline float4 nax_e2m1(uint w) {
+    const ushort4 c = ushort4(as_type<uchar4>(w & 0x0F0F0F0F));
+    return float4(as_type<half4>(((c & 7) << 9) | ((c & 8) << 12)));
+}
+
+// a block has 64 weights with 4 scales. the 16 weights of a scale are the low nibbles of its 8 bytes, then the high nibbles
+static inline void nax_sub_load(device const block_nvfp4 * xb, int kb, short n, short q, thread half4 (& v)[2]) {
+    device const block_nvfp4 & x = xb[kb*4 + n/2];
+
+    FOR_UNROLL (short kk = 0; kk < 2; ++kk) {
+        const short s = (n & 1)*2 + kk;
+        const uint  w = ((device const uint *) x.qs)[s*2 + (q & 1)];
+
+        v[kk] = half4(ue4m3_to_fp32(x.d[s])*16384.0f*nax_e2m1(q > 1 ? w >> 4 : w));
+    }
+}
+
+// a block has 32 weights with one scale, the low nibbles of its 16 bytes are the first half
+static inline void nax_sub_load(device const block_mxfp4 * xb, int kb, short n, short q, thread half4 (& v)[2]) {
+    device const block_mxfp4 & x = xb[kb*8 + n];
+
+    const float d = e8m0_to_fp32(x.e)*16384.0f;
+    const uint  w = as_type<uint>(uchar4(((device const packed_uchar4 *) x.qs)[q]));
+
+    v[0] = half4(d*nax_e2m1(w));
+    v[1] = half4(d*nax_e2m1(w >> 4));
+}
+
+// sub-blocks of 32 weights in group kb of 256 weights: always 8 for the K types, NVFP4 and MXFP4 rows can end inside a group
+template<typename block_q>
+static inline short nax_sub_count(device const block_q *, int, int) {
+    return 8;
+}
+
+static inline short nax_sub_count(device const block_nvfp4 *, int ne00, int kb) {
+    return (short) min(8, ne00/32 - kb*8);
+}
+
+static inline short nax_sub_count(device const block_mxfp4 *, int ne00, int kb) {
+    return (short) min(8, ne00/32 - kb*8);
+}
+
 // GGML_METAL_MM_ID_NAX: the products of kernel_mul_mm_id_tensor_sub without threadgroup memory. Each simdgroup takes 32 rows of the
 // weights and up to 16*TM entries of the expert, unpacks into registers and multiplies there, so no thread waits for another one
 template<typename block_q, short TM>
@@ -1284,32 +1341,29 @@ void kernel_mul_mm_id_nax(
         }
     }
 
-    // K is a multiple of 256
     #pragma clang loop unroll(disable)
-    for (int kb = 0; kb < args.ne00/256; ++kb) {
+    for (int kb = 0; kb < (args.ne00 + 255)/256; ++kb) {
+        const short ns = nax_sub_count(pb[0][0], args.ne00, kb);
+
         // keep the simdgroups of the threadgroup close together so that they hit the same cache lines
         threadgroup_barrier(mem_flags::mem_none);
 
         #pragma clang loop unroll(disable)
-        for (short n = 0; n < 8; ++n) {
+        for (short n = 0; n < ns; ++n) {
             volatile int compiler_barrier;
 
             vec<half, 8> b[TN][2];
 
             FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
                 FOR_UNROLL (short i = 0; i < 2; ++i) {
-                    device const block_q * x = pb[nn][i] + kb;
-
-                    float dl[2];
-                    float ml[2];
-                    nax_sub_scale(x, n, dl, ml);
+                    half4 v[2];
+                    nax_sub_load(pb[nn][i], kb, n, sc.x/4, v);
 
                     FOR_UNROLL (short kk = 0; kk < 2; ++kk) {
-                        const half4 v = half4(dl[kk]*float4(as_type<uchar4>(nax_sub_bits(x, n, kk*4 + sc.x/4))) - ml[kk]);
-                        b[nn][kk][i*4 + 0] = v[0];
-                        b[nn][kk][i*4 + 1] = v[1];
-                        b[nn][kk][i*4 + 2] = v[2];
-                        b[nn][kk][i*4 + 3] = v[3];
+                        b[nn][kk][i*4 + 0] = v[kk][0];
+                        b[nn][kk][i*4 + 1] = v[kk][1];
+                        b[nn][kk][i*4 + 2] = v[kk][2];
+                        b[nn][kk][i*4 + 3] = v[kk][3];
                     }
                 }
             }
@@ -1484,9 +1538,13 @@ typedef decltype(kernel_mul_mm_id_nax<block_q4_K, 4>) mul_mm_id_nax_t;
 template [[host_name("kernel_mul_mm_id_nax_q4_K_nr64")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_q4_K, 4>;
 template [[host_name("kernel_mul_mm_id_nax_q5_K_nr64")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_q5_K, 4>;
 template [[host_name("kernel_mul_mm_id_nax_q6_K_nr64")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_q6_K, 4>;
+template [[host_name("kernel_mul_mm_id_nax_nvfp4_nr64")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_nvfp4, 4>;
+template [[host_name("kernel_mul_mm_id_nax_mxfp4_nr64")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_mxfp4, 4>;
 template [[host_name("kernel_mul_mm_id_nax_q4_K_nr32")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_q4_K, 2>;
 template [[host_name("kernel_mul_mm_id_nax_q5_K_nr32")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_q5_K, 2>;
 template [[host_name("kernel_mul_mm_id_nax_q6_K_nr32")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_q6_K, 2>;
+template [[host_name("kernel_mul_mm_id_nax_nvfp4_nr32")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_nvfp4, 2>;
+template [[host_name("kernel_mul_mm_id_nax_mxfp4_nr32")]] kernel mul_mm_id_nax_t kernel_mul_mm_id_nax<block_mxfp4, 2>;
 #endif
 
 typedef decltype(kernel_mul_mm_id_tensor_sub<block_q4_K>) mul_mm_id_tensor_sub_t;

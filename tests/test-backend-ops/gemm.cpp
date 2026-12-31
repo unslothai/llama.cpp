@@ -1302,6 +1302,10 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (ggml_type type : {GGML_TYPE_NVFP4, GGML_TYPE_MXFP4}) {
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, 2304, 512, 1152));
         test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, true,   320, 300, 2304));
+        for (int64_t k : {64, 320, 448}) { // rows that end inside a group of 256 weights
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 8, 4, false, 96, 200, k));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 8, 4, true, 160, 200, 1152, 0, false, true));
     }
 
     std::default_random_engine rng(0);
