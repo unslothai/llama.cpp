@@ -2293,13 +2293,16 @@ struct test_flash_attn_ext_banded_causal : public test_flash_attn_ext_banded_sin
 // the causal attention without a mask over cell positions (a cache of one sequence: padded spans, decode-banded steps,
 // the reserve graph): a cell is visible iff its position is not -1 and not after the query's. One sequence with a few
 // empty cells, a gap of positions, empty cells after the queries and two cells of later positions
+// idle: the middle half of the cells belongs to chats that do not write (GGML_CUDA_SKIP_IDLE_CELLS=1 skips their tiles)
 struct test_flash_attn_ext_banded_causal_pos : public test_flash_attn_ext_banded_pos {
+    const bool idle;
+
     test_flash_attn_ext_banded_causal_pos(int64_t d, int64_t n_head, int64_t n_head_kv, int64_t n_q, int64_t n_kv, int64_t rel_extent,
-            ggml_type kv_type)
-        : test_flash_attn_ext_banded_pos(d, n_head, n_head_kv, n_q, n_kv, rel_extent, 3, 1, 0, kv_type, GGML_TYPE_F32) {}
+            ggml_type kv_type, bool idle = false)
+        : test_flash_attn_ext_banded_pos(d, n_head, n_head_kv, n_q, n_kv, rel_extent, 3, 1, 0, kv_type, GGML_TYPE_F32), idle(idle) {}
 
     std::string vars() override {
-        return test_flash_attn_ext_banded_pos::vars() + ",causal=1";
+        return test_flash_attn_ext_banded_pos::vars() + ",causal=1" + (idle ? ",idle=1" : "");
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -2335,7 +2338,7 @@ struct test_flash_attn_ext_banded_causal_pos : public test_flash_attn_ext_banded
         std::vector<int32_t> q_pos(n_q);
         auto pos_of = [&](int64_t j) { return int32_t(j + (j >= n_kv/2 ? 9 : 0)); };
         for (int64_t j = 0; j < q0 + n_q; ++j) {
-            if (j % 13 != 7 || j >= q0) {
+            if ((j % 13 != 7 && !(idle && j >= n_kv/4 && j < 3*n_kv/4)) || j >= q0) {
                 k_pos[j] = pos_of(j);
             }
         }
@@ -3846,6 +3849,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_banded_causal_pos(128, 24, 8, n_q, n_q == 512 ? 2048 : 1000, 1280, kv_type));
         }
         test_cases.emplace_back(new test_flash_attn_ext_banded_causal_pos(64, 8, 2, 17, 700, 64, kv_type));
+        for (int64_t n_q : { 1, 4, 17, 300 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_banded_causal_pos(128, 24, 8, n_q, 12288, 1280, kv_type, true));
+        }
     }
     // K/V the MMA kernel does not read take the split kernel
     for (ggml_type kv_type : { GGML_TYPE_F32, GGML_TYPE_Q5_1 }) {
