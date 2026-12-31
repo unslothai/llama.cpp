@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-ingraph.h"
 #include "llama-moe-prompt-cpu.h"
@@ -1972,6 +1974,98 @@ struct llama_moe_cache::impl {
         return false;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+    // take the slots of a window out of the lists and note its experts, for restore_window
+    void evict_window(group & g, llama_moe_cache_lend_window & w) {
+        // the host must hold the newest state of the group, and no queued graph may still read the window
+        if (g.dev_newer) {
+            download_lookup(g);
+        }
+        download(g);
+        ggml_backend_synchronize(devices[g.id].backend);
+        moe_cache_lru & lru = g.lru;
+        for (int32_t s = w.s0; s < w.s0 + w.n; ++s) {
+            const int32_t key = lru.key_of[s];
+            if (key >= 0) {
+                const int32_t il = lru.key_layer(key);
+                const int32_t e  = lru.key_expert(key);
+                if (lru.slot_map[il] != nullptr && lru.slot_map[il][e] == s) {
+                    lru.slot_map[il][e] = lru.empty;
+                }
+                lru.key_of[s] = -1;
+                lru.n_filled--;
+                w.evicted.emplace_back(s, key);
+            }
+            lru.unlink(s);
+        }
+        g.gen++;
+        g.dev.host_newer = true;
+    }
+
+    // LLAMA_MOE_PROMPT_CHAIN_LAYER: a loan whose memory stays mapped and goes to the uploads of a prompt, one place per expert tensor of a layer
+    std::vector<llama_moe_cache::stage_place> stage_places;
+    const std::vector<llama_moe_cache::stage_place> & prompt_stage(ggml_backend_t backend, size_t bytes, double max_frac) {
+        if (!stage_places.empty() || reader || lend_stuck || bytes == 0) {
+            return stage_places;
+        }
+        const int64_t t0 = ggml_time_us();
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        // the group with the most memory: its window is the smallest share of it
+        int32_t best = -1;
+        int64_t best_n = 0;
+        size_t  best_size = 0;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const group & g = groups[ig];
+            if (g.n_slots == 0 || g.banks.empty() || g.sd.il >= 0 || is_borrowed((int32_t) ig) || ggml_backend_get_device(devices[g.id].backend) != dev) {
+                continue;
+            }
+            size_t nb_min = SIZE_MAX, slot_bytes = 0;
+            for (const ggml_tensor * bank : g.banks) {
+                nb_min = std::min(nb_min, bank->nb[2]);
+                slot_bytes += bank->nb[2];
+            }
+            const int64_t spare = llama_moe_cache_lend_spare(g.n_slots, g.lru.n_expert, (int64_t) (max_frac*g.n_slots), lend.n_held((int32_t) ig));
+            const int64_t n     = std::min<int64_t>(spare, (int64_t) ((bytes + std::min(lend_margin, nb_min/2) + 512 + nb_min - 1)/nb_min));
+            if (n < 2 || g.n_slots*slot_bytes <= best_size) {
+                continue;
+            }
+            best      = (int32_t) ig;
+            best_n    = n;
+            best_size = g.n_slots*slot_bytes;
+        }
+        if (best < 0) {
+            return stage_places;
+        }
+        group & g = groups[best];
+        llama_moe_cache_lend_window w;
+        w.ig = best;
+        w.n  = (int32_t) best_n;
+        w.s0 = llama_moe_cache_lend_choose_window(g.n_slots, g.lru.key_of.data(), g.lru.list_of.data(), lend.held_prefix(best, g.n_slots), w.n);
+        if (w.s0 < 0) {
+            return stage_places;
+        }
+        for (ggml_tensor * bank : g.banks) {
+            // the first bytes of the window stay as they are: a kernel that reads the slot before it may read a little past its end
+            const size_t begin = GGML_PAD((size_t) w.s0*bank->nb[2] + std::min(lend_margin, bank->nb[2]/2), 512);
+            const size_t end   = (size_t) (w.s0 + w.n)*bank->nb[2];
+            if (end < begin + 512) {
+                stage_places.clear();
+                return stage_places;
+            }
+            stage_places.push_back({ bank, begin, (end - begin)/512*512 });
+        }
+        evict_window(g, w);
+        LLAMA_LOG_INFO("llama_moe_cache: %d slots for the uploads of a prompt: %zu places of %.2f MiB and more, %zu experts evicted, %.2f ms (LLAMA_MOE_PROMPT_CHAIN_LAYER)\n",
+            w.n, stage_places.size(), std::min_element(stage_places.begin(), stage_places.end(), [](const auto & a, const auto & b) { return a.size < b.size; })->size/1048576.0,
+            w.evicted.size(), (ggml_time_us() - t0)/1000.0);
+        lend.win.push_back(std::move(w));
+        return stage_places;
+    }
+    // SPDX-SnippetEnd
+
     // unmap whole chunks of slot windows of the groups on backend's device, about `bytes` (each group at most max_frac of its slots),
     // after evicting their experts; returns the bytes unmapped (the device sees them free)
     size_t prompt_lend(ggml_backend_t backend, size_t bytes, double max_frac) {
@@ -2058,30 +2152,8 @@ struct llama_moe_cache::impl {
         size_t filled = 0;
         for (auto & w : plan) {
             group & g = groups[w.ig];
-            // the host must hold the newest state of the group, and no queued graph may still read the window
-            if (g.dev_newer) {
-                download_lookup(g);
-            }
-            download(g);
-            ggml_backend_synchronize(devices[g.id].backend);
-            moe_cache_lru & lru = g.lru;
-            for (int32_t s = w.s0; s < w.s0 + w.n; ++s) {
-                const int32_t key = lru.key_of[s];
-                if (key >= 0) {
-                    const int32_t il = lru.key_layer(key);
-                    const int32_t e  = lru.key_expert(key);
-                    if (lru.slot_map[il] != nullptr && lru.slot_map[il][e] == s) {
-                        lru.slot_map[il][e] = lru.empty;
-                    }
-                    lru.key_of[s] = -1;
-                    lru.n_filled--;
-                    w.evicted.emplace_back(s, key);
-                }
-                lru.unlink(s);
-            }
+            evict_window(g, w);
             filled += w.evicted.size();
-            g.gen++;
-            g.dev.host_newer = true;
             ggml_backend_buffer_t buf = g.banks[0]->buffer;
             size_t n = 0;
             for (const auto & r : w.ranges) {
@@ -2227,13 +2299,14 @@ struct llama_moe_cache::impl {
         }
         const int64_t t0 = ggml_time_us();
         lend_note_clear(); // the prompt is over, also for a window that stays lent
+        stage_places.clear();
         size_t held = 0;
         size_t restored = 0, remapped = 0, still = 0;
         for (auto it = lend.win.begin(); it != lend.win.end(); ) {
             group & g = groups[it->ig];
             ggml_backend_buffer_t buf = g.banks[0]->buffer;
             size_t left = 0, total = 0;
-            if (lend_reserve > 0) {
+            if (lend_reserve > 0 && !it->ranges.empty()) {
                 size_t want = 0, free = 0, dev_total = 0;
                 for (const auto & r : it->ranges) {
                     want += r.second;
@@ -7043,6 +7116,10 @@ size_t llama_moe_cache::prompt_lend(ggml_backend_t backend, size_t bytes, double
 
 bool llama_moe_cache::prompt_return() {
     return pimpl->prompt_return();
+}
+
+const std::vector<llama_moe_cache::stage_place> & llama_moe_cache::prompt_stage(ggml_backend_t backend, size_t bytes, double max_frac) {
+    return pimpl->prompt_stage(backend, bytes, max_frac);
 }
 
 bool llama_moe_cache::resizable() const {
