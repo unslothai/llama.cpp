@@ -13,6 +13,8 @@ pytestmark = pytest.mark.reuse_server
 
 server = ServerPreset.tinyllama2()
 
+MODEL_DRAFT_FILE_URL = "https://huggingface.co/ggml-org-dev/stories260K/resolve/main/stories260K.gguf"
+
 JSON_MULTIMODAL_KEY = "multimodal_data"
 JSON_PROMPT_STRING_KEY = "prompt_string"
 
@@ -111,6 +113,43 @@ def test_completion_prompt_only():
     one = server.make_request("POST", "/completion", data={**req, "n_predict": 1})
     assert one.status_code == 200
     assert one.body["tokens_predicted"] == 1
+
+
+# SPDX-SnippetBegin
+# Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("draft", [False, True])
+def test_completion_token_pieces(stream: bool, draft: bool):
+    # an emoji takes several tokens of this vocabulary: each of them has its own row, and its own ID in a stream
+    global server
+    if draft:
+        os.makedirs("./tmp", exist_ok=True)
+        server.model_draft = download_file(MODEL_DRAFT_FILE_URL)
+        server.spec_type = "draft-simple"
+        server.spec_draft_n_min = 1
+        server.spec_draft_n_max = 4
+    server.start()
+    text = "\U0001f600\u4f60a\U0001f680"
+    req = {"prompt": "Once upon a time", "grammar": f'root ::= "{text}"', "n_predict": 64, "temperature": 0.0, "n_probs": 2, "return_tokens": True}
+    if stream:
+        chunks = list(server.make_stream_request("POST", "/completion", data={**req, "stream": True}))
+        n_tokens = chunks[-1]["tokens_predicted"]
+        rows = [r for c in chunks[:-1] for r in c.get("completion_probabilities", [])]
+        ids = [t for c in chunks[:-1] for t in c["tokens"]]
+        content = "".join(c["content"] for c in chunks)
+    else:
+        res = server.make_request("POST", "/completion", data=req)
+        assert res.status_code == 200
+        n_tokens, rows, ids, content = res.body["tokens_predicted"], res.body["completion_probabilities"], res.body["tokens"], res.body["content"]
+    assert content == text
+    n_end = n_tokens - len(ids)
+    assert n_end in (0, 1)  # the end of the reply has no text
+    assert len(rows) in (len(ids), n_tokens)
+    assert bytes(b for r in rows for b in r["bytes"]).decode() == text
+    assert len(ids) >= 8
+# SPDX-SnippetEnd
 
 
 def test_completion_stream_vs_non_stream():
