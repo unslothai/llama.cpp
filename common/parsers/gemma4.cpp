@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "parsers.h"
 
 #include "log.h"
@@ -356,7 +358,9 @@ common_chat_params gemma4_dialect::init(
         }
 
         auto consume_empty_channels = p.gbnf(p.zero_or_more(channel_start + p.negate(p.literal("thought"))), "");
-        auto thought = (p.peek(channel_start) + consume_empty_channels + p.ref("thought")) | p.negate(channel_start);
+        // the model may open a channel and close it again without naming it: <|channel><channel|>, no reasoning
+        auto unnamed_channel = p.gbnf(p.one_or_more(channel_start) + channel_end, "");
+        auto thought = unnamed_channel | (p.peek(channel_start) + consume_empty_channels + p.ref("thought")) | p.negate(channel_start);
 
         if (has_response_format) {
             auto response_format = p.literal("```json") <<
