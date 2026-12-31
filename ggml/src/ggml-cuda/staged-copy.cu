@@ -21,7 +21,8 @@
 // Copies through a pinned buffer that stays never register the caller's memory.
 // On an R9700 behind Thunderbolt (Linux, IOMMU on) every saved chat that came back from RAM was followed by wrong K/V values and "non-finite logits"
 // (unslothai/unsloth#24619). Never seen on a card in a slot. The direct copies are the likely cause, so such cards use the buffer for single tensors too.
-// Saved chats use it on every card: on an R9700 a save took 74 ms instead of 121 and a restore 52 instead of 94. Loading a model stays as it was.
+// Saved chats use it on every card but RDNA2 (RX 6000): on an R9700 a save took 74 ms instead of 121 and a restore 52 instead of 94, on a Radeon PRO
+// W6800 it was slower than the direct copy. Loading a model stays as it was.
 
 static constexpr int    STAGED_N_SLOTS   = 4;
 static constexpr size_t STAGED_MIN_BYTES = 64*1024; // a single copy of less than this goes through the runtime's own buffer
@@ -54,7 +55,7 @@ bool ggml_cuda_staged_copy_enabled(const int device, const bool many) {
         return mode == 1;
     }
 #ifdef __linux__
-    if (many) {
+    if (many && !GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[device].cc)) {
         return true;
     }
 #endif
