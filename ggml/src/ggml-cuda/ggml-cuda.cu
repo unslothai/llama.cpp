@@ -2262,6 +2262,9 @@ static ggml_backend_buffer_t ggml_backend_cuda_lendable_buffer_alloc(ggml_backen
     if (r != CUDA_SUCCESS) {
         mem->va = 0;
     }
+#if defined(GGML_USE_HIP)
+    ggml_hip_wait_freed(mem->size); // the chunks take the place of a buffer that was freed right before
+#endif // defined(GGML_USE_HIP)
     for (size_t c = 0; r == CUDA_SUCCESS && c < mem->n_chunk; ++c) {
         r = ggml_cuda_lendable_map(mem, c, false);
     }
@@ -2363,6 +2366,9 @@ static size_t ggml_backend_cuda_lendable_recommit(ggml_backend_buffer_t buffer, 
     const size_t c0 = offset/mem->chunk;
     const size_t c1 = std::min(mem->n_chunk, (offset + size + mem->chunk - 1)/mem->chunk);
     ggml_cuda_set_device(mem->device);
+#if defined(GGML_USE_HIP)
+    ggml_hip_wait_freed(size);
+#endif // defined(GGML_USE_HIP)
     size_t left = 0;
     bool any = false;
     for (size_t c = c0; c < c1; ++c) {
