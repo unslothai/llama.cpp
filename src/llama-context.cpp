@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-kv-cache-hot.h"
 #include "llama-logits-bsum.h"
@@ -5114,7 +5116,21 @@ size_t llama_context::lm_lend_idle() {
             continue;
         }
         // it allocates in the compute buffers of this context: freeing them lends nothing
-        if ((o->sched_child ? o->ctx_parent : o) == (sched_child ? ctx_parent : this)) {
+        llama_context * root = o->sched_child ? o->ctx_parent : o;
+        if (root == (sched_child ? ctx_parent : this)) {
+            continue;
+        }
+        // the contexts that allocate in the same buffers as it must be idle too
+        std::vector<std::unique_lock<std::mutex>> shares;
+        if (root != o) {
+            shares.emplace_back(root->compute_mtx, std::try_to_lock);
+        }
+        for (llama_context * c : root->ctx_children) {
+            if (c != o) {
+                shares.emplace_back(c->compute_mtx, std::try_to_lock);
+            }
+        }
+        if (std::any_of(shares.begin(), shares.end(), [](const auto & l) { return !l.owns_lock(); })) {
             continue;
         }
         size_t size = 0;

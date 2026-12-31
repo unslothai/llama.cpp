@@ -623,6 +623,55 @@ static bool check_stress(const stress_models & models) {
     return res;
 }
 
+// a context outside of the family asks for memory while the target computes: the draft is idle, but its buffers are the ones of the target
+struct lend_ask {
+    llama_context * other = nullptr;
+    int64_t lent = -1;
+};
+
+static bool ask_while_computing(ggml_tensor *, bool, void * data) {
+    lend_ask & a = *(lend_ask *) data;
+    if (a.other != nullptr && a.lent < 0) {
+        std::thread([&a]() { a.lent = (int64_t) llama_test_lend_idle(a.other); }).join();
+    }
+    return false;
+}
+
+static bool check_lend_busy(llama_model * model) {
+    std::vector<float> rows[2];
+    int64_t busy = -1;
+    int64_t idle = -1;
+    for (int k = 0; k < 2; k++) {
+        lend_ask a;
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 512; cp.n_batch = 64; cp.n_ubatch = 64; cp.n_threads = 2; cp.n_threads_batch = 2;
+        cp.cb_eval           = ask_while_computing;
+        cp.cb_eval_user_data = &a;
+        llama_context_ptr target(llama_init_from_model(model, cp));
+        cp.cb_eval   = nullptr;
+        cp.ctx_other = target.get();
+        const int n_child = g_n_child;
+        llama_context_ptr draft(target ? llama_init_from_model(model, cp) : nullptr);
+        cp.ctx_other = nullptr;
+        llama_context_ptr other(llama_init_from_model(model, cp));
+        if (!draft || !other || g_n_child == n_child || !decode(target.get(), 0, 64) || !decode(draft.get(), 0, 64)) {
+            return report("a busy target keeps its buffers", false, "no contexts that share");
+        }
+        a.other = k == 1 ? other.get() : nullptr;
+        if (!decode(target.get(), 64, 32)) {
+            return report("a busy target keeps its buffers", false, "the decode failed");
+        }
+        const float * l = llama_get_logits_ith(target.get(), -1);
+        rows[k].assign(l, l + N_VOCAB);
+        if (k == 1) {
+            busy = a.lent;
+            idle = (int64_t) llama_test_lend_idle(other.get());
+        }
+    }
+    return report("a busy target keeps its buffers", busy == 0 && idle > 0 && rows[0] == rows[1], std::to_string(busy) + " bytes lent while it computes, " +
+        std::to_string(idle) + " when it is idle, logits " + (rows[0] == rows[1] ? "kept" : "LOST"));
+}
+
 static bool check_draft_logits() {
     ggml_backend_dev_t dev = rpc_device();
     if (dev == nullptr) {
@@ -663,6 +712,8 @@ static bool check_draft_logits() {
     g_n_group = 0;
     ok = draft_logits(model.get(), BETWEEN_PROMPT, out, lent) && out == ref && g_n_group > 0;
     res &= report("draft logits after a layer-major prompt", ok, std::to_string(g_n_group) + " groups grew the buffers, draft logits " + (out == ref ? "kept" : "LOST"));
+
+    res &= check_lend_busy(model.get());
 
     llama_model_ptr dflash = dflash_model(mp);
     res &= dflash ? check_stress({ model.get(), dflash.get() }) : report("random steps", false, "no model");
