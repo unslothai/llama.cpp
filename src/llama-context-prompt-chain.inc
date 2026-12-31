@@ -24,6 +24,11 @@
 // them. Without it only a guess that is late for its own product makes the next one smaller, so this wait was never seen. With it the host measures
 // the wait where it is, and the guess of each layer gets the size that is on the device when its routing is known. Bytes per token, so that a
 // shorter group guesses less. What is left out is uploaded beside the gate and up products as before
+//
+// LLAMA_MOE_PROMPT_CHAIN_MOVED=1 (default 0): also for the layers whose experts the MoE cache keeps in the compute buffer between two prompts
+// (llama_moe_cache::borrow, "moved N layers to the compute buffer"). A prompt takes this memory back, so none of their experts is cached: every one that
+// is used goes up in every group, and without the switch in the queue of the kernels, while nothing else runs. The guess for such a layer has a
+// size of its own (llama-prompt-pace.h): it needs several times the experts of another layer. The places stay as large as the other layers need them
 struct llama_context::prompt_chain {
     using region = ggml_backend_copy_region;
 
@@ -78,7 +83,22 @@ struct llama_context::prompt_chain {
         return on;
     }
 
-    bool paced() const { return pace_enabled() && in_cache(); }
+    // what sized the last guess, nullptr: the common size (chain_info.n_guess)
+    llama_prompt_pace * pace = nullptr;
+
+    static bool moved_enabled() {
+        static const bool on = [] {
+            const char * env = getenv("LLAMA_MOE_PROMPT_CHAIN_MOVED");
+            return env != nullptr && atoi(env) != 0;
+        }();
+        return on;
+    }
+
+    // src belongs to a layer that is cached in the compute buffer
+    static bool moved(const llama_context & ctx, const ggml_tensor * src) {
+        return moved_enabled() && enabled() && ctx.moe_cache && ctx.moe_cache->in_compute_buffer(src);
+    }
+    size_t b_moved = 0, b_moved_waited = 0; // bytes of such layers: uploaded ahead, uploaded while the card waits
 
     // the bytes to guess for layer il, whose first tensor is t. n_ids: the experts that could be guessed
     size_t pace_start(llama_context & ctx, const ggml_tensor * t, int il, size_t n_ids) {
@@ -93,13 +113,13 @@ struct llama_context::prompt_chain {
             const auto it = info.next.find(next);
             next = it != info.next.end() && it->second != t && layer_of(ctx, main, it->second) == il ? it->second : nullptr;
         }
-        pace_size = info.pace.start(il, info.n_tokens, size(), ggml_time_us());
+        pace_size = pace->start(il, info.n_tokens, size(), ggml_time_us());
         return pace_size;
     }
 
     // the routing of the layer is known, and what its first product still needs is queued. behind: uploads are among it, they come after the guess.
     // ready: the end of the guess
-    void pace_end(prompt_chain_info & info, bool behind, ggml_backend_event_t ready) {
+    void pace_end(bool behind, ggml_backend_event_t ready) {
         if (!pace_open) {
             return;
         }
@@ -113,7 +133,7 @@ struct llama_context::prompt_chain {
         }
         // cut by its size, not by the end of the list or by the room for one tensor
         const bool more = pace_want > pace_size && bytes + 3*pace_es >= pace_size;
-        info.pace.end(routed, wait, bytes, more, size());
+        pace->end(routed, wait, bytes, more, size());
         if (wait > llama_prompt_pace::t_noise) {
             pace_us += wait;
             pace_late++;
@@ -174,8 +194,12 @@ struct llama_context::prompt_chain {
                 size()/1048576.0, single ? ", single ubatches" : in_cache() ? ", in the MoE cache" : "");
         }
         if (pace_n > 0) {
-            LLAMA_LOG_INFO("%s: prompt chain: paced %d guesses by the time of their layer, %d late, %.2f ms waited (LLAMA_MOE_PROMPT_PACE=1)\n",
-                __func__, pace_n, pace_late, pace_us/1000.0);
+            LLAMA_LOG_INFO("%s: prompt chain: paced %d guesses by the time of their layer, %d late, %.2f ms waited (%s=1)\n",
+                __func__, pace_n, pace_late, pace_us/1000.0, pace_enabled() ? "LLAMA_MOE_PROMPT_PACE" : "LLAMA_MOE_PROMPT_CHAIN_MOVED");
+        }
+        if (b_moved + b_moved_waited > 0) {
+            LLAMA_LOG_INFO("%s: prompt chain: layers in the compute buffer: %.2f MiB uploaded ahead, %.2f MiB while the card waits (LLAMA_MOE_PROMPT_CHAIN_MOVED=1)\n",
+                __func__, b_moved/1048576.0, b_moved_waited/1048576.0);
         }
     }
 
@@ -324,7 +348,7 @@ struct llama_context::prompt_chain {
         }
         const auto it = info.layer.find(src);
         if (it == info.layer.end() || it->second < 0 || src->ne[3] != 1 || src->nb[2] <= 512 || !src->buffer ||
-                info.host_buft != ggml_backend_buft_name(ggml_backend_buffer_get_type(src->buffer)) || ctx.moe_cache->get_experts(src) == nullptr) {
+                info.host_buft != ggml_backend_buft_name(ggml_backend_buffer_get_type(src->buffer)) || (ctx.moe_cache->get_experts(src) == nullptr && !moved(ctx, src))) {
             return -1;
         }
         // a merged group: only where the union of its routing is copied
@@ -403,14 +427,14 @@ struct llama_context::prompt_chain {
         if (!ggml_backend_tensor_copy_regions_async(b, rest.data(), rest.size())) {
             return false;
         }
-        if (c != nullptr && c->paced() && c->pace_first == src) {
+        if (c != nullptr && c->pace != nullptr && c->pace_first == src) {
             ggml_backend_event_t ready = nullptr;
             for (const lot & l : c->lots) {
                 if (l.last) {
                     ready = l.ready.get();
                 }
             }
-            c->pace_end(info, std::any_of(rest.begin(), rest.end(), [&](const region & r) { return r.src == src; }), ready);
+            c->pace_end(std::any_of(rest.begin(), rest.end(), [&](const region & r) { return r.src == src; }), ready);
         }
         size_t b_staged = 0;
         for (lot * l : have) {
@@ -425,7 +449,7 @@ struct llama_context::prompt_chain {
             if (l->guessed) {
                 // main is idle: its routing was just read. If the guess is still on its way, guess less next time
                 static const bool ids_once = getenv("LLAMA_MOE_PROMPT_IDS_ONCE") != nullptr && atoi(getenv("LLAMA_MOE_PROMPT_IDS_ONCE")) != 0;
-                if ((l == &c->lots[0] || !ids_once) && !c->paced()) { // else the host is ahead of main
+                if ((l == &c->lots[0] || !ids_once) && c->pace == nullptr) { // else the host is ahead of main
                     const int64_t t0 = ggml_time_us();
                     ggml_backend_event_synchronize(l->ready.get());
                     if (ggml_time_us() - t0 > 50) {
@@ -450,7 +474,12 @@ struct llama_context::prompt_chain {
         if (c != nullptr) {
             c->b_waited += b_host - b_staged;
         }
-        if (ctx.lm_merged_active) {
+        const bool is_moved = moved(ctx, src);
+        if (c != nullptr && is_moved) {
+            c->b_moved        += b_staged;
+            c->b_moved_waited += b_host - b_staged;
+        }
+        if (ctx.lm_merged_active && !is_moved) { // else larger places, and fewer cached experts for all the other layers
             info.n_host_now = std::max(info.n_host_now, b_host);
         }
         info.host_of = src;
@@ -567,14 +596,17 @@ struct llama_context::prompt_chain {
             }
             return;
         }
-        info.n_guess = c.paced() ? c.pace_start(ctx, next, il_next, ids.size()) : std::min(info.n_guess, c.size());
+        const bool is_moved = moved(ctx, next);
+        c.pace = !c.in_cache() ? nullptr : is_moved ? &info.pace_moved : pace_enabled() ? &info.pace : nullptr;
+        info.n_guess = std::min(info.n_guess, c.size());
+        const size_t n_guess = c.pace != nullptr ? c.pace_start(ctx, next, il_next, ids.size()) : info.n_guess;
         c.pace_first = next;
         c.late = false;
         for (lot & l : c.lots) {
             l.held = nullptr; // everything of the layer before was read, or never will be
             l.last = false;
         }
-        size_t left = info.n_guess;
+        size_t left = n_guess;
         lot * last = nullptr;
         const ggml_tensor * t = next;
         for (lot & l : c.lots) { // the parts of the layer in the order of their products: with a slow link the first ones only
@@ -593,7 +625,7 @@ struct llama_context::prompt_chain {
                 i = k;
             }
             if (!ranges.empty()) {
-                c.stage(l, t, ranges, c.lots.size() == 1 ? info.n_guess : l.cap, true);
+                c.stage(l, t, ranges, c.lots.size() == 1 ? n_guess : l.cap, true);
                 if (l.held != nullptr) {
                     last = &l;
                 }

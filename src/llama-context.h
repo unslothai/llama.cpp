@@ -756,6 +756,7 @@ private:
         std::vector<std::pair<size_t, size_t>> host; // its byte ranges that are not in the MoE cache
         size_t n_guess = 40u << 20; // bytes to upload before the routing is known
         llama_prompt_pace pace; // LLAMA_MOE_PROMPT_PACE
+        llama_prompt_pace pace_moved { SIZE_MAX }; // LLAMA_MOE_PROMPT_CHAIN_MOVED: few layers with many experts to upload
         int64_t n_tokens = 0;   // of the group that is computed
         std::string host_buft; // the memory type that experts are uploaded from, empty: no device for it
         // LLAMA_MOE_PROMPT_CHAIN_LAYER: the places in the MoE cache for the uploads of the group that is computed

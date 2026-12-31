@@ -25,6 +25,10 @@ struct llama_prompt_pace {
     static constexpr int     n_hold  = 8;
     static constexpr double  spare   = 1.0/32;    // of a measured speed. What is left out here are down experts, they go up beside the gate and up products
 
+    // first: the first guess, when nothing is known. A large one shows the speed of the link at once, if it is late
+    explicit llama_prompt_pace(size_t first = n_first) : first(first) {}
+
+    size_t first;
     double rate = 0.0;  // bytes per us that the link takes, 0: unknown
     double step = 0.25; // how much more after a guess that was on time
     int    hold = 0;    // guesses on time before that
@@ -33,7 +37,7 @@ struct llama_prompt_pace {
     size_t start(int il, int64_t n_tokens, size_t cap, int64_t now) {
         key = { il, (int) std::min<int64_t>(64, (std::max<int64_t>(1, n_tokens) + 1023)/1024) };
         t0  = now;
-        size = n_first;
+        size = first;
         if (rate > 0.0) {
             const auto it = window.find(key);
             const double t = it != window.end() ? it->second : last_n > 0 ? last_t*key.second/last_n : 0.0;

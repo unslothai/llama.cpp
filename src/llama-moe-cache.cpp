@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-ingraph.h"
 #include "llama-moe-prompt-cpu.h"
@@ -7338,6 +7340,11 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
 
 ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w, int32_t il) const {
     return pimpl->get_experts(w, il);
+}
+
+bool llama_moe_cache::in_compute_buffer(const ggml_tensor * w) const {
+    const auto * pb = pimpl->find_binding_any(w);
+    return pb != nullptr && pimpl->is_borrowed(pimpl->layers[pb->il].ig);
 }
 
 std::vector<ggml_tensor *> llama_moe_cache::get_experts_all(const ggml_tensor * w) const {

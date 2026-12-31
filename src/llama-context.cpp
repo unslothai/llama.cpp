@@ -8395,7 +8395,8 @@ bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_t
         const char * env = getenv("LLAMA_MOE_CACHE_PROMPT_REUSE");
         return env == nullptr || atoi(env) != 0;
     }();
-    const bool batch = lctx->moe_cache && lctx->moe_cache->get_experts(src) != nullptr && !lctx->moe_cache->direct_io() &&
+    // LLAMA_MOE_PROMPT_CHAIN_MOVED: no expert of a layer in the compute buffer is cached now, but its uploads go through the prompt chain all the same
+    const bool batch = lctx->moe_cache && (lctx->moe_cache->get_experts(src) != nullptr || prompt_chain::moved(*lctx, src)) && !lctx->moe_cache->direct_io() &&
         ggml_backend_tensor_copy_regions_async(backend, nullptr, 0);
     const bool split = split_enabled && lctx->moe_cache && lctx->moe_cache->get_experts(src) != nullptr &&
         ggml_backend_tensor_copy_regions_async(backend, nullptr, 0);
