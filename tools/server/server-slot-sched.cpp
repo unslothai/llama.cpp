@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-slot-sched.h"
 
 #include "common.h"
@@ -1061,6 +1063,13 @@ bool server_prompt_cache::make_idle_room(const server_prompt & prompt, size_t st
     }
     forget(prompt);
     return true;
+}
+
+bool server_prompt_cache::fits_beside(size_t size_new, size_t size_ckpts, size_t n_tok) const {
+    if (limit_size > 0 ? size() + size_new + size_ckpts > limit_size : limit_tokens > 0 && n_tokens() + n_tok > limit_tokens) {
+        return false;
+    }
+    return server_host_ram_missing(size_new) <= 0 && server_host_drive_missing(size_new) <= 0;
 }
 
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, server_prompt_data * ready,
