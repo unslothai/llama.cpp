@@ -1,4 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
+
+#ifdef GGML_USE_HIP
+// heads of size 512, prompts on RDNA4 (fattn-rdna4-512.cu); false: not handled, use the kernel of ggml_cuda_get_best_fattn_kernel
+bool ggml_cuda_flash_attn_ext_rdna4_512(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+#endif
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
