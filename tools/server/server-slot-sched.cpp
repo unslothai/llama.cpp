@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-slot-sched.h"
 
 #include "common.h"
@@ -66,6 +68,31 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     res.pos_next = std::min(res.pos_next, std::max(cur.pos_min + 1, cur.pos_max));
     res.n_past   = std::min(tokens.size_up_to_pos(res.pos_next), (size_t) cur.n_tokens);
     res.ckpt     = *it;
+
+    return res;
+}
+
+server_ckpt_restart server_prompt::ckpt_restart(int64_t n_start, bool can_start, int32_t n_min) const {
+    const int64_t n_last = checkpoints.empty() ? 0 : checkpoints.back()->n_tokens;
+
+    if (can_start && n_start - n_last > n_min) {
+        return { n_start, true };
+    }
+
+    return { n_last, false };
+}
+
+server_ckpt_span server_ckpt_span::parse(const char * value) {
+    server_ckpt_span res;
+    if (value == nullptr) {
+        return res;
+    }
+
+    char * end = nullptr;
+    res.n_end = (int32_t) std::clamp<long>(strtol(value, &end, 10), 0, 4096);
+    if (*end == ',') {
+        res.n_user = (int32_t) std::clamp<long>(strtol(end + 1, nullptr, 10), 0, 4096);
+    }
 
     return res;
 }
