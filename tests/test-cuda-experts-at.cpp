@@ -4,6 +4,7 @@
 // cache, the others in the tensor of the products from its first byte that is a whole number of experts away from the slots, the last expert at
 // another place. Two products with one expert tensor, as in a group of two ubatches, and one. The plain graph runs three times before, so that a
 // captured CUDA graph would be replayed. Two controls must change the bits: two places swapped, and other bytes in the slots.
+// The same with the slots in a lendable buffer (LLAMA_KV_LEND), which must lie close enough to the other one.
 // Needs a CUDA device, else the test does nothing.
 
 #include "ggml.h"
@@ -19,6 +20,7 @@
 #include <random>
 #include <vector>
 
+typedef ggml_backend_buffer_t (*lend_alloc_t)(ggml_backend_buffer_type_t buft, size_t size, size_t chunk);
 typedef bool (*experts_at_t)(ggml_backend_t backend, const ggml_cgraph * graph, const ggml_tensor * w, const void * base, const int32_t * place);
 
 struct tcase {
@@ -33,12 +35,21 @@ struct tcase {
 
 static constexpr int N_USED = 8;
 
-static bool run_case(ggml_backend_t backend, experts_at_t experts_at, const tcase & c, std::mt19937 & rng) {
+static bool run_case(ggml_backend_t backend, experts_at_t experts_at, const tcase & c, std::mt19937 & rng, lend_alloc_t lend = nullptr) {
     const int n_slots = c.n_expert; // three of four are in the cache, the other slots hold other experts
     ggml_init_params ip = { 64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context_ptr ctx_w(ggml_init(ip)), ctx(ggml_init(ip));
     ggml_tensor * bank = ggml_new_tensor_3d(ctx_w.get(), c.type, c.n_in, c.n_out, n_slots + 1);
-    ggml_backend_buffer_ptr buf_w(ggml_backend_alloc_ctx_tensors(ctx_w.get(), backend));
+    ggml_backend_buffer_ptr buf_w;
+    if (lend == nullptr) {
+        buf_w.reset(ggml_backend_alloc_ctx_tensors(ctx_w.get(), backend));
+    } else {
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+        buf_w.reset(lend(buft, ggml_backend_buft_get_alloc_size(buft, bank), 0));
+        if (buf_w && ggml_backend_tensor_alloc(buf_w.get(), bank, ggml_backend_buffer_get_base(buf_w.get())) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+    }
 
     ggml_tensor * pad  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, 128*(1 + rng() % 200));
     ggml_tensor * copy = ggml_new_tensor_3d(ctx.get(), c.type, c.n_in, c.n_out, c.n_expert);
@@ -130,6 +141,10 @@ static bool run_case(ggml_backend_t backend, experts_at_t experts_at, const tcas
     const int       n_place = (int) ((ggml_nbytes(copy) - shift)/es);
     const uintptr_t base   = std::min(a_bank, a_copy + shift);
     const int32_t   p_bank = (int32_t) ((a_bank - base)/es), p_copy = (int32_t) ((a_copy + shift - base)/es);
+    if ((std::max((a_bank - base)/es + n_slots, (a_copy + shift - base)/es + n_place) + 1)*(es/ggml_type_size(c.type)) > INT32_MAX) {
+        printf("  FAIL %-8s: the slots at %p and the tensor at %p are too far apart\n", ggml_type_name(c.type), bank->data, copy->data);
+        return false;
+    }
 
     bool ok = true;
     enum { RUN_PLACES, RUN_AGAIN, RUN_SWAPPED, RUN_SLOTS, RUN_PLAIN, RUN_COUNT };
@@ -187,6 +202,12 @@ static bool run_case(ggml_backend_t backend, experts_at_t experts_at, const tcas
 }
 
 int main() {
+    // read when the first lendable buffer is made
+#ifdef _WIN32
+    _putenv_s("LLAMA_MOE_EXPERTS_AT", "1");
+#else
+    setenv("LLAMA_MOE_EXPERTS_AT", "1", 1);
+#endif
     ggml_backend_load_all();
     ggml_backend_dev_t dev = nullptr;
     for (size_t i = 0; i < ggml_backend_dev_count() && dev == nullptr; ++i) {
@@ -223,6 +244,18 @@ int main() {
     for (const tcase & c : cases) {
         n_ok += run_case(backend.get(), experts_at, c, rng);
     }
+    size_t n_cases = cases.size();
+    const auto lend = (lend_alloc_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_lendable_buffer_alloc");
+    ggml_backend_buffer_ptr probe(lend != nullptr ? lend(ggml_backend_get_default_buffer_type(backend.get()), 1 << 20, 0) : nullptr);
+    if (probe) {
+        for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0 }) {
+            n_ok += run_case(backend.get(), experts_at, { type, 2048, 512, 32, 1024, false, 2 }, rng, lend);
+            n_ok += run_case(backend.get(), experts_at, { type, 512, 2048, 32, 1024, true,  1 }, rng, lend);
+            n_cases += 2;
+        }
+    } else {
+        printf("no lendable buffers on this device: not tested\n");
+    }
     printf("%.1f s\n", (ggml_time_ms() - t0)/1000.0);
 
     // what must be refused: NVFP4 (its kernel takes the scale by the expert) and rows that are no multiple of 512 (read past their end)
@@ -239,6 +272,6 @@ int main() {
         ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
         n_refused += buf && !experts_at(backend.get(), gf, copy, nullptr, nullptr);
     }
-    printf("%zu of %zu cases passed, %zu of 2 refused\n", n_ok, cases.size(), n_refused);
-    return n_ok == cases.size() && n_refused == 2 ? 0 : 1;
+    printf("%zu of %zu cases passed, %zu of 2 refused\n", n_ok, n_cases, n_refused);
+    return n_ok == n_cases && n_refused == 2 ? 0 : 1;
 }
