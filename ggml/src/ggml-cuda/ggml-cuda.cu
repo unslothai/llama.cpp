@@ -7408,10 +7408,18 @@ static int64_t ggml_backend_cuda_mm_id_join(ggml_backend_t backend, int n_max) {
 #endif
 }
 
+// "ggml_backend_mm_id_reused": how many of the joined products read the packed activations of the product before them (for tests)
+static int64_t ggml_backend_cuda_mm_id_reused(ggml_backend_t backend) {
+    return ggml_backend_is_cuda(backend) ? ((ggml_backend_cuda_context *) backend->context)->mm_id_reused : -1;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_mm_id_join") == 0) {
         return (void *)ggml_backend_cuda_mm_id_join;
+    }
+    if (strcmp(name, "ggml_backend_mm_id_reused") == 0) {
+        return (void *)ggml_backend_cuda_mm_id_reused;
     }
     if (strcmp(name, "ggml_backend_fa_hot_in_place") == 0) { // false: decoding copies the cache, one of the better type is read in place
         return (void *)ggml_cuda_fattn_hot_in_place;

@@ -863,8 +863,14 @@ void ggml_cuda_mul_mat_q_join(ggml_backend_cuda_context & ctx, ggml_tensor * con
     const int64_t n_rows   = n_tokens*neu;
     const bool    fallback = ggml_cuda_mmq_needs_fallback(ne01);
 
+    // GGML_CUDA_MMID_JOIN_J=<n>: the narrowest tile of at least n columns. Tiles of up to 32 columns can take the pipelined product (ggml_cuda_mmq_pipe_id_try),
+    // wider ones read the weights fewer times. Unset: the widest that the rows per expert fill, as for one ubatch
+    static const int J_env = [] {
+        const char * e = getenv("GGML_CUDA_MMID_JOIN_J");
+        return e ? atoi(e) : 0;
+    }();
     int nthreads = 0;
-    const int J = ggml_cuda_mmq_get_J_best(src0->type, (n_rows + ne02 - 1)/ne02, fallback, cc, smpbo, GGML_PREC_Q8, &nthreads);
+    const int J = ggml_cuda_mmq_get_J_best(src0->type, J_env > 0 ? J_env : (n_rows + ne02 - 1)/ne02, fallback, cc, smpbo, GGML_PREC_Q8, &nthreads);
     GGML_ASSERT(J > 0);
     const size_t chunk   = nthreads*sizeof(int);
     const size_t padding = (J*sizeof(block_q8_1_mmq) + chunk - 1)/chunk*chunk;
