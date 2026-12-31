@@ -258,7 +258,10 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sel_tensor(
         ggml_metal_library_t lib,
         const struct ggml_tensor * op,
-        int32_t nh);
+        int32_t nh,
+        int32_t gt);
+
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sel_idx(ggml_metal_library_t lib, int32_t gt);
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec(
         ggml_metal_library_t lib,
