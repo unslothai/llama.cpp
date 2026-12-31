@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -2943,6 +2945,11 @@ uint32_t llama_context::graph_max_nodes() const {
     // models with few tensors per layer (e.g. fused QKV)
     if (cparams.kv_quantized) {
         res += 16u*model.hparams.n_layer_all;
+    }
+
+    // a multi-stream KV cache may write K and V with one SET_ROWS per stream (4 nodes each), see llama_kv_cache::cpy_k
+    if (!cparams.kv_unified && cparams.n_seq_max > 1) {
+        res += 12u*cparams.n_seq_max*model.hparams.n_layer_all;
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
