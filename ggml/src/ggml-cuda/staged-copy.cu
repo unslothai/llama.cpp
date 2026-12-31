@@ -22,6 +22,7 @@
 
 // A direct copy leaves pageable memory registered with the driver, which then stops all queues whenever the kernel moves or reclaims those pages.
 // On an R9700 behind Thunderbolt every saved chat that came back that way was followed by wrong K/V values (unslothai/unsloth#24619), cause not proven.
+// NVIDIA: batch-copy.cu would pin the memory of the whole chat for each save and restore, page by page.
 
 static constexpr int    STAGED_N_SLOTS   = 4;
 static constexpr size_t STAGED_MIN_BYTES = 64*1024; // a single copy of less than this goes through the runtime's own buffer
@@ -80,7 +81,7 @@ bool ggml_cuda_staged_copy_state_enabled() {
 #if !defined(GGML_USE_HIP) && defined(__linux__) && defined(__x86_64__)
     static const bool res = [] {
         const char * e = getenv("GGML_CUDA_STAGED_COPY");
-        // fewer threads than STAGED_MAX_THREADS move the data slower than the card reads pinned memory
+        // with fewer threads the processor moves the data slower than the card reads pinned memory
         return getenv("GGML_CUDA_NO_PINNED") == nullptr && (e != nullptr && *e != 0 ? atoi(e) != 0 : std::thread::hardware_concurrency() >= 2*STAGED_MAX_THREADS);
     }();
     return res;
@@ -133,8 +134,7 @@ struct staged_state {
     }
 };
 
-// Slot to the caller's memory, past the processor's cache. A normal copy reads each line of the target before it writes it. The card has just written the
-// slot to RAM, so that is a quarter of all traffic. Ryzen 7 5700X: 436 MiB into memory that is there took 47 ms instead of 66 with memcpy.
+// past the processor's cache: a normal copy reads each line of the target before it writes it
 void staged_copy_to_host(char * dst, const char * src, size_t size) {
 #if !defined(GGML_USE_HIP) && defined(__x86_64__)
     if (size >= 4096) {

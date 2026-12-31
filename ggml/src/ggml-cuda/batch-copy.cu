@@ -143,11 +143,7 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
             return false;
         }
     }
-    // Limit gaps in the CPU span without underflow when sources overlap.
-    if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
-        return false;
-    }
-    // Without work for the kernel the data goes through a small pinned buffer that stays, so the CPU span is not pinned.
+    // without work for the kernel nothing needs the CPU span pinned
     if (n_reads_small < min_batch_reads && ggml_cuda_staged_copy_state_enabled()) {
         std::vector<ggml_cuda_staged_seg> segs;
         segs.reserve(n_reads);
@@ -159,6 +155,10 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
         if (ggml_cuda_staged_copy(device, to_host, segs.data(), segs.size(), true)) {
             return true;
         }
+    }
+    // Limit gaps in the CPU span without underflow when sources overlap.
+    if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
+        return false;
     }
     // Register and map the CPU span for direct kernel access.
     ggml_cuda_batch_copy_mapping mapping((void *) begin, end - begin);
