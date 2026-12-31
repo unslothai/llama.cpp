@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import http.client
 import pytest
 import requests
@@ -96,6 +98,21 @@ def test_completion_stream_vs_non_stream():
     for data in res_stream:
         content_stream += data["content"]
     assert content_stream == res_non_stream.body["content"]
+
+
+def test_stream_partial_stop_at_limit():
+    server.start()
+    req = {"prompt": "I believe the meaning of life is", "temperature": 0.0, "n_predict": 8, "cache_prompt": False}
+    ref = server.make_request("POST", "/completion", data=req)
+    assert ref.status_code == 200
+    text = ref.body["content"]
+    assert text and ref.body["stop_type"] == "limit"
+    for stop, expected, reason in [(text + "!", text, "limit"), (text, "", "word")]:
+        chunks = list(server.make_stream_request("POST", "/completion", data={
+            **req, "stream": True, "stop": [stop],
+        }))
+        assert "".join(c["content"] for c in chunks) == expected
+        assert chunks[-1]["stop_type"] == reason
 
 
 def test_completion_connection_reuse():
