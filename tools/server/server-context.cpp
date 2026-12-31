@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -38,6 +40,7 @@
 #include <exception>
 #include <memory>
 #include <filesystem>
+#include <optional>
 #include <random>
 #include <utility>
 #include <fstream>
@@ -11187,6 +11190,10 @@ private:
                 ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                 (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
+            // Keep only the requested top probabilities and the emitted token's
+            // probability. The sampler reuses its candidate array for the next row.
+            std::vector<completion_token_output> post_rows;
+
             // verify and try to accept the draft
             {
                 // only a checkpoint restore needs the sampler as it was before the draft
@@ -11200,6 +11207,20 @@ private:
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
                 const bool guard_rows    = server_verify_row_guard();
+
+                static const bool spec_post_probs = [] {
+                    const char * env = getenv("LLAMA_SERVER_SPEC_POST_PROBS");
+                    return env == nullptr || std::strcmp(env, "0") != 0;
+                }();
+                std::optional<common_sampler_accept_scope> observe;
+                if (spec_post_probs && slot.task->params.post_sampling_probs && slot.task->params.sampling.n_probs > 0) {
+                    post_rows.reserve(spec_i_batch.size());
+                    observe.emplace(slot.smpl.get(), [&](llama_token tok) {
+                        auto & row = post_rows.emplace_back();
+                        row.tok = tok;
+                        populate_token_probs(slot, row, true, params_base.special, -1); // reads the candidates, not a batch row
+                    });
+                }
 
                 std::vector<llama_token> accepted;
                 if (!slot.spec_tree.empty()) {
@@ -11223,6 +11244,8 @@ private:
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, guard_rows);
                 }
 
+                observe.reset();
+
                 // A failed row invalidates the entire block, including an already matched prefix.
                 const bool invalid = guard_rows ? accepted.empty()
                         : server_nonfinite_guard_enabled() && common_sampler_sampled_nonfinite(slot.smpl.get());
@@ -11231,6 +11254,7 @@ private:
                     return;
                 }
                 GGML_ASSERT(!accepted.empty());
+                GGML_ASSERT(post_rows.empty() || post_rows.size() == accepted.size());
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
@@ -11344,8 +11368,10 @@ private:
                 result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
                 result.prob         = 1.0f; // set later
 
-                // post_sampling_probs is not supported with speculative decoding
-                if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
+                if (!post_rows.empty()) {
+                    result.prob  = post_rows[i].prob;
+                    result.probs = std::move(post_rows[i].probs);
+                } else if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
                     populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
                 }
 

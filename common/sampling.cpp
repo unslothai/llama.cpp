@@ -299,6 +299,9 @@ struct common_sampler {
     // k of the chain's top-k when every sampler before it is a no-op, else 0
     int32_t k_first = 0;
 
+    // Borrowed for a single verify call. Clones and checkpoints do not carry observers.
+    const std::function<void(llama_token)> * on_accept = nullptr;
+
     void reset() {
         prev.clear();
 
@@ -1104,6 +1107,15 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
     return true;
 }
 
+common_sampler_accept_scope::common_sampler_accept_scope(common_sampler * smpl, std::function<void(llama_token)> fn)
+    : smpl(smpl), fn(std::move(fn)), prev(smpl->on_accept) {
+    smpl->on_accept = &this->fn;
+}
+
+common_sampler_accept_scope::~common_sampler_accept_scope() {
+    smpl->on_accept = prev;
+}
+
 void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated) {
     if (!gsmpl) {
         return;
@@ -1136,6 +1148,9 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     llama_sampler_accept(gsmpl->chain, token);
 
     gsmpl->prev.push_back(token);
+    if (gsmpl->on_accept) {
+        (*gsmpl->on_accept)(token);
+    }
 }
 
 void common_sampler_reset(struct common_sampler * gsmpl) {

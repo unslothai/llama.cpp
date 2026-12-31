@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import pytest
 from utils import *
 
@@ -314,6 +316,75 @@ def test_draft_token_probs():
         assert abs(tok_draft["logprob"] - tok_no_draft["logprob"]) < 0.25
     # real logprobs are not all exactly 0.0 (prob 1.0)
     assert any(tok["logprob"] < -1e-4 for tok in probs_draft)
+
+
+# SPDX-SnippetBegin
+# Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("sampling", [{"temperature": 0.0}, {"temperature": 1.0, "top_k": 20, "top_p": 0.95}])
+def test_draft_post_sampling_probs(stream, sampling):
+    # every token that went through the verifier reports the probability the sampling chain gave it and the alternatives,
+    # not 1.0 and an empty list. The two values follow from each other: a listed token has the listed probability
+    global server
+    n_draft = n_rows = 0
+    server.start()
+    for seed in range(4):
+        data = {
+            "prompt": "I believe the meaning of life is", "n_predict": 24, "n_probs": 5, "seed": seed,
+            "post_sampling_probs": True, "cache_prompt": False, "stream": stream, **sampling,
+        }
+        rows = []
+        if stream:
+            for ev in server.make_stream_request("POST", "/completion", data=data):
+                n = len(ev.get("tokens") or [])
+                if ev["stop"]:
+                    n_draft += ev["timings"]["draft_n"]
+                elif n:
+                    assert len(ev.get("completion_probabilities") or []) == n
+                    rows += ev["completion_probabilities"]
+        else:
+            res = server.make_request("POST", "/completion", data=data)
+            assert res.status_code == 200
+            n_draft += res.body["timings"]["draft_n"]
+            rows = res.body["completion_probabilities"]
+            assert len(rows) == res.body["tokens_predicted"]
+        for row in rows:
+            assert 0.0 < row["prob"] <= 1.0
+            top = row["top_probs"]
+            assert 1 <= len(top) <= 5
+            assert [p["prob"] for p in top] == sorted((p["prob"] for p in top), reverse=True)
+            listed = [p["prob"] for p in top if p["id"] == row["id"]]
+            if listed:
+                assert row["prob"] == pytest.approx(listed[0])
+            else:
+                assert row["prob"] <= top[-1]["prob"] + 1e-6
+        n_rows += len(rows)
+    assert n_draft > 0 and n_rows > 0
+
+
+def test_draft_post_sampling_probs_match_a_single_draw():
+    # the row of a verified token is the row the same request gets for this token alone, without a draft
+    global server
+    server.start()
+    sampling = {"temperature": 1.0, "top_k": 20, "top_p": 0.95, "n_probs": 5, "post_sampling_probs": True, "cache_prompt": False, "return_tokens": True}
+    prompt = server.make_request("POST", "/tokenize", data={"content": "I believe the meaning of life is", "add_special": True}).body["tokens"]
+    res = server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": 16, "seed": 3, **sampling})
+    assert res.status_code == 200
+    assert res.body["timings"]["draft_n"] > 0
+    tokens = res.body["tokens"]
+    rows = res.body["completion_probabilities"]
+    assert len(rows) == len(tokens)
+    for i, row in enumerate(rows):
+        one = server.make_request("POST", "/completion", data={"prompt": prompt + tokens[:i], "n_predict": 1, "seed": 3, **sampling})
+        assert one.status_code == 200
+        want = {p["id"]: p["prob"] for p in one.body["completion_probabilities"][0]["top_probs"]}
+        assert abs(row["top_probs"][0]["prob"] - max(want.values())) < 0.02
+        for p in row["top_probs"]:
+            if p["id"] in want:
+                assert abs(p["prob"] - want[p["id"]]) < 0.02
+# SPDX-SnippetEnd
 
 
 def test_mtp_draft_matches_target():
