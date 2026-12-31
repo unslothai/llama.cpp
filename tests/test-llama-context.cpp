@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 //
 // test-llama-context - exercises the state handling of llama_context
 //
@@ -27,7 +29,8 @@
 
 // the state file of a model, named after it so that models running in parallel do not collide
 static std::string test_state_path(const std::string & model_name) {
-    return "dump_state." + model_name + ".bin";
+    static const unsigned int run_id = std::random_device{}(); // two runs in one folder must not share the file
+    return "dump_state." + model_name + "." + std::to_string(run_id) + ".bin";
 }
 
 // --name VALUE or --name=VALUE: 0 when this argument is not the option, 1 when it took a value,
