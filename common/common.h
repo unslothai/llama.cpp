@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // Various helper functions and utilities
 
 #pragma once
@@ -1470,6 +1472,9 @@ size_t common_state_set_extra(size_t used, size_t more);
 void common_state_no_keep(const void * ptr);
 // the memory that a state of this size takes with an exact limit
 size_t common_state_buffer_size(size_t size);
+// The model files, all splits: where the server has its own copy of the weights, the cached files are of no use any more. When the memory for a new
+// state comes slowly and little is free, so much of them is given back that the state fits. A file that this process has mapped stays. LLAMA_STATE_DROP_CACHE=0: off
+void common_state_set_files(const std::vector<std::string> & paths);
 // Makes buffers of these sizes ready while there is nothing else to do, so that the next states are copied into memory that has its pages.
 // limit: at most this many bytes of kept buffers. One call does a few ms of it; false: all are there, or the limit allows no more.
 bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit);
