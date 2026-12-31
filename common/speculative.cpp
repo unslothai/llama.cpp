@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "speculative.h"
 
 #include "common.h"
@@ -2399,15 +2401,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
-        // the graph splits the batch into equal blocks, one per sequence: with adaptive lengths all of them get the block of the longest
-        // draft of this round, and each sequence hands its own number of tokens to the target
-        int32_t n_rows = params.n_max + 1;
-        if (adapt) {
-            n_rows = 0;
-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                if (dparams[seq_id].drafting) {
-                    n_rows = std::max(n_rows, adapt_n[seq_id] + 1);
-                }
+        // a tree reads the lattice up to its own depth, whatever --spec-draft-n-max says
+        const auto n_draft_of = [&](llama_seq_id seq_id) {
+            if (dparams[seq_id].result_tree) {
+                return std::min({ block_size - 1, common_draft_tree_depth(), (int32_t) llama_n_ubatch(ctx_dft) - 1 });
+            }
+            return adapt ? adapt_n[seq_id] : params.n_max;
+        };
+
+        // the graph splits the batch into equal blocks, one per sequence: all of them get the block of the longest draft of this round,
+        // and each sequence hands its own number of tokens to the target
+        int32_t n_rows = 0;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (dparams[seq_id].drafting) {
+                n_rows = std::max(n_rows, n_draft_of(seq_id) + 1);
             }
         }
 
@@ -2426,7 +2433,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = dp.result_tree ? std::min(block_size - 1, common_draft_tree_depth()) : adapt ? adapt_n[seq_id] : params.n_max;
+            const int32_t n_draft = n_draft_of(seq_id);
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
