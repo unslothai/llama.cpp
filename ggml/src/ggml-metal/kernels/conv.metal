@@ -1,127 +1,81 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
-typedef void (im2col_t)(
-        constant ggml_metal_kargs_im2col & args,
-        device const float * x,
-        device        char * dst,
-        uint3 tgpig[[threadgroup_position_in_grid]],
-        uint3  tgpg[[threadgroups_per_grid]],
-        uint3 tpitg[[thread_position_in_threadgroup]],
-        uint3   ntg[[threads_per_threadgroup]]);
+constant bool  FC_im2col_2d [[function_constant(FC_IM2COL + 0)]];
+constant short FC_im2col_nc [[function_constant(FC_IM2COL + 1)]]; // min(32, kernel elements)
 
+// The output is a matrix of output positions x kernel elements. Each threadgroup writes a tile of up to 1024 values: a
+// simdgroup reads one kernel element of 32 neighbouring positions (consecutive samples), then writes 32 consecutive values.
+// So both sides are coalesced and all threads have work, also for a kernel of one element.
+// With fewer than 17 kernel elements a tile holds several blocks of 32 positions.
 template <typename T>
 kernel void kernel_im2col(
         constant ggml_metal_kargs_im2col & args,
         device const float * x,
         device        char * dst,
         uint3 tgpig[[threadgroup_position_in_grid]],
-        uint3  tgpg[[threadgroups_per_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]]) {
-//    const int64_t IC = tgpg[0];
-    const int64_t OH = tgpg[1];
-    const int64_t OW = tgpg[2];
+    const int nc = FC_im2col_nc;
+    const int nb = 32/nc;
 
-    const int64_t KH = ntg[1];
-    const int64_t KW = ntg[2];
+    // rows of 33: with 32 the values that a simdgroup writes would all be in the same bank
+    threadgroup T tile[32*33];
 
-          int64_t in  = tpitg[0];
-    const int64_t ikh = tpitg[1];
-    const int64_t ikw = tpitg[2];
+    const uint npos = (uint) args.OW*args.OH;
+    const uint pos0 = tgpig[0]*32*nb;
+    const int  lane = tpitg[0]%32;
 
-    const int64_t iic = tgpig[0];
-    const int64_t ioh = tgpig[1];
-    const int64_t iow = tgpig[2];
+    device const float * src = x + tgpig[2]*args.ofs0;
 
-    const int64_t iiw = iow*args.s0 + ikw*args.d0 - args.p0;
-    const int64_t iih = ioh*args.s1 + ikh*args.d1 - args.p1;
+    for (int i = tpitg[0]/32; i < nb*nc; i += ntg[0]/32) {
+        const int ib = nb == 1 ? 0 : i/nc;
+        const int ic = nb == 1 ? i : i%nc;
 
-    int64_t offset_dst = (in*OH*OW + ioh*OW + iow)*args.CHW + (iic*(KH*KW) + ikh*KW + ikw);
+        const uint ipos = pos0 + ib*32 + lane;   // ioh*OW + iow
+        const int  ichw = tgpig[1]*32 + ic;      // (iic*KH + ikh)*KW + ikw
 
-    device T * pdst = (device T *) (dst);
+        const int iow = FC_im2col_2d ? ipos%(uint) args.OW : ipos;
+        const int ioh = FC_im2col_2d ? ipos/(uint) args.OW : 0;
 
-    if (iih < 0 || iih >= args.IH || iiw < 0 || iiw >= args.IW) {
-        while (in < args.N) {
-            pdst[offset_dst] = T(0.0f);
-            offset_dst += ntg[0]*args.CHW*OH*OW;
+        const int iic  = ichw/args.KHW;
+        const int ikhw = ichw%args.KHW;
 
-            in += ntg[0];
-        }
-    } else {
-        int64_t offset_src = in*args.ofs0 + iic*args.ofs1 + iih*args.IW + iiw;
+        const int ikw = FC_im2col_2d ? ikhw%args.KW : ikhw;
+        const int ikh = FC_im2col_2d ? ikhw/args.KW : 0;
 
-        while (in < args.N) {
-            pdst[offset_dst] = T(x[offset_src]);
+        const int iiw = iow*args.s0 + ikw*args.d0 - args.p0;
+        const int iih = FC_im2col_2d ? ioh*args.s1 + ikh*args.d1 - args.p1 : 0;
 
-            offset_dst += ntg[0]*args.CHW*OH*OW;
-            offset_src += ntg[0]*args.ofs0;
+        const bool inside = ipos < npos && ichw < args.CHW && iiw >= 0 && iiw < args.IW && iih >= 0 && iih < args.IH;
 
-            in += ntg[0];
+        tile[lane*33 + i] = inside ? T(src[iic*args.ofs1 + (int64_t) iih*args.IW + iiw]) : T(0.0f);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device T * pdst = (device T *) dst + (uint64_t) tgpig[2]*npos*args.CHW;
+
+    for (int i = tpitg[0]; i < 32*nb*nc; i += ntg[0]) {
+        const int ip = i/nc;
+        const int ic = i%nc;
+
+        const uint ipos = pos0 + ip;
+        const int  ichw = tgpig[1]*32 + ic;
+
+        if (ipos < npos && ichw < args.CHW) {
+            pdst[(uint64_t) ipos*args.CHW + ichw] = tile[(ip%32)*33 + (ip/32)*nc + ic];
         }
     }
 }
 
-template [[host_name("kernel_im2col_f32")]] kernel im2col_t kernel_im2col<float>;
-template [[host_name("kernel_im2col_f16")]] kernel im2col_t kernel_im2col<half>;
+typedef decltype(kernel_im2col<float>) im2col_t;
+
+template [[host_name("kernel_im2col_f32")]]  kernel im2col_t kernel_im2col<float>;
+template [[host_name("kernel_im2col_f16")]]  kernel im2col_t kernel_im2col<half>;
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_im2col_bf16")]] kernel im2col_t kernel_im2col<bfloat>;
-#endif
-
-// TODO: optimize
-typedef void (im2col_ext_t)(
-        constant ggml_metal_kargs_im2col & args,
-        device const float * x,
-        device        char * dst,
-        uint3 tgpig[[threadgroup_position_in_grid]],
-        uint3  tgpg[[threadgroups_per_grid]],
-        uint3 tpitg[[thread_position_in_threadgroup]],
-        uint3   ntg[[threads_per_threadgroup]]);
-
-template <typename T>
-kernel void kernel_im2col_ext(
-        constant ggml_metal_kargs_im2col & args,
-        device const float * x,
-        device        char * dst,
-        uint3 tgpig[[threadgroup_position_in_grid]],
-        uint3  tgpg[[threadgroups_per_grid]],      // tgpg[0] = D x IC x KH x KW, CHW = IC x KH x KW
-        uint3 tpitg[[thread_position_in_threadgroup]],
-        uint3   ntg[[threads_per_threadgroup]]) {  // [M, 1, 1]
-    const int64_t KHW = (int64_t)args.KHW;
-
-    const int64_t d   = tgpig[0] / args.CHW;
-    const int64_t chw = tgpig[0] % args.CHW;
-    const int64_t tgpig_0 = chw / KHW;  // 0 ~ (IC - 1)
-    const int64_t HW = tgpig[0] % KHW;
-
-    const int64_t tpitg_0 = (d * ntg[0]) + tpitg[0];
-    if (tpitg_0 >= args.N) {
-        return;
-    }
-
-    const int64_t tpitg_1 = HW / args.KW;
-    const int64_t tpitg_2 = HW % args.KW;
-
-    const int64_t iiw = tgpig[2] * args.s0 + tpitg_2 * args.d0 - args.p0;
-    const int64_t iih = tgpig[1] * args.s1 + tpitg_1 * args.d1 - args.p1;
-
-    const int64_t offset_dst =
-        (tpitg_0 * tgpg[1] * tgpg[2] + tgpig[1] * tgpg[2] + tgpig[2]) * args.CHW +
-        (tgpig_0 * KHW + tpitg_1 * args.KW + tpitg_2);
-
-    device T * pdst = (device T *) (dst);
-
-    if (iih < 0 || iih >= args.IH || iiw < 0 || iiw >= args.IW) {
-        pdst[offset_dst] = T(0.0f);
-    } else {
-        const int64_t offset_src = tpitg_0 * args.ofs0 + tgpig_0 * args.ofs1;
-        pdst[offset_dst] = T(x[offset_src + iih * args.IW + iiw]);
-    }
-}
-
-template [[host_name("kernel_im2col_ext_f32")]] kernel im2col_ext_t kernel_im2col_ext<float>;
-template [[host_name("kernel_im2col_ext_f16")]] kernel im2col_ext_t kernel_im2col_ext<half>;
-#if defined(GGML_METAL_HAS_BF16)
-template [[host_name("kernel_im2col_ext_bf16")]] kernel im2col_ext_t kernel_im2col_ext<bfloat>;
 #endif
 
 template <typename T>
