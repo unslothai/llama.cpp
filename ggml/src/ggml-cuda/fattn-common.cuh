@@ -223,6 +223,23 @@ static inline to_fp16_rows_cuda_t ggml_cuda_fattn_get_to_fp16_rows(const ggml_ty
     return type == GGML_TYPE_Q4_0 && !ggml_cuda_fattn_sparse_qkv_enabled() ? nullptr : ggml_get_to_fp16_rows_cuda(type);
 }
 
+// 16 bytes of a K/V row, zeros for a padding row (row < 0). A padding row must not add a NaN or infinity of an unrelated cell, the mask
+// cannot suppress those. The zeros are made from the loaded value: a pointer that may lead to a zero row on the stack makes the compiler
+// read all K/V with generic loads instead of global ones. That cost a Tesla T4 a third of its speed in long prompts.
+template <bool may_pad>
+static __device__ __forceinline__ int4 flash_attn_load_KV_16(const half2 * const src, const int row) {
+    int4 val;
+    ggml_cuda_memcpy_1<sizeof(val)>(&val, src);
+    if constexpr (may_pad) {
+        const int keep = ~(row >> 31);
+        val.x &= keep;
+        val.y &= keep;
+        val.z &= keep;
+        val.w &= keep;
+    }
+    return val;
+}
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile,
               bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle,
               typename T_src, typename T_dst>
@@ -342,11 +359,25 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     break;
                 }
 
+#ifdef GGML_USE_HIP
                 const __align__(16) half2 zero[cpy_ne] = {{0.0f, 0.0f}};
+#else
+                constexpr bool may_pad = !use_sparse && (oob_check || KV_indirection);
+                int row = k_VKQ_0 + i;
+                if constexpr (use_sparse) {
+                    row = max(indices[k_VKQ_0 + min(i, i_sup - 1)], 0);
+                } else if (oob_check && i >= i_sup) {
+                    row = -1;
+                } else if constexpr (KV_indirection) {
+                    row = indices ? indices[k_VKQ_0 + i] : row;
+                }
+                const half2 * const src_row = KV + int64_t(may_pad ? max(row, 0) : row)*stride_KV;
+#endif // GGML_USE_HIP
 #pragma unroll
                 for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
+#ifdef GGML_USE_HIP
                     const half2 * src;
                     if constexpr (use_sparse) {
                         const int64_t i_KV = max(indices[k_VKQ_0 + min(i, i_sup - 1)], 0);
@@ -361,6 +392,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     } else {
                         src = zero;
                     }
+#endif // GGML_USE_HIP
 
                     half2 * dst;
                     if constexpr (use_swizzle) {
@@ -369,7 +401,12 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                         dst = tile_KV + i*stride_tile + k*cpy_ne;
                     }
 
+#ifdef GGML_USE_HIP
                     ggml_cuda_memcpy_1<cpy_nb>(dst, src);
+#else
+                    const int4 val = flash_attn_load_KV_16<may_pad>(src_row + k*cpy_ne, row);
+                    ggml_cuda_memcpy_1<cpy_nb>(dst, &val);
+#endif // GGML_USE_HIP
                 }
             }
         };
