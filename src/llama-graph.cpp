@@ -2435,6 +2435,15 @@ ggml_tensor * llm_graph_context::build_draft_head(
     const int64_t n_outputs = res->ne[1];
     const int64_t n_vocab   = w->ne[1];
     ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_outputs), -INFINITY);
+    if (dh->n_again > 0) {
+        ggml_tensor * top  = nullptr;
+        ggml_tensor * vals = build_draft_head_again(w, cur, res, dh->ids, dh->n_again, &top);
+        ggml_tensor * rows = ggml_get_rows(ctx0, dh->ids, ggml_reshape_1d(ctx0, top, dh->n_again*n_outputs));
+        full = ggml_set_rows(ctx0, full,
+                ggml_reshape_3d(ctx0, vals, 1, dh->n_again, n_outputs),
+                ggml_reshape_3d(ctx0, rows, dh->n_again, n_outputs, 1));
+        return ggml_reshape_2d(ctx0, full, n_vocab, n_outputs);
+    }
     full = ggml_set_rows(ctx0, full,
             ggml_reshape_3d(ctx0, res,    1,     n_sub, n_outputs),
             ggml_reshape_3d(ctx0, dh->d2t, n_sub, 1,     1));
@@ -2464,6 +2473,44 @@ ggml_tensor * llm_graph_context::build_draft_head_rows(
         mul(ggml_view_2d(ctx0, w, w->ne[0], n_rows, w->nb[1], (size_t) first * w->nb[1]));
     }
     cb(res, "draft_head_logits", -1);
+    if (dh->n_again > 0) {
+        ggml_tensor * top  = nullptr;
+        ggml_tensor * vals = build_draft_head_again(w, cur, res, dh->ids, dh->n_again, &top);
+        const int64_t n_sub     = res->ne[0];
+        const int64_t n_outputs = res->ne[1];
+        res = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_sub, n_outputs), -INFINITY);
+        res = ggml_set_rows(ctx0, res,
+                ggml_reshape_3d(ctx0, vals, 1, dh->n_again, n_outputs),
+                ggml_reshape_3d(ctx0, top, dh->n_again, n_outputs, 1));
+        res = ggml_reshape_2d(ctx0, res, n_sub, n_outputs);
+    }
+    return res;
+}
+
+ggml_tensor * llm_graph_context::build_draft_head_again(
+          ggml_tensor * w,
+          ggml_tensor * cur,
+          ggml_tensor * logits,
+          ggml_tensor * ids,
+              int64_t   n_again,
+          ggml_tensor ** top) const {
+    const int64_t n_outputs = logits->ne[1];
+    if (cur->type != GGML_TYPE_F32) {
+        cur = ggml_cast(ctx0, cur, GGML_TYPE_F32);
+    }
+    *top = ggml_top_k(ctx0, logits, n_again); // [n_again, n_outputs]
+    cb(*top, "draft_head_top", -1);
+    ggml_tensor * tok  = ggml_get_rows(ctx0, ids, ggml_reshape_1d(ctx0, *top, n_again*n_outputs)); // [1, n_again*n_outputs]
+    ggml_tensor * rows = ggml_get_rows(ctx0, w,   ggml_reshape_1d(ctx0, tok,  n_again*n_outputs)); // [n_embd, n_again*n_outputs]
+    ggml_tensor * res  = ggml_mul_mat(ctx0,
+            ggml_reshape_3d(ctx0, rows, w->ne[0], n_again, n_outputs),
+            ggml_reshape_3d(ctx0, cur,  w->ne[0], 1,       n_outputs)); // [n_again, 1, n_outputs]
+    res = ggml_reshape_2d(ctx0, res, n_again, n_outputs);
+    ggml_tensor * w_s = get_weight_scale(w);
+    if (w_s != nullptr) {
+        res = ggml_mul(ctx0, res, w_s);
+    }
+    cb(res, "draft_head_again", -1);
     return res;
 }
 

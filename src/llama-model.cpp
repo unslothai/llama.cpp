@@ -24,7 +24,9 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <cinttypes>
 #include <cfloat>
 #include <cstdint>
 #include <cstdlib>
@@ -38,6 +40,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -2571,6 +2574,66 @@ static int32_t llama_draft_head_extra_rows() {
     return k;
 }
 
+// LLAMA_MTP_DRAFT_HEAD_TYPE=q2_k, q3_k, q4_0, ... (default: the type of the output matrix): the copy of the restricted draft head gets
+// this type, so that a draft reads fewer bytes, and the best LLAMA_MTP_DRAFT_HEAD_AGAIN tokens (default 64) get their logits from the
+// rows of the output matrix itself. Only the drafter reads it
+static ggml_type llama_draft_head_type() {
+    static const ggml_type type = [] {
+        const char * e = getenv("LLAMA_MTP_DRAFT_HEAD_TYPE");
+        if (e == nullptr || *e == '\0') {
+            return GGML_TYPE_COUNT;
+        }
+        for (const ggml_type t : { GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K }) {
+            if (strcmp(e, ggml_type_name(t)) == 0) {
+                return t;
+            }
+        }
+        LLAMA_LOG_WARN("%s: LLAMA_MTP_DRAFT_HEAD_TYPE=%s is not known (q2_K, q3_K, q4_0, q4_K)\n", "init_draft_head", e);
+        return GGML_TYPE_COUNT;
+    }();
+    return type;
+}
+
+static int64_t llama_draft_head_again() {
+    static const int64_t n = [] {
+        const char * e = getenv("LLAMA_MTP_DRAFT_HEAD_AGAIN");
+        return e != nullptr ? std::max<int64_t>(16, std::min<int64_t>(1024, atoll(e))) : 64;
+    }();
+    return n;
+}
+
+// rows [n_embd, n_rows] of one quantized type to another one, with threads
+static void llama_requantize_rows(ggml_type src_type, const uint8_t * src, ggml_type dst_type, uint8_t * dst, int64_t n_embd, int64_t n_rows) {
+    const auto * tt = ggml_get_type_traits(src_type);
+    const size_t rs = ggml_row_size(src_type, n_embd);
+    ggml_quantize_init(dst_type);
+    std::atomic<int64_t> next{0};
+    constexpr int64_t n_chunk = 256;
+    const auto work = [&]() {
+        std::vector<float> f((size_t) (n_chunk*n_embd));
+        for (int64_t r0 = next.fetch_add(n_chunk); r0 < n_rows; r0 = next.fetch_add(n_chunk)) {
+            const int64_t n = std::min(n_chunk, n_rows - r0);
+            for (int64_t r = 0; r < n; ++r) {
+                if (src_type == GGML_TYPE_F32) {
+                    memcpy(f.data() + r*n_embd, src + (size_t) (r0 + r)*rs, rs);
+                } else {
+                    tt->to_float(src + (size_t) (r0 + r)*rs, f.data() + r*n_embd, n_embd);
+                }
+            }
+            ggml_quantize_chunk(dst_type, f.data(), dst + (size_t) r0*ggml_row_size(dst_type, n_embd), 0, n, n_embd, nullptr);
+        }
+    };
+    const int n_threads = std::max(1, std::min(16, (int) std::thread::hardware_concurrency()/2));
+    std::vector<std::thread> threads;
+    for (int i = 1; i < n_threads; ++i) {
+        threads.emplace_back(work);
+    }
+    work();
+    for (auto & t : threads) {
+        t.join();
+    }
+}
+
 static std::mutex & llama_draft_head_mutex() {
     static std::mutex mtx;
     return mtx;
@@ -2676,7 +2739,15 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
     if (!plain) {
         return;
     }
-    if (init_draft_head_view(src, n_max, buft, dev)) {
+    // a smaller type for the copy, see llama_draft_head_type()
+    ggml_type type = llama_draft_head_type();
+    if (type == GGML_TYPE_COUNT || src->ne[0] % ggml_blck_size(type) != 0 || ggml_row_size(type, src->ne[0]) >= src->nb[1] ||
+            (src->type != GGML_TYPE_F32 && ggml_get_type_traits(src->type)->to_float == nullptr) || arch == LLM_ARCH_NEMOCHONK ||
+            w_scales.get(src) != nullptr || w_scales.get_input(src) != nullptr) {
+        type = src->type;
+    }
+    const bool again = type != src->type;
+    if (!again && init_draft_head_view(src, n_max, buft, dev)) {
         return;
     }
     if (arch == LLM_ARCH_NEMOCHONK) {
@@ -2728,7 +2799,7 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
         bud.min_free     = (int64_t) (mf ? atoll(mf) : 512) << 20;
         bud.reserve_over = rv && *rv ? (int64_t) atoll(rv) << 20 : -1;
         bud.priced       = !(pr && atoi(pr) == 0);
-        bud.head         = n_sub * (int64_t) src->nb[1] + n_sub * (int64_t) sizeof(int64_t);
+        bud.head         = n_sub * (int64_t) ggml_row_size(type, src->ne[0]) + n_sub * (int64_t) sizeof(int64_t);
         bud.n_ubatch     = draft_head_n_ubatch > 0 ? draft_head_n_ubatch : 512;
         bud.n_embd       = hparams.n_embd;
         for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
@@ -2769,15 +2840,20 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
     }
 
     ggml_init_params ip = {
-        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+        /*.mem_size   =*/ 3*ggml_tensor_overhead(),
         /*.mem_buffer =*/ NULL,
         /*.no_alloc   =*/ true,
     };
     ggml_context_ptr ctx { ggml_init(ip) };
-    ggml_tensor * sub = ggml_new_tensor_2d(ctx.get(), src->type, src->ne[0], n_sub);
+    ggml_tensor * sub = ggml_new_tensor_2d(ctx.get(), type, src->ne[0], n_sub);
     ggml_set_name(sub, "draft_head.weight");
     ggml_tensor * d2t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_sub);
     ggml_set_name(d2t, "draft_head.d2t");
+    ggml_tensor * ids32 = nullptr;
+    if (again) {
+        ids32 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, n_sub);
+        ggml_set_name(ids32, "draft_head.ids");
+    }
 
     ggml_backend_buffer_ptr buf;
     if (no_alloc()) {
@@ -2785,6 +2861,9 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
         if (buf) {
             sub->buffer = buf.get();
             d2t->buffer = buf.get();
+            if (ids32 != nullptr) {
+                ids32->buffer = buf.get();
+            }
         }
     } else {
         buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
@@ -2811,6 +2890,15 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
                 memcpy(rows.data() + i * rs, tmp.data() + (size_t) (ids[i] - r0) * rs, rs);
             }
         }
+        if (again) {
+            const int64_t t0 = ggml_time_us();
+            std::vector<uint8_t> small(ggml_nbytes(sub));
+            llama_requantize_rows(src->type, rows.data(), type, small.data(), src->ne[0], n_sub);
+            rows = std::move(small);
+            ggml_backend_tensor_set(ids32, ids.data(), 0, ids.size()*sizeof(int32_t));
+            LLAMA_LOG_INFO("%s: MTP draft head in %s, the best %" PRId64 " tokens get their logits from the output matrix, made in %.0f ms (LLAMA_MTP_DRAFT_HEAD_TYPE)\n",
+                    __func__, ggml_type_name(type), std::min(llama_draft_head_again(), n_sub), (ggml_time_us() - t0)/1000.0);
+        }
         ggml_backend_tensor_set(sub, rows.data(), 0, rows.size());
         const std::vector<int64_t> map(ids.begin(), ids.end());
         ggml_backend_tensor_set(d2t, map.data(), 0, map.size() * sizeof(int64_t));
@@ -2820,6 +2908,8 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
     draft_head.src = src;
     draft_head.w   = sub;
     draft_head.d2t = d2t;
+    draft_head.ids     = ids32;
+    draft_head.n_again = again ? std::min(llama_draft_head_again(), n_sub) : 0;
     draft_head.in.assign(n_vocab, 0);
     for (const llama_token t : ids) {
         draft_head.in[t] = 1;
