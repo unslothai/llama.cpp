@@ -142,7 +142,9 @@ public:
     uint32_t n_demote_max() const; // blocks that one ubatch converts at most, with one sequence
     // a context that only reads the cache of another one: the hot blocks of these sequences have to be in the pool
     void ensure(const llama_kv_cells_vec & cells, uint32_t strm, const std::vector<llama_seq_id> & seq_ids);
-    // KV lending: everything the pool of a smaller cache of the same layers holds, the new pool gets as many blocks
+    // KV lending: everything the pool of another cache of the same layers holds, the new pool gets as many blocks. This cache can have fewer
+    // blocks of cells: then nothing of the other ones comes along
+    bool can_copy_from(const llama_kv_hot & src) const;
     bool copy_from(const llama_kv_hot & src);
     // room for the windows of n sequences at the same time; false if there is no device memory for it
     bool grow(uint32_t n_active);

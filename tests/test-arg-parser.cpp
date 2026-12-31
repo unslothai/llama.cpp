@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "arg.h"
 #include "common.h"
 #include "download.h"
@@ -556,6 +558,13 @@ static void test(void) {
     printf("test-arg-parser: skip on windows build\n");
 #else
     printf("test-arg-parser: test environment variables (valid + invalid usages)\n\n");
+
+    // an empty value of a switch in the environment is the same as none
+    setenv("LLAMA_ARG_KV_WINDOW", "", true);
+    argv = {"binary_name"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+    assert(params.kv_window < 0);
+    unsetenv("LLAMA_ARG_KV_WINDOW");
 
     setenv("LLAMA_ARG_THREADS", "blah", true);
     argv = {"binary_name"};

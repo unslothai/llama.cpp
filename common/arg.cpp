@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "arg.h"
 
 #include "build-info.h"
@@ -2998,7 +3000,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             if (value == "on") {
                 params.kv_window = LLAMA_KV_WINDOW_DEFAULT;
-            } else if (value == "off") {
+            } else if (value == "off" || value.empty()) { // empty: LLAMA_ARG_KV_WINDOW= in the environment
                 params.kv_window = -1;
             } else {
                 size_t pos = 0;
