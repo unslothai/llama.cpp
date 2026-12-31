@@ -6,11 +6,40 @@
 // template-instances/fattn-vec-q-instance-*.cu
 template <int D, ggml_type type_KV>
 void ggml_cuda_fattn_vec_q_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// Head size 256 with 8, 16, ... Q heads per K/V head: the cases in which the kernels from before are faster on RTX 30 and older.
+// Timed on an RTX 3070 and an RTX 3080 Ti, 1K to 64K cells. RTX 40 and newer always use the new kernel.
+static bool fattn_vec_q_slower(const int device, const ggml_tensor * dst) {
+    const auto & dev = ggml_cuda_info().devices[device];
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const int64_t n_heads    = Q->ne[2];
+    const int64_t n_heads_kv = K->ne[2];
+    const int64_t ratio      = n_heads/n_heads_kv;
+    if (dev.cc >= GGML_CUDA_CC_ADA_LOVELACE || Q->ne[0] != 256 || ratio % 8 != 0) {
+        return false;
+    }
+    const int64_t n_tokens = Q->ne[1];
+    if (K->type != GGML_TYPE_Q8_0) {
+        return ratio >= 16 && n_tokens >= 3;
+    }
+    if (n_tokens >= 4 || (n_tokens >= 2 && ratio >= 16)) {
+        return true;
+    }
+    const bool    rows = dst->src[5] != nullptr;
+    const int64_t n_kv = rows ? dst->src[5]->ne[0] : K->ne[1];
+    if (n_tokens >= 2) {
+        return n_kv <= 4096;
+    }
+    // one token: never with a row list. Without one short caches of small models and long caches, the more so the smaller the GPU
+    return !rows && ((n_heads <= 16 && n_kv <= 1024) || n_kv*n_heads_kv > 240*int64_t(dev.nsm));
+}
 #endif // !GGML_USE_HIP && !GGML_USE_MUSA
 
-bool ggml_cuda_fattn_vec_q_supported(const ggml_tensor * dst) {
+// device: the one that runs dst. The memory of dst is sized before a device is current, so it has to be passed.
+bool ggml_cuda_fattn_vec_q_supported(const int device, const ggml_tensor * dst) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-    GGML_UNUSED(dst);
+    GGML_UNUSED_VARS(device, dst);
     return false;
 #else
     // GGML_CUDA_FA_VEC_Q=0 turns it off, N = 2 to 4 limits it to N query tokens per call
@@ -38,7 +67,7 @@ bool ggml_cuda_fattn_vec_q_supported(const ggml_tensor * dst) {
     return Q->ne[1] <= max_rows && (D == 64 || D == 128 || D == 256 || D == 512) && V->ne[0] == D && (rows ? rows->ne[0] : K->ne[1]) % FATTN_KQ_STRIDE == 0 && (!rows || (mask && K->ne[3] == 1)) &&
         (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) && V->type == K->type && aligned(K) && aligned(V) &&
         max_bias == 0.0f && logit_softcap == 0.0f && (!ggml_flash_attn_ext_has_bias(dst) || ggml_flash_attn_ext_bias_is_indexed(dst)) &&
-        (!mask || (mask->type == GGML_TYPE_F16 && mask->ne[2] == 1));
+        (!mask || (mask->type == GGML_TYPE_F16 && mask->ne[2] == 1)) && !fattn_vec_q_slower(device, dst);
 #endif // GGML_USE_HIP || GGML_USE_MUSA
 }
 
