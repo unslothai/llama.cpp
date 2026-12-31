@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "server-http.h"
@@ -31,6 +33,7 @@ struct server_context_meta {
     std::vector<std::string> tts_voices; // predefined voices of the audio generation model
     json json_ui_settings;
     int slot_n_ctx;
+    int n_ubatch;
     enum llama_pooling_type pooling_type;
 
     // chat params
@@ -58,6 +61,9 @@ struct server_context_meta {
     uint64_t model_n_params;
     uint64_t model_size;
     std::string model_ftype;
+
+    // [TAG_PREEMPT] the /props "preempt" block
+    json preempt = json::object();
 };
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
