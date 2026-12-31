@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // ggml-backend internal header
@@ -135,6 +137,11 @@ extern "C" {
         struct ggml_tensor * (*add_scratch)(void * user_data, size_t nbytes, struct ggml_tensor * first, struct ggml_tensor * last);
 
         void * user_data;
+
+        // do not compute nodes in place over a view parent in the compute buffer of this backend (see ggml_gallocr_set_view_parent_reuse),
+        // for backends whose fused kernels cannot have a fused output alias a tensor that the same kernel still reads
+        // (last member: a backend built against the previous layout still finds add_alloc_dep, add_scratch and user_data at their offsets)
+        void (*disable_view_parent_reuse)(void * user_data);
     };
 
     struct ggml_backend_i {

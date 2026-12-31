@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "json-schema-to-grammar.h"
 #include "common.h"
 #include "trie.h"
@@ -983,6 +985,9 @@ public:
             }
             case common_chat_schema::KIND_TUPLE: {
                 const auto & items = as<common_chat_schema_tuple>(schema).items;
+                if (items.empty()) {
+                    return _add_rule(rule_name, "\"[\" space \"]\"");
+                }
                 std::string rule = "\"[\" space ";
                 for (size_t i = 0; i < items.size(); i++) {
                     if (i > 0) {
