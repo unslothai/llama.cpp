@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-slot-sched.h"
 
 #include "common.h"
@@ -1679,6 +1681,55 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     return { ret->id, update_cache };
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator server_prompt::first_ckpt_to_drop() {
+    for (auto it = checkpoints.begin(); it != checkpoints.end(); ++it) {
+        if (forks.is_fork((*it)->n_tokens)) {
+            return it;
+        }
+    }
+    auto it = checkpoints.begin();
+    if (checkpoints.size() > 1 && (*it)->n_tokens == last_user_pos) {
+        ++it;
+    }
+    return it;
+}
+
+size_t server_prompt::drop_old_ckpts(size_t n_keep, size_t need) {
+    size_t res = 0;
+    while (res < need && checkpoints.size() > n_keep) {
+        const auto it = first_ckpt_to_drop();
+        if (!forks.is_fork((*it)->n_tokens)) {
+            forks = {}; // it has fewer than without forks from here on
+        }
+        res += it->use_count() == 1 ? (*it)->size() : 0;
+        checkpoints.erase(it);
+    }
+    return res;
+}
+
+bool server_prompt::make_ckpt_place(size_t size, size_t given) {
+    const int64_t missing = server_host_ram_missing(size, SERVER_HOST_RAM_MARGIN_CHAT);
+    if (missing <= 0 || given >= size) {
+        return true;
+    }
+    if (checkpoints.empty()) {
+        return false;
+    }
+    // asked before it goes: a smaller one, or one that a cached prompt shares, may not give enough
+    const auto   it   = first_ckpt_to_drop();
+    const size_t back = it->use_count() == 1 ? (*it)->size() : 0;
+    if (back < size && (int64_t) back < missing) {
+        return false;
+    }
+    drop_old_ckpts(checkpoints.size() - 1, SIZE_MAX);
+    return true;
+}
+// SPDX-SnippetEnd
 
 int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool exact) const {
     const int32_t n = tokens.get_common_prefix(input);

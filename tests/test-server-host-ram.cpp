@@ -298,6 +298,41 @@ static void test_chat_margin(testing & t) {
     t.assert_equal("a smaller margin stays", (int64_t) 0, server_host_ram_missing(900, SERVER_HOST_RAM_MARGIN_CHAT));
 }
 
+// the last checkpoint of a chat goes only if the new one fits in its place
+static void test_ckpt_place(testing & t) {
+    const auto run = [&](const char * name, int64_t left, size_t size, size_t given, bool shared, bool want, size_t n_want) {
+        server_prompt_cache cache(0, 0);
+        server_prompt prompt = make_prompt(1000, 10, { 100 });
+        const auto held = shared ? prompt.checkpoints.front() : nullptr;
+        set_world(cache, 100 + left, 1000); // less than SERVER_HOST_RAM_MARGIN_CHAT, so this is the margin
+        g_world.slots = { &prompt };
+        t.assert_equal(name, want || !guard_on, prompt.make_ckpt_place(size, given));
+        t.assert_equal(std::string(name) + ": checkpoints left", guard_on ? n_want : (size_t) 1, prompt.checkpoints.size());
+    };
+    run("room beside it",                       1100, 100,   0, false, true,  1);
+    run("in its place",                         1000, 100,   0, false, true,  0);
+    run("in its place, below the margin",        500, 100,   0, false, true,  0);
+    run("the old one is smaller",               1060, 150,   0, false, true,  0);
+    run("the old one is too small",             1000, 250,   0, false, false, 1);
+    run("a cached prompt shares it",            1000, 100,   0, true,  false, 1);
+    run("this chat gave up another one for it", 1000, 100, 100, false, true,  1);
+    run("this chat gave up a smaller one",       500, 150, 100, false, false, 1);
+
+    // the order: the one at the last user message is kept longest
+    server_prompt prompt = make_prompt(1000, 10, { 100, 100, 100 });
+    int n = 0;
+    for (auto & c : prompt.checkpoints) {
+        auto copy = std::make_shared<common_prompt_checkpoint>(*c);
+        copy->n_tokens = ++n;
+        c = copy;
+    }
+    prompt.last_user_pos = 1;
+    t.assert_equal("one is enough", (size_t) 100, prompt.drop_old_ckpts(1, 50));
+    t.assert_equal("the second goes first", (int64_t) 3, prompt.checkpoints.back()->n_tokens);
+    t.assert_equal("n_keep", (size_t) 100, prompt.drop_old_ckpts(1, SIZE_MAX));
+    t.assert_equal("the last user message stays", (int64_t) 1, prompt.checkpoints.front()->n_tokens);
+}
+
 // a state that the cache does not take is told apart from one that is cached already
 static void test_refused(testing & t) {
     server_prompt_cache cache(0, 0);
@@ -362,6 +397,7 @@ int main(int argc, char ** argv) {
     t.test("no room",           test_no_room);
     t.test("shared checkpoint", test_shared_checkpoint);
     t.test("margin for a chat", test_chat_margin);
+    t.test("place of a checkpoint", test_ckpt_place);
     t.test("refused for RAM", test_refused);
     t.test("pool",              test_pool);
     t.test("replay",            test_replay);
