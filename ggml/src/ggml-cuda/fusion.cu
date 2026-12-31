@@ -1,4 +1,5 @@
 #include "fusion.cuh"
+#include "top-k-mask.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
@@ -2647,6 +2648,20 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    // a QSA layer's cell list and its mask from the same picks, placed next to each other by ggml_cuda_top_k_rows_pair_plan
+    if (cgraph->nodes[i]->op == GGML_OP_CUSTOM && i + 1 < cgraph->n_nodes && ggml_cuda_top_k_rows_pair_enabled()) {
+        ggml_tensor * a = cgraph->nodes[i];
+        ggml_tensor * b = cgraph->nodes[i + 1];
+        if ((b->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_cuda_top_k_rows_pairable(a, b)) {
+            ggml_cuda_op_top_k_rows_pair(*cuda_ctx, a, b);
+            return 1;
+        }
+        if ((b->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_cuda_top_k_rows_pairable(b, a)) {
+            ggml_cuda_op_top_k_rows_pair(*cuda_ctx, b, a);
+            return 1;
+        }
+    }
+
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }
