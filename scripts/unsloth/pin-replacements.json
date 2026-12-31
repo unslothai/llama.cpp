@@ -1985,6 +1985,12 @@
       "replaces": "unslothai#977",
       "lines": 4,
       "why": "tests only: the attention test with an indexed bias has a case in which no query sees the middle half of the cells"
+    },
+    {
+      "pin": "unslothai#1198",
+      "replaces": "unslothai#1163",
+      "lines": 1,
+      "why": "the kernel's argument is written with a macro, because the compiler refuses __grid_constant__ in the package for cards before Volta"
     }
   ]
 }

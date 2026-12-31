@@ -1257,6 +1257,7 @@
     "unslothai#1193": "always on with CUDA, no switch; covered by test-backend-ops FLASH_ATTN_EXT with row lists and poisoned padding rows, and by a run on a Tesla T4",
     "unslothai#1194": "off by default: GGML_VK_FA_DIRECT_512=2; 0 and 1 as before; covered by test-backend-ops FLASH_ATTN_EXT with heads of 512",
     "unslothai#1195": "off by default: GGML_CUDA_SKIP_IDLE_CELLS=1; without it the same kernels as before; covered by test-backend-ops FLASH_ATTN_EXT and FLASH_ATTN_EXT_BANDED cases with idle=1",
+    "unslothai#1198": "the CUDA builds for Windows; mmq-pipe.cuh compiles there or it does not",
     "unslothai#1196": "always on with Vulkan, no switch; covered by test-backend-ops MUL_MAT on an R9700 with AMD driver 2.0.342, which failed before",
     "unslothai#1192": "on by default on RDNA4 only; GGML_HIP_MMQ_FILL=0 = as before; covered by test-hip-mmq-fill, and by a run on an R9700"
   }
