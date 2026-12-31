@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -349,6 +351,9 @@ set_tests_properties(
     test-generate-speculative-target
     PROPERTIES FIXTURES_SETUP speculative-model
 )
+
+# which samplers remember the token they drew themselves (LLAMA_SPEC_STATEFUL_MATCH), and a copy keeps the state of every sampler
+llama_build_and_test(test-sampler-draw-history.cpp ARGS "${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf")
 
 # rejection verify across checkpoint restores (LLAMA_SPEC_REJECT_RNG_CARRY): the emitted tokens follow the target
 llama_build_and_test(test-spec-reject-rng-carry.cpp ARGS
