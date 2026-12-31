@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -66,6 +68,7 @@ struct llama_cparams {
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;
     enum llama_pooling_type pooling_type;
+    bool dflash2_head_full = false; // DFlash2: skip the restricted draft head for this ubatch, see llama_set_dflash2_head_full()
 
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;

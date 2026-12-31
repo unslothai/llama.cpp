@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -1465,6 +1467,10 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     cparams.embeddings_layer_inp_dev = value;
 
     layer_inp_dev_alloc();
+}
+
+void llama_context::set_dflash2_head_full(bool value) {
+    cparams.dflash2_head_full = value;
 }
 
 bool llama_context::supports_embd_row() const {
@@ -4795,6 +4801,10 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
     ctx->set_embeddings_layer_inp_dev(value);
+}
+
+void llama_set_dflash2_head_full(llama_context * ctx, bool value) {
+    ctx->set_dflash2_head_full(value);
 }
 
 bool llama_supports_embd_row(const llama_context * ctx) {

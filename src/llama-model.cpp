@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -3785,6 +3787,14 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
 
 int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
+}
+
+int32_t llama_model_dflash2_head_n_outside(const llama_model * model, const llama_token * tokens, int32_t n_tokens) {
+    const auto * dflash = dynamic_cast<const llama_model_dflash *>(model);
+    if (dflash == nullptr) {
+        return -1;
+    }
+    return dflash->dflash2_head_n_outside(tokens, n_tokens);
 }
 
 int32_t llama_model_n_head(const llama_model * model) {
