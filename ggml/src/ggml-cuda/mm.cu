@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "mmvq-wide.h"
 #include "mmq-f16-wmma.cuh"
 #include "common-arch.cuh"
@@ -101,6 +103,33 @@ static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, c
         default:
             return GGML_TYPE_F32;
     }
+}
+
+// Quantized weights without an MMQ kernel (dense, before cc 6.1): cuBLAS first unpacks the whole of src0. For an output matrix that is GiBs
+// that no reserve counts, e.g. when a draft of 9 or more tokens is verified. MMVQ over chunks of its largest batch needs no memory.
+static bool ggml_cuda_mul_mat_unpack_too_large(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    constexpr int64_t max_unpacked = 512ll*1024*1024;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_DP4A &&
+        ggml_is_quantized(src0->type) && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_nelements(src0)*(int64_t) sizeof(ggml_fp16_t) > max_unpacked;
+}
+
+static void ggml_cuda_mul_mat_mmvq_chunks(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    // the cache of converted src1 rows keeps the address of the tensor, and a chunk only lives in this loop
+    const bool reuse = ctx.src1_cache.enabled;
+    ctx.src1_cache.enabled = false;
+    for (int64_t i11 = 0; i11 < src1->ne[1]; i11 += MMVQ_MAX_BATCH_SIZE) {
+        ggml_tensor src1_chunk = *src1;
+        ggml_tensor dst_chunk  = *dst;
+        src1_chunk.ne[1] = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, src1->ne[1] - i11);
+        src1_chunk.data  = (char *) src1->data + i11*src1->nb[1];
+        src1_chunk.extra = nullptr; // the convert scratch holds rows of the whole src1 [TAG_CONVERT_SCRATCH]
+        dst_chunk.ne[1]  = src1_chunk.ne[1];
+        dst_chunk.data   = (char *) dst->data + i11*dst->nb[1];
+        dst_chunk.src[1] = &src1_chunk;
+        ggml_cuda_mul_mat_vec_q(ctx, src0, &src1_chunk, nullptr, &dst_chunk, nullptr);
+    }
+    ctx.src1_cache.enabled = reuse;
 }
 
 // returns true if the GEMM applied the weight scale of dst
@@ -683,6 +712,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         if (ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst, weight_scale)) {
             return weight_scale != nullptr;
         }
+    }
+    if (ggml_cuda_mul_mat_unpack_too_large(src0, src1, dst, cc)) {
+        ggml_cuda_mul_mat_mmvq_chunks(ctx, src0, src1, dst);
+        return false;
     }
     // 2D src0 over a few src1 channels: one GEMM over all columns, not tiny batched GEMMs
     if (ne02 == 1 && ne03 == 1 && ne12*ne13 > 1 && ne12*ne13 <= MMVF_MAX_BATCH_SIZE &&
