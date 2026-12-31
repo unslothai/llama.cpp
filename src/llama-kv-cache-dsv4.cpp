@@ -2082,6 +2082,11 @@ void llama_kv_cache_dsv4::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
 }
 
 void llama_kv_cache_dsv4::seq_wipe(llama_seq_id seq_id) {
+    if (seq_id < 0) {
+        clear(true);
+        return;
+    }
+
     kv_raw->seq_wipe(seq_id);
 
     if (csa_pool) {
