@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-logits-bsum.h"
 #include "llama-lm-batch-cap.h"
@@ -9888,6 +9890,7 @@ void llama_context::kv_lend_release_compute() {
     if (!sched || sched_child || std::any_of(ctx_children.begin(), ctx_children.end(), [](const llama_context * c) { return c->sched_child; })) {
         return; // another context allocates in them
     }
+    compute_bufs_park(true); // the logits rows and the expert routing of the last decode are still in them
     ggml_backend_sched_release_buffers(sched.get());
     gf_res_prev_active = nullptr;
     if (moe_cache) {
