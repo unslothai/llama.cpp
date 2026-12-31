@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include "ggml-fa-hot.h"
@@ -585,6 +587,56 @@ struct test_flash_attn_ext_large_sum : public test_flash_attn_ext {
         }
     }
 };
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// Attention without a mask over cells with the same key and value, like the patches of a plain area in a picture encoder,
+// or with a mask that hides nothing, like a long text.
+// The output is the value itself. One FP16 sum over all cells rounds each step in the same direction and is off by a few percent.
+// high_v: K = 0 and values of this size. The weighted sum over all cells is then larger than the largest FP16 number, the output is not.
+struct test_flash_attn_ext_spread : public test_flash_attn_ext {
+    const float high_v;
+
+    test_flash_attn_ext_spread(int64_t hs, int64_t kv, int64_t nb, int64_t gqa = 1, bool mask = false, float high_v = 0.0f)
+        : test_flash_attn_ext(hs, hs, 4, {gqa, 1}, kv, nb, mask, false, 0, 0, GGML_PREC_F32,
+                              GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false), high_v(high_v) {}
+
+    std::string vars() override { return test_flash_attn_ext::vars() + ",spread=1" + (high_v > 0.0f ? ",high_v=" + std::to_string((int) high_v) : ""); }
+
+    // with a mask the values are summed in FP16 for some thousand cells, the total is FP32
+    double max_nmse_err() override { return mask ? 1e-2 : 1e-6; }
+    double max_nmse_err(ggml_backend_t backend) override { GGML_UNUSED(backend); return max_nmse_err(); }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        if (ggml_tensor * m = ggml_get_tensor(ctx, "m")) {
+            std::vector<ggml_fp16_t> zero(ggml_nelements(m), ggml_fp32_to_fp16(0.0f));
+            ggml_backend_tensor_set(m, zero.data(), 0, ggml_nbytes(m));
+        }
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (const char * name : { "k", "v" }) {
+            // [n_embd_head, n_head, n_kv]: the same row for all heads and cells
+            ggml_tensor * t = ggml_get_tensor(ctx, name);
+            ggml_tensor * p = t->view_src ? t->view_src : t;
+            std::vector<ggml_fp16_t> row(p->ne[0]);
+            for (ggml_fp16_t & x : row) {
+                x = ggml_fp32_to_fp16(dist(rng));
+            }
+            if (high_v > 0.0f) {
+                for (size_t i = 0; i < row.size(); i++) {
+                    row[i] = ggml_fp32_to_fp16(name[0] == 'k' ? 0.0f : i % 3 == 0 ? high_v : i % 3 == 1 ? -high_v : 1.0f);
+                }
+            }
+            for (size_t offset = 0; offset < ggml_nbytes(p); offset += p->nb[1]) {
+                ggml_backend_tensor_set(p, row.data(), offset, row.size()*sizeof(ggml_fp16_t));
+            }
+        }
+    }
+};
+// SPDX-SnippetEnd
 
 static void add_fa_q8_verify6_cases(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // Interleaved Q8 KV heads, three-token GQA-6 verification and dispatch controls.
@@ -3235,6 +3287,29 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
         test_cases.emplace_back(new test_flash_attn_ext_large_sum(512, 8, 64));
         test_cases.emplace_back(new test_flash_attn_ext_large_sum(512, 8, 64, GGML_TYPE_Q8_0));
+    }
+    // picture encoders: no mask, thousands of cells, and tiles with fewer queries than columns
+    for (int64_t hs : { 64, 72, 80, 96, 112, 128, 256 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_spread(hs, 4096, 200));
+    }
+    for (int64_t kv : { 740, 2956, 8284 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_spread(64, kv, 128));
+    }
+    // long texts: a mask and one sum per query over 98,304 cells. Only NVIDIA cards have the FP32 total, one FP16 sum does not pass
+    if (ggml_backend_reg_by_name("CUDA")) {
+        for (int64_t hs : { 64, 128, 256, 512 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_spread(hs, 98304, 128, 4, true));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_spread(256, 98304, 128, 1, true));
+        // with fewer queries the cells of a query are split over many CUDA blocks and one FP16 sum is good enough to pass
+        test_cases.emplace_back(new test_flash_attn_ext_spread(96, 98304, 1280, 1, true));
+        test_cases.emplace_back(new test_flash_attn_ext_spread(96, 98304, 384, 4, true));
+        // large values in a long text: the weighted sum does not fit into FP16. With 16 one FP16 sum stops at 32,768
+        test_cases.emplace_back(new test_flash_attn_ext_spread(256, 98304, 128, 4, true, 16.0f));
+        for (int64_t hs : { 96, 128, 512 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_spread(hs, 98304, 128, 4, true, 32.0f));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_spread(64, 98304, 512, 1, false, 32.0f));
     }
 
     for (int hs : {32, 64, 96, 128, 192, 256, 512}) {
