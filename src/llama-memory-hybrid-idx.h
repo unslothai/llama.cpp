@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama-memory-hybrid.h"
@@ -104,6 +106,8 @@ public:
     // Warns once if a member already gave up its raw key, which needs an edit the caches refuse.
     void kpool_inplace_raw (size_t cell);
     void kpool_inplace_pool(const std::array<size_t, 8> & members, uint32_t kpool);
+
+    int64_t kpool_pad_next = 0; // in-place mode: where the search for a cell without a token goes on (global cell)
 
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
