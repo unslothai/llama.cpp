@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-slot-sched.h"
 
 #include "common.h"
@@ -1041,6 +1043,8 @@ bool server_prompt_cache::make_idle_room(const server_prompt & prompt, size_t st
 
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, server_prompt_data * ready,
         std::vector<uint8_t> data_spec) {
+    refused = false;
+
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -1091,6 +1095,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     if (limit_size > 0 && state_size_new > limit_size) {
         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
                 state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
+        refused = true;
         return nullptr;
     }
 
@@ -1169,6 +1174,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     // the limit above was set at launch, look at the RAM that is left now
     if (!make_ram_room(prompt, ready ? 0 : state_size_tgt + state_size_dft)) {
+        refused = true;
         return nullptr;
     }
 

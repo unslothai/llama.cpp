@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "server-common.h"
@@ -422,6 +424,9 @@ struct server_prompt_cache {
     // whether a state of this size can be added while no request needs the room: the prompt is not cached yet and no other prompt has to go.
     // the cached prompts that this one contains are removed then
     bool make_idle_room(const server_prompt & prompt, size_t state_size);
+
+    // the last alloc() did not take the state: no RAM for it, or larger than limit_size (and not: in the cache already)
+    bool refused = false;
 
     // removes the cached states of this chat, also those of its earlier turns
     void forget(const server_prompt & prompt);

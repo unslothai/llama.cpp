@@ -298,6 +298,21 @@ static void test_chat_margin(testing & t) {
     t.assert_equal("a smaller margin stays", (int64_t) 0, server_host_ram_missing(900, SERVER_HOST_RAM_MARGIN_CHAT));
 }
 
+// a state that the cache does not take is told apart from one that is cached already
+static void test_refused(testing & t) {
+    server_prompt_cache cache(0, 0);
+    set_world(cache, 1000, 1000);
+    t.assert_true("saved with the check off only", (cache.alloc(make_prompt(1000, 10), 100, 0) == nullptr) == guard_on);
+    t.assert_equal("no RAM", guard_on, cache.refused);
+    set_world(cache, INT64_MAX, 1000);
+    t.assert_true("saved", cache.alloc(make_prompt(2000, 10), 100, 0) != nullptr);
+    t.assert_true("in the cache already", cache.alloc(make_prompt(2000, 10), 100, 0) == nullptr);
+    t.assert_equal("not refused", false, cache.refused);
+    server_prompt_cache small(1, 0);
+    t.assert_true("too large", small.alloc(make_prompt(1000, 10), 2*1024*1024, 0) == nullptr);
+    t.assert_equal("too large is refused", true, small.refused);
+}
+
 static void register_rocm() {
     static ggml_backend_reg    reg = {};
     static ggml_backend_device dev = {};
@@ -347,6 +362,7 @@ int main(int argc, char ** argv) {
     t.test("no room",           test_no_room);
     t.test("shared checkpoint", test_shared_checkpoint);
     t.test("margin for a chat", test_chat_margin);
+    t.test("refused for RAM", test_refused);
     t.test("pool",              test_pool);
     t.test("replay",            test_replay);
     t.test("replay healthy",    test_replay_healthy);
