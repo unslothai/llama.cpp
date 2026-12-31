@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #ifndef LLAMA_H
 #define LLAMA_H
 
@@ -1388,6 +1390,10 @@ extern "C" {
     // If masked == true,  output the embeddings only for the tokens with batch.logits != 0
     // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
     LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
+
+    // value = true: nobody reads the unmasked nextn rows of the next decodes. Their last layer is then narrowed to the output
+    // rows, as without llama_set_embeddings_nextn, and no row is written or copied
+    LLAMA_API void llama_set_embeddings_nextn_unread(struct llama_context * ctx, bool value);
 
     // Select which appended NextN block the DECODER_MTP graph runs (offset past
     // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
