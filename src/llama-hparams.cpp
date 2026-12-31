@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-hparams.h"
 
 #include "ggml.h"
@@ -137,6 +139,10 @@ uint32_t llama_hparams::n_embd_out() const {
     return n_embd_out_impl > 0 ? n_embd_out_impl : n_embd;
 }
 
+uint32_t llama_hparams::n_embd_nextn() const {
+    return n_embd_nextn_impl > 0 ? n_embd_nextn_impl : n_embd_out();
+}
+
 uint32_t llama_hparams::n_embd_head_k(uint32_t il) const {
     if (il < n_layer_all) {
         return is_swa(il) ? n_embd_head_k_swa : n_embd_head_k_full;
@@ -214,6 +220,11 @@ uint32_t llama_hparams::n_embd_r() const {
     if (n_sconv_channels != 0) {
         // for Inkling2 models, checked before LFM2 as they set n_shortconv_l_cache too
         return n_sconv_channels * (n_shortconv_l_cache - 1);
+    }
+
+    if (n_embd_r_impl != 0) {
+        // for Inkling (attention conv state set by the model)
+        return n_embd_r_impl;
     }
 
     if (n_shortconv_l_cache != 0) {

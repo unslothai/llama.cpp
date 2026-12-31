@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 # dependencies
 
 find_package(Threads REQUIRED)
@@ -16,6 +18,8 @@ if (EMSCRIPTEN)
 else()
     add_subdirectory(batched)
     add_subdirectory(debug)
+    add_subdirectory(diffusion-gemma-eval)
+    add_subdirectory(diffusion-gemma-server)
     add_subdirectory(embedding)
     add_subdirectory(eval-callback)
 
