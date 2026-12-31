@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -2195,10 +2197,12 @@ private:
     size_t                       ckpt_incall_done = 0;  // cuts handled after a decode
 
     // several chats at once, see server-step-plan.h
-    // env: LLAMA_SERVER_WRITE_SHARE (percent, default 0 = off), LLAMA_SPEC_DEPTH_LOAD (default off), LLAMA_SERVER_PROMPT_SHARE (percent, default 0 = off)
+    // env: LLAMA_SERVER_WRITE_SHARE (percent, default 0 = off), LLAMA_SPEC_DEPTH_LOAD (default off), LLAMA_SERVER_PROMPT_SHARE (percent, default 0 = off),
+    // LLAMA_SERVER_PROMPT_GROUP_SHARED (tokens, default 0 = off)
     server_write_share  write_share;
     server_depth_load   depth_load;
     server_prompt_share prompt_share;
+    server_prompt_group prompt_group;
     int32_t plan_n_writers  = 0;  // chats that write in the current step
     int32_t plan_n_draft    = -1; // tokens each of them drafted, -1: not all the same, or the batch also holds a prompt
     int64_t plan_t_start    = 0;
@@ -3023,6 +3027,15 @@ private:
                 prompt_share.pct = server_prompt_share::parse(getenv("LLAMA_SERVER_PROMPT_SHARE"));
                 if (prompt_share.pct > 0) {
                     SRV_WRN("LLAMA_SERVER_PROMPT_SHARE = %d: a short prompt goes ahead of a long one, a longer one that waits gets %d%% of the steps\n", prompt_share.pct, prompt_share.pct);
+                }
+                prompt_group.n_shared = server_prompt_group::parse(getenv("LLAMA_SERVER_PROMPT_GROUP_SHARED"), llama_n_ubatch(ctx_tgt));
+                if (prompt_group.n_shared > 0) {
+                    SRV_WRN("LLAMA_SERVER_PROMPT_GROUP_SHARED = %d: prompts are read in batches of at most %d tokens while another chat writes, else %d\n",
+                            prompt_group.n_shared, std::min(prompt_group.n_shared, (int32_t) llama_n_batch(ctx_tgt)), (int32_t) llama_n_batch(ctx_tgt));
+                    if (one_pass_min == 0 && prompt_group.n_shared < (int32_t) llama_n_batch(ctx_tgt)) {
+                        // as above: the h_nextn rows that stay allocated cover the smaller batches
+                        llama_set_prompt_window(ctx_tgt, prompt_group.n_shared);
+                    }
                 }
             }
             if (slots.size() > 1 && spec) {
@@ -6612,7 +6625,7 @@ private:
             const int32_t n_left = slot.preempt_n_input() - res;
 
             // a prompt held in full needs no further cell: a non-causal one may be exactly n_ctx long, as admission allows
-            res += n_mtmd > 0 ? n_mtmd : std::max(0, std::min((int32_t) llama_n_batch(ctx_tgt), n_left));
+            res += n_mtmd > 0 ? n_mtmd : std::max(0, std::min(prompt_group.size(llama_n_batch(ctx_tgt)), n_left));
         }
 
         return res;
@@ -6779,7 +6792,7 @@ private:
     }
 
     int32_t preempt_kv_reserve() const {
-        const int32_t n_batch = llama_n_batch(ctx_tgt);
+        const int32_t n_batch = prompt_group.size(llama_n_batch(ctx_tgt));
 
         int32_t res     = 0;
         int32_t res_pmt = 0;
@@ -7032,7 +7045,7 @@ private:
             if (n_mtmd == 0 && slot.preempt_reprefill) {
                 res += (std::max(0, n_left) + 1 + preempt_n_spec(slot));  // as preempt_kv_reserve() charges it
             } else {
-                res += (n_mtmd > 0 ? n_mtmd : std::max(0, std::min((int32_t) llama_n_batch(ctx_tgt), n_left)));
+                res += (n_mtmd > 0 ? n_mtmd : std::max(0, std::min(prompt_group.size(llama_n_batch(ctx_tgt)), n_left)));
             }
         }
 
@@ -8395,6 +8408,14 @@ private:
                             write_share.n_steps[SERVER_STEP_PROMPT], write_share.n_steps[SERVER_STEP_WRITE], write_share.t_write/1000.0);
                     write_share.n_steps[SERVER_STEP_PROMPT] = write_share.n_steps[SERVER_STEP_WRITE] = 0;
                 }
+                if (prompt_group.n_groups[1] > 0) {
+                    SRV_INF("LLAMA_SERVER_PROMPT_GROUP_SHARED: %" PRId64 " prompt batches beside writing chats, the largest %d tokens; %" PRId64 " others, the largest %d\n",
+                            prompt_group.n_groups[1], prompt_group.n_largest[1], prompt_group.n_groups[0], prompt_group.n_largest[0]);
+                }
+                for (int i = 0; i < 2; ++i) {
+                    prompt_group.n_groups[i]  = 0;
+                    prompt_group.n_largest[i] = 0;
+                }
                 if (prompt_share.n_short + prompt_share.n_long > 0) {
                     SRV_INF("LLAMA_SERVER_PROMPT_SHARE: %" PRId64 " steps for short prompts and %" PRId64 " for longer ones while an earlier prompt was read\n",
                             prompt_share.n_short, prompt_share.n_long);
@@ -8423,6 +8444,8 @@ private:
         }
 
         try {
+            plan_prompt_group();
+
             // [TAG_PREEMPT] Fit the pool to the next step, after any context shift; inside the guard since a shift or park can throw.
             pre_decode_shift();
 
@@ -8441,6 +8464,11 @@ private:
             preempt_apply_shift();
 
             update_preemption();
+
+            // a parked chat can go on writing now. The cells were counted for the larger batch: never the other way round here
+            if (prompt_group.n_max == 0) {
+                plan_prompt_group();
+            }
 
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
@@ -8788,6 +8816,38 @@ private:
         return write_share.next(t_now, any_live ? 0 : n_writers, n_pending, llama_n_ubatch(ctx_tgt));
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+    // LLAMA_SERVER_PROMPT_GROUP_SHARED (server-step-plan.h): how many tokens the batch of this step can hold. Set once per step, so that the
+    // cells kept free for it and the batch agree
+    void plan_prompt_group() {
+        if (prompt_group.n_shared <= 0) {
+            return;
+        }
+        int32_t n_writers = 0;
+        int32_t n_prompts = 0;
+        bool    can_cut   = !use_mixed_batch(); // without a causal mask the whole prompt is one batch
+        for (const auto & slot : slots) {
+            if (!slot.is_processing() || slot.preempt_is_out() || !slot.task) {
+                continue;
+            }
+            if (slot.state == SLOT_STATE_GENERATING) {
+                n_writers += slot.audio_wait ? 0 : 1;
+            } else if (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                n_prompts++;
+                // embeddings and the outputs of a decision are read from one batch
+                can_cut = can_cut && (slot.task->type == SERVER_TASK_TYPE_COMPLETION || slot.task->type == SERVER_TASK_TYPE_INFILL);
+            }
+        }
+        const int32_t n_batch = llama_n_batch(ctx_tgt);
+        if (prompt_group.next(n_batch, n_prompts > 0 ? n_writers : 0, can_cut)) {
+            SRV_INF("LLAMA_SERVER_PROMPT_GROUP_SHARED: batches of at most %d tokens (%d chats write, %d prompts)\n", prompt_group.size(n_batch), n_writers, n_prompts);
+        }
+    }
+    // SPDX-SnippetEnd
+
     // LLAMA_SERVER_PROMPT_SHARE (server-step-plan.h): all slots in the order in which the next step adds their prompts. The first n_first
     // have the step, the others get a part only if those add nothing. Empty: slot order, as without the switch
     std::vector<server_slot *> plan_prompts(size_t & n_first) {
@@ -8810,7 +8870,7 @@ private:
         }
 
         // LLAMA_PROMPT_ONE_PASS_MIN: a shorter prompt gets no part of a batch that is larger than this
-        const int32_t n_batch = one_pass_min > 0 ? std::min((int32_t) llama_n_batch(ctx_tgt), n_batch_default) : llama_n_batch(ctx_tgt);
+        const int32_t n_batch = prompt_group.size(one_pass_min > 0 ? std::min((int32_t) llama_n_batch(ctx_tgt), n_batch_default) : llama_n_batch(ctx_tgt));
 
         // the cells of idle slots are freed when they are needed. Without a unified KV cache each slot has its own cells
         const int64_t n_free = !params_base.kv_unified || prompts.size() < 2 ? INT64_MAX : (int64_t) kv_cells_now() - preempt_kv_used() + preempt_n_idle_cells();
@@ -9184,7 +9244,7 @@ private:
         const int32_t n_rows_writing = batch.size();
 
         // process in chunks of params.n_batch
-        int32_t n_batch  = llama_n_batch(ctx_tgt);
+        int32_t n_batch  = prompt_group.size(llama_n_batch(ctx_tgt));
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
         const int32_t n_lookahead_max = llama_model_lookahead_n_tokens(model_tgt);
 
@@ -9843,7 +9903,8 @@ private:
                     if (one_pass_min > 0 && slot.prompt.n_tokens() <= (int32_t) slot.stats.n_prompt_cached) {
                         slot.one_pass = n_input_tokens - slot.prompt.n_tokens() >= one_pass_min;
                     }
-                    const bool    one_pass    = one_pass_min == 0 || slot.one_pass;
+                    // a batch cut for a writing chat is one of the default size
+                    const bool    one_pass    = one_pass_min == 0 || (slot.one_pass && prompt_group.n_max == 0);
                     const int32_t n_batch     = one_pass ? n_batch_full : std::min(n_batch_full, n_batch_default);
                     const bool    ckpt_incall = this->ckpt_incall && one_pass;
                     batch_one_pass |= one_pass;
@@ -10234,6 +10295,10 @@ private:
             } else {
                 iterate(order, add_prompt);
             }
+        }
+
+        if (prompt_group.n_shared > 0 && batch.size() > n_rows_writing) {
+            prompt_group.count(batch.size() - n_rows_writing);
         }
 
         if (batch.size() != n_rows_writing) {
@@ -10810,8 +10875,10 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         // the speculative context processes the batch in the same yield; its outputs are read at the end of
         // post_decode(), so the draft decode overlaps with the sampling of the target outputs
-        if (one_pass_min > 0) {
-            llama_set_prompt_window(ctx_tgt, batch_one_pass ? 0 : n_batch_default);
+        if (one_pass_min > 0 || prompt_group.n_shared > 0) {
+            // LLAMA_SERVER_PROMPT_GROUP_SHARED: a batch cut for a writing chat borrows no more memory than with that --batch-size
+            const int32_t n_window = one_pass_min > 0 && !batch_one_pass ? n_batch_default : 0;
+            llama_set_prompt_window(ctx_tgt, prompt_group.n_max > 0 ? prompt_group.size(n_window > 0 ? n_window : prompt_group.n_max) : n_window);
         }
         // LLAMA_SERVER_CKPT_INCALL=1: the cuts inside this view (a retry with a smaller n_batch may end a view at one)
         std::vector<int32_t> incall_cuts;

@@ -334,11 +334,44 @@ static void test_prompts() {
     assert(wait_max <= 6 && lead_max < 1.5);
 }
 
+static void test_group() {
+    assert(server_prompt_group::parse(nullptr, 512) == 0 && server_prompt_group::parse("0", 512) == 0 && server_prompt_group::parse("-5", 512) == 0);
+    assert(server_prompt_group::parse("4096", 512) == 4096 && server_prompt_group::parse("100", 512) == 512 && server_prompt_group::parse("3000", 1024) == 2048);
+
+    // off: always the whole batch
+    server_prompt_group g;
+    assert(!g.next(8192, 3, true) && g.size(8192) == 8192 && g.n_max == 0);
+
+    // alone, then another chat writes, then alone again
+    g.n_shared = 4096;
+    assert(!g.next(8192, 0, true) && g.size(8192) == 8192);
+    g.count(8192);
+    assert(g.next(8192, 1, true) && g.size(8192) == 4096 && g.size(2048) == 2048);
+    g.count(4095);
+    assert(!g.next(8192, 2, true) && g.size(8192) == 4096);
+    g.count(300);
+    assert(g.next(8192, 0, true) && g.size(8192) == 8192);
+    assert(g.n_groups[0] == 1 && g.n_largest[0] == 8192 && g.n_groups[1] == 2 && g.n_largest[1] == 4095);
+
+    // a prompt that has to be in one batch, and a batch that is not larger
+    assert(!g.next(8192, 1, false) && g.size(8192) == 8192);
+    assert(!g.next(4096, 1, true) && g.size(4096) == 4096 && g.n_max == 0);
+
+    // with LLAMA_SERVER_WRITE_SHARE: the prompt steps are shorter, the writing chat keeps its part of the time
+    for (const bool async : { false, true }) {
+        const auto big   = sim_share(5, 65536, 12288, 1024, 20000, 170.0, async);
+        const auto small = sim_share(5, 65536,  4096, 1024, 20000, 170.0, async);
+        printf("group: longest gap %d us with 12288 tokens, %d us with 4096\n", big.max_gap_us, small.max_gap_us);
+        assert(small.max_gap_us*2 < big.max_gap_us && small.t_prompt < 1.05*big.t_prompt);
+    }
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     test_share();
     test_depth();
     test_prompts();
+    test_group();
     printf("OK\n");
     return 0;
 }

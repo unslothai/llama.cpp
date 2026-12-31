@@ -24,6 +24,10 @@
 //   one chat.
 //   Counted in steps and not in time, so the order depends on the requests only. One prompt alone, prompts that all fit into one batch
 //   and prompts of at most one micro batch each are read as before.
+//
+// LLAMA_SERVER_PROMPT_GROUP_SHARED=N (tokens): a large n_batch reads a long prompt faster where the experts come from the host, but a chat
+//   that writes waits for a whole batch. With it a batch holds at most N tokens (whole micro batches, at least one) while another chat
+//   writes, and n_batch when none does. Decided before each batch: one that already runs is not cut short.
 #pragma once
 
 #include <algorithm>
@@ -114,6 +118,38 @@ private:
     int64_t t_last   = 0;
     int64_t t_prompt = 0;
     int64_t owed     = 0;     // us the writing chats still get before the next prompt step
+};
+
+struct server_prompt_group {
+    int32_t n_shared = 0; // 0: off
+    int32_t n_max    = 0; // tokens the batch of this step can hold, 0: n_batch
+
+    static int32_t parse(const char * s, int32_t n_ubatch) {
+        const int32_t v = s ? atoi(s) : 0;
+        return v <= 0 ? 0 : std::max(v - v % n_ubatch, n_ubatch);
+    }
+
+    // n_writers: chats that write. can_cut: no waiting prompt has to be read in one batch. true: the size changed
+    bool next(int32_t n_batch, int32_t n_writers, bool can_cut) {
+        const int32_t n_prev = n_max;
+        n_max = n_shared > 0 && n_shared < n_batch && n_writers > 0 && can_cut ? n_shared : 0;
+        return n_max != n_prev;
+    }
+
+    int32_t size(int32_t n_batch) const {
+        return n_max > 0 ? std::min(n_max, n_batch) : n_batch;
+    }
+
+    // the prompt tokens of a batch
+    void count(int32_t n_tokens) {
+        const int i = n_max > 0 ? 1 : 0;
+        n_groups[i]++;
+        n_largest[i] = std::max(n_largest[i], n_tokens);
+    }
+
+    // [0]: with n_batch, [1]: while another chat writes
+    int64_t n_groups [2] = { 0, 0 };
+    int32_t n_largest[2] = { 0, 0 };
 };
 
 struct server_depth_load {

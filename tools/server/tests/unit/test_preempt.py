@@ -1699,7 +1699,9 @@ def test_fcfs_runs_the_oldest_to_the_end_of_the_window_beside_a_held_prompt(monk
     assert "prompt held" in _log(), "no prompt was held behind the parked one, so the case was not reached"
 
 
-def test_a_started_slot_trimmed_below_its_sliding_window_prefills_again():
+def test_a_started_slot_trimmed_below_its_sliding_window_prefills_again(monkeypatch):
+    # the case needs a whole 512-token chunk beside the writing chat
+    monkeypatch.delenv("LLAMA_SERVER_PROMPT_GROUP_SHARED", raising=False)
     server.model_hf_repo = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
     server.model_hf_file = None
     server.model_alias = "tinygemma3"

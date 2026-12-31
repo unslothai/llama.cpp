@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-kv-cache-hot.h"
 #include "llama-logits-bsum.h"
@@ -5532,10 +5534,13 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     const size_t lm_one_pass_floor = lm_floor_env != nullptr && this->lm_prompt_lend && (lm_window == 0 || lm_share != nullptr || lm_grow_floor <= lm_pool_reserve) ?
         (size_t) std::max(0, atoi(lm_floor_env)) << 20 : 0;
     // LLAMA_MOE_PROMPT_LEND_SHORT=1 (default off): a windowed prompt whose group does not fit borrows the measured difference once instead of
-    // splitting the group. Not measured yet
-    static const bool lm_lend_short = getenv("LLAMA_MOE_PROMPT_LEND_SHORT") != nullptr && atoi(getenv("LLAMA_MOE_PROMPT_LEND_SHORT")) != 0;
+    // splitting the group. On by itself with LLAMA_SERVER_PROMPT_GROUP_SHARED: split groups read a prompt at 0.76x there
+    static const bool lm_group_shared = getenv("LLAMA_SERVER_PROMPT_GROUP_SHARED") != nullptr && atoi(getenv("LLAMA_SERVER_PROMPT_GROUP_SHARED")) > 0;
+    static const bool lm_lend_short   = getenv("LLAMA_MOE_PROMPT_LEND_SHORT") != nullptr ? atoi(getenv("LLAMA_MOE_PROMPT_LEND_SHORT")) != 0 : lm_group_shared;
     const bool lm_lend_topup = lm_prompt_lend || (this->lm_prompt_lend && lm_lend_short);
     int        lm_ub_max      = this->lm_ub_max;
+    // LLAMA_MOE_PROMPT_JOIN was measured with large groups only, so a windowed group does not join
+    const int lm_n_join = lm_window == 0 || lm_share != nullptr ? lm_join() : 0;
     // LLAMA_MOE_LAYER_MAJOR_SMALL=<n> (default 0 = off): up to n short ubatches of a prompt (more than llama_moe_cache::n_small_max
     // tokens, fewer than the prefetch takes) join the group and read its expert copies. Such a piece ends at a checkpoint cut when the
     // prompt length leaves a small remainder: on its own it is a sweep over all layers and ends the group, so the ubatches after it
@@ -5884,6 +5889,12 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         if (lm_floor_adaptive && lm_grow_floor > lm_pool_reserve) {
             lm_grow_headroom = llama_lm_grow_headroom_capped(lm_grow_headroom, need(ub_max, !lm_sync_mode) - lm_pool_reserve, lm_pool_reserve,
                 lm_floor_adaptive, lm_headroom_cap);
+        }
+        // a shortened group (LLAMA_SERVER_PROMPT_GROUP_SHARED) keeps free what the pools need, as with a small --batch-size: a loan for more
+        // takes about 90 ms of each group (RTX 4060 Ti behind PCIe 3.0). It does not join products, so without the memory for that
+        if (lm_window > 0 && lm_share == nullptr && lm_group_shared) {
+            const size_t pool = lm_pool_reserve - (lm_join() > 0 ? std::min(lm_pool_reserve, (size_t) 64 << 20) : 0);
+            lm_grow_headroom = std::min(lm_grow_headroom, std::max(pool, (size_t) 256 << 20));
         }
         if (lm_verbose && lm_floor_adaptive && lm_grow_floor > lm_pool_reserve) {
             LLAMA_LOG_INFO("%s: grow floor adaptive: %.2f MiB kept free while the group grows (" LLAMA_LM_RESERVE_AUTO_MARKER ")\n", __func__,
@@ -6358,10 +6369,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         // LLAMA_MOE_PROMPT_JOIN: the products of the members with one expert tensor directly after each other, then what follows each of them.
         // The down products have large outputs (8 rows of n_embd per token), so only a few members at a time
         auto join_width = [&](size_t s) -> size_t {
-            if (lm_join() == 0 || by_member || early_mix || b - a < 2 || order[s] == nullptr || strstr(order[s]->name, "_exps") == nullptr) {
+            if (lm_n_join == 0 || by_member || early_mix || b - a < 2 || order[s] == nullptr || strstr(order[s]->name, "_exps") == nullptr) {
                 return 1;
             }
-            return strstr(order[s]->name, "ffn_down_exps") != nullptr ? (size_t) lm_join() : b - a;
+            return strstr(order[s]->name, "ffn_down_exps") != nullptr ? (size_t) lm_n_join : b - a;
         };
         for (size_t s = 0, s_end; s < n_pieces; s = s_end) {
             s_end = s + 1;
@@ -6836,7 +6847,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             }
         }
         ggml_backend_sched_set_prefetch_hold(sched.get(), by_member);
-        lm_join_set(b - a);
+        lm_join_set(lm_n_join > 0 ? b - a : 0);
         ggml_status st = run(g);
         lm_join_set(0);
         ggml_backend_sched_set_prefetch_hold(sched.get(), false);
