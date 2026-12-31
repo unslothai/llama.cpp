@@ -116,7 +116,8 @@ def test_restored_checkpoint_is_not_copied_again(var, arch, same, room):
         os.environ["LLAMA_SERVER_CKPT_KEEP_RESTORED"] = keep
         open(server.log_path, "w").close()
         server.start()
-        res = [_complete(c, 200) for c in chats]  # long enough for the window to leave the shared start
+        # long enough for the window to leave the shared start: the window cache of two slots has 512 cells, start + end + 200 tokens still fitted
+        res = [_complete(c, 400) for c in chats]
         assert all(r.status_code == 200 for r in res)
         cached[keep] = [r.body["timings"]["cache_n"] for r in res]
         log = _log()
