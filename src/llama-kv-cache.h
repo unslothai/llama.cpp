@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama-batch.h"
@@ -388,6 +390,7 @@ private:
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {
+    friend struct llama_kv_row_pack;
 public:
     // some shorthands
     using slot_info_vec_t  = llama_kv_cache::slot_info_vec_t;
