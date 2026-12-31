@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "parsers.h"
 
 #include <cstdlib>
@@ -147,8 +149,8 @@ common_chat_params muse_dialect::init(
         }
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
-            auto string_value = p.through(p.tool_arg_string_value(p.until("</atem:parameter>")),
-                                        p.tool_arg_close(p.literal("</atem:parameter>")));
+            auto arg_close    = p.tool_arg_close(p.literal("</atem:parameter>"));
+            auto string_value = p.rule("xml-arg-string", p.through(p.tool_arg_string_value(p.until("</atem:parameter>")), arg_close));
 
             auto tool_choice = p.choice();
             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
@@ -157,26 +159,46 @@ common_chat_params muse_dialect::init(
 
                 std::vector<common_peg_parser> arg_rules;
                 foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
+                    auto types = prop.schema->value_types();
+
                     auto value_parser = p.eps();
                     // LLAMA_MUSE_XML_UNION=0 returns every value of a union with string as the string
                     static const bool typed = [] {
                         const char * env = std::getenv("LLAMA_MUSE_XML_UNION");
                         return env == nullptr || std::strcmp(env, "0") != 0;
                     }();
-                    const auto types = prop.schema->value_types();
                     if (typed && types.has(common_chat_schema::TYPE_STRING) && !types.is_only(common_chat_schema::TYPE_STRING) &&
                         muse_plain_union(common_chat_tool_parameters(function), prop.name)) {
                         // Both the value and its closing tag have to match, "2 dollars" is a string. The grammar allows any text
-                        auto raw = p.rule("xml-arg-string", string_value);
+                        auto raw = string_value; // already the rule xml-arg-string
                         value_parser = p.gbnf(
                             p.atomic(p.tool_arg_json_value(p.json_value_of(types)) + p.tool_arg_close(p.literal("</atem:parameter>"))) | raw,
                             "xml-arg-string");
                     } else if (prop.schema->may_be_string()) {
                         value_parser = string_value;
+                    } else if (types.has(common_chat_schema::TYPE_STRING)) {
+                        // The string alternative accepts any text, so only the parser needs the JSON alternatives.
+                        auto json_value = p.choice();
+                        if (types.has(common_chat_schema::TYPE_OBJECT)) {
+                            json_value |= p.json_object();
+                        }
+                        if (types.has(common_chat_schema::TYPE_ARRAY)) {
+                            json_value |= p.json_array();
+                        }
+                        if (types.has(common_chat_schema::TYPE_NUMBER) || types.has(common_chat_schema::TYPE_INTEGER)) {
+                            json_value |= p.json_number();
+                        }
+                        if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
+                            json_value |= p.json_bool();
+                        }
+                        if (types.has(common_chat_schema::TYPE_NULL)) {
+                            json_value |= p.json_null();
+                        }
+                        value_parser = p.gbnf(p.atomic(p.tool_arg_json_value(json_value) + arg_close) | string_value, "xml-arg-string");
                     } else {
                         value_parser = p.tool_arg_json_value(
                                 p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-arg-" + std::to_string(param_index) + "-schema", doc, *prop.schema))
-                            + p.tool_arg_close(p.literal("</atem:parameter>"));
+                            + arg_close;
                     }
 
                     arg_rules.push_back(p.tool_arg(

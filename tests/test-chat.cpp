@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 //  Tests chat handling, including grammar genration and parsing for tool calling, for various templates.
 //
 //  Also acts as a CLI to generate a Markdown summary of the formats of Jinja templates,
@@ -8188,6 +8190,40 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             check(R"({"type": ["string", "integer"], "minimum": 10})", "2", R"("2")");
             check(R"({"type": "string"})", "null", R"("null")");
         }
+
+        // nullable string given null - parses as JSON null, not the string "null"
+        tst.test(" to=set_nullable_str<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"set_nullable_str\">\n"
+                 "<atem:parameter name=\"name\">null</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ nullable_string_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "set_nullable_str", R"({"name": null})", {} } })
+            .run();
+
+        // unions with string - JSON values of the other types are typed, everything else is a string
+        tst.test(" to=set_union<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"set_union\">\n"
+                 "<atem:parameter name=\"value\">{\"a\": 1}</atem:parameter>\n"
+                 "<atem:parameter name=\"amount\">2 dollars</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ string_union_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "set_union", R"({"value": {"a": 1}, "amount": "2 dollars"})", {} } })
+            .run();
+
+        tst.test(" to=set_union<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"set_union\">\n"
+                 "<atem:parameter name=\"value\">{not valid json</atem:parameter>\n"
+                 "<atem:parameter name=\"amount\">42</atem:parameter>\n"
+                 "</atem:invoke>\n"
+                 "</atem:function_calls>")
+            .tools({ string_union_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "set_union", R"({"value": "{not valid json", "amount": 42})", {} } })
+            .run();
 
         // Structured output after a reasoning message
         tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
