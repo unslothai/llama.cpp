@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // this is a staging header for new llama.cpp API
@@ -295,6 +297,16 @@ LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 // entries packed after a shared prefix in one sequence, contexts without memory only
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
+
+// draft tree: entry idx attends, among the entries of this batch, only to itself and its chain of parents
+// parent is a lower batch index of the same sequence, one position below; entries without a parent are roots
+// entries have to be in breadth-first order (non-decreasing positions) and fit in one ubatch, causal KV cache contexts only
+LLAMA_API bool llama_batch_ext_set_tree_parent(struct llama_batch_ext * batch, int32_t idx, int32_t parent);
+
+// of the last decoded ubatch keep only the entries with the given batch indices in seq_id and free the cells of the others
+// returns false if the memory does not support it
+LLAMA_API bool llama_memory_can_keep_batch(llama_memory_t mem);
+LLAMA_API bool llama_memory_seq_keep_batch(llama_memory_t mem, llama_seq_id seq_id, const int32_t * idxs, int32_t n_idxs);
 
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);

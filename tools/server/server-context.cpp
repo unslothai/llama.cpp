@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -313,6 +315,7 @@ struct server_batch {
         int32_t span = 0;
         int32_t span_type = 0;
         int32_t attn_scope = 0;
+        int32_t tree_parent = -1; // index in tokens, see llama_batch_ext_set_tree_parent()
         int32_t i_embd = -1;
         const server_media * media = nullptr;
     };
@@ -443,6 +446,7 @@ struct server_batch {
             view.tokens.back().span       = t.span;
             view.tokens.back().span_type  = t.span_type;
             view.tokens.back().attn_scope = t.attn_scope;
+            view.tokens.back().tree_parent = t.tree_parent < 0 ? -1 : t.tree_parent - off;
         }
     }
 };
@@ -541,6 +545,10 @@ struct server_slot {
     std::vector<std::vector<llama_token_data>> spec_draft_q;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
+
+    // LLAMA_SPEC_TREE_N: set if the draft is a tree, spec_draft then holds the tokens of its nodes after the root
+    common_draft_tree  spec_tree;
+    std::vector<float> spec_entropy; // of the target distribution of every generated token
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
@@ -796,6 +804,8 @@ struct server_slot {
             spec_ckpt.clear();
         }
         spec_i_batch.clear();
+        spec_tree.clear();
+        spec_entropy.clear();
 
         i_batch = -1;
     }
@@ -1127,6 +1137,8 @@ struct server_slot {
         if (can_speculate()) {
             spec_draft.clear();
             spec_i_batch.clear();
+            spec_tree.clear();
+            spec_entropy.clear();
             spec_ckpt.clear();
         }
         generated_tokens.clear();
@@ -1295,6 +1307,22 @@ struct server_slot {
         return !!spec;
     }
 
+    // mirostat and adaptive-p adapt to the token they select themselves, so a drawn draft token would not be exact
+    // XTC draws from the seed of the final draw, so its plain replies are not independent draws either: such a chat keeps today's drafts
+    bool can_use_tree() const {
+        const auto & sp = task->params.sampling;
+        return sp.mirostat == 0 && sp.xtc_probability <= 0.0f && std::find(sp.samplers.begin(), sp.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) == sp.samplers.end();
+    }
+
+    float spec_entropy_mean() const { // over the last 8 tokens
+        const size_t n = std::min<size_t>(spec_entropy.size(), 8);
+        float sum = 0.0f;
+        for (size_t i = spec_entropy.size() - n; i < spec_entropy.size(); ++i) {
+            sum += spec_entropy[i];
+        }
+        return n > 0 ? sum/n : 0.3f;
+    }
+
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
     // a sampler that remembers its own draw (Mirostat, adaptive-p) needs matching: greedy drafts, as without probabilistic drafting
     bool use_spec_rejection() const {
@@ -1383,15 +1411,23 @@ struct server_slot {
             auto pos0 = prompt.tokens.pos_next();
 
             add_ok &= batch.add(id, sampled, pos0++, true, false);
-            for (auto token : spec_draft) {
-                add_ok &= batch.add(this->id, token, pos0++, true, false);
+            for (size_t i = 0; i < spec_draft.size(); i++) {
+                if (spec_tree.empty()) {
+                    add_ok &= batch.add(this->id, spec_draft[i], pos0++, true, false);
+                } else {
+                    const auto & node = spec_tree.nodes[i + 1];
+                    add_ok &= batch.add(this->id, node.id, pos0 + node.depth - 1, true, false);
+                    batch.tokens.back().tree_parent = spec_i_batch[node.parent];
+                }
             }
         }
 
         GGML_ASSERT(add_ok && "batch must be large enough to hold the sampled and draft tokens");
 
         prompt.tokens.push_back(tok_track);
-        prompt.tokens.insert(spec_draft);
+        if (spec_tree.empty()) {
+            prompt.tokens.insert(spec_draft); // the path of a tree is added when it is accepted
+        }
     }
 
     void release() {
@@ -3415,6 +3451,7 @@ private:
         victim->i_batch = -1;
         victim->spec_draft.clear();
         victim->spec_i_batch.clear();
+        victim->spec_tree.clear();
 
         // removed entries' embd rows can stay: rows are addressed through i_embd
         std::vector<int32_t> remap(batch.tokens.size(), -1);
@@ -8232,7 +8269,18 @@ private:
                             const char * env = getenv("LLAMA_SERVER_SPEC_PROMPT_COPY");
                             return env != nullptr && atoi(env) != 0;
                         }();
-                        if (spec_prompt_force_copy || common_speculative_need_prompt(spec.get())) {
+                        // a tree has one batch entry per node and is committed by cell: the slot has to be alone in a unified cache,
+                        // seq_keep_batch() knows the cells of the last ubatch only
+                        const int32_t n_tree   = common_draft_tree_n();
+                        const bool    use_tree = n_tree > 0 && n_max_model != 0 && !slot.spec_is_replay && slot.can_use_tree() && n_tree <= (int32_t) std::min(llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt)) &&
+                            slot.n_ctx - slot.prompt.n_tokens() > n_tree &&
+                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                            ctx_dft && llama_memory_can_keep_batch(llama_get_memory(ctx_tgt)) && llama_memory_can_keep_batch(llama_get_memory(ctx_dft)) &&
+                            (slots.size() == 1 || (params_base.kv_unified &&
+                                std::none_of(slots.begin(), slots.end(), [&](const server_slot & s) { return s.id != slot.id && s.is_processing(); }))) &&
+                            common_speculative_get_synth_probs(spec.get()).empty();
+
+                        if (spec_prompt_force_copy || use_tree || common_speculative_need_prompt(spec.get())) {
                             slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
                         } else {
                             slot.spec_prompt.clear();
@@ -8251,6 +8299,8 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                             /* .n_max_model = */ n_max_model,
+                            /* .result_tree = */ use_tree ? &slot.spec_tree : nullptr,
+                            /* .entropy  = */ slot.spec_entropy_mean(),
                         };
 
                         drafting.push_back(&slot);
@@ -9604,6 +9654,7 @@ private:
             victim->spec_draft.clear();
             victim->spec_draft_q.clear();
             victim->spec_i_batch.clear();
+            victim->spec_tree.clear();
             victim->spec_ckpt.clear();
             victim->spec_is_replay = false;
         }
@@ -9851,6 +9902,7 @@ private:
         victim->i_batch = -1;
         victim->spec_draft.clear();
         victim->spec_i_batch.clear();
+        victim->spec_tree.clear();
 
         if (preempt_rewound) {
             preempt_rewound = false;
@@ -10205,10 +10257,13 @@ private:
         }
 
         // no accept(): the drafter's verify buffers still hold the previous decode, process() of the kept token refreshes them
-        slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_drop);
+        if (slot.spec_tree.empty()) {
+            slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_drop);
+        }
         slot.spec_draft.clear();
         slot.spec_draft_q.clear();
         slot.spec_i_batch.clear();
+        slot.spec_tree.clear();
         slot.spec_is_replay = false;
         slot.i_batch = first;
     }
@@ -10338,6 +10393,10 @@ private:
                 return;
             }
 
+            if (common_draft_tree_n() > 0 && slot.can_speculate()) {
+                slot.spec_entropy.push_back(common_sampler_entropy(slot.smpl.get()));
+            }
+
             common_sampler_accept(slot.smpl.get(), id, true);
 
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
@@ -10411,7 +10470,14 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
-                if (!synth_probs.empty()) {
+                if (!slot.spec_tree.empty()) {
+                    std::vector<int32_t> path;
+                    accepted = common_sampler_sample_and_accept_tree(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[0], slot.spec_tree, path, &slot.spec_entropy);
+                    for (auto & i : path) {
+                        i = spec_i_batch[i];
+                    }
+                    spec_i_batch = std::move(path);
+                } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
@@ -10517,7 +10583,13 @@ private:
             }
 
             // add accepted tokens to the prompt
-            slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+            if (slot.spec_tree.empty()) {
+                slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+            } else {
+                // rejected nodes share their positions with accepted ones, so they go by cell
+                slot.mem.seq_keep_batch(slot.id, spec_i_batch);
+                slot.spec_tree.clear();
+            }
             slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
 
             slot.sampled = ids.back(); // last accepted token

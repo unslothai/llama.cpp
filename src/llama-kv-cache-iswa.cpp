@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache-iswa.h"
 
 #include "llama-impl.h"
@@ -138,6 +140,17 @@ void llama_kv_cache_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
 void llama_kv_cache_iswa::seq_keep(llama_seq_id seq_id) {
     kv_base->seq_keep(seq_id);
     kv_swa ->seq_keep(seq_id);
+}
+
+bool llama_kv_cache_iswa::can_keep_batch() const {
+    return kv_base->can_keep_batch() && kv_swa->can_keep_batch();
+}
+
+bool llama_kv_cache_iswa::seq_keep_batch(llama_seq_id seq_id, const int32_t * idxs, int32_t n_idxs) {
+    const bool res_base = kv_base->seq_keep_batch(seq_id, idxs, n_idxs);
+    const bool res_swa  = kv_swa ->seq_keep_batch(seq_id, idxs, n_idxs);
+
+    return res_base && res_swa;
 }
 
 void llama_kv_cache_iswa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {

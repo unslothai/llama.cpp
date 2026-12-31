@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama-batch.h"
@@ -208,6 +210,8 @@ public:
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
+    bool can_keep_batch() const                                                                 override;
+    bool seq_keep_batch(llama_seq_id seq_id, const int32_t * idxs, int32_t n_idxs)               override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
@@ -490,6 +494,9 @@ private:
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;
+
+    // (batch index, cell) of every entry of the last applied ubatch of up to 64 tokens, see seq_keep_batch() and the tree mask
+    std::vector<std::pair<int32_t, uint32_t>> last_cells;
 
     // [TAG_SWA_PURGE] cells that apply_ubatch() purged outside the slot of a ubatch, recorded while prepare() places ubatches on trial
     struct swa_purge {

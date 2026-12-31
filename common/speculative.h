@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
 #include "common.h"
+#include "spec-tree.h"
 
 struct common_speculative;
 
@@ -102,6 +105,11 @@ struct common_speculative_draft_params {
 
     // most tokens a draft model (MTP, DFlash, DSpark, ...) drafts in this call, 0: none, -1: no limit. n-gram drafts keep their length
     int32_t n_max_model = -1;
+
+    // set it to make draft-dflash2 draft a tree of common_draft_tree_n() nodes, result then holds the tokens of nodes 1..n-1
+    common_draft_tree * result_tree = nullptr;
+    // mean entropy of the target distribution over the last tokens, a feature of the tree policy
+    float entropy = 0.3f;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

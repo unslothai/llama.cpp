@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #ifdef GGML_SHARED
@@ -270,6 +272,9 @@ extern "C" {
         GGML_TYPE_IQ1_XXS  = 65, // 1.3125 bpw,  512-entry grid
         GGML_TYPE_IQ1_XXXS = 66, // 1.1875 bpw,  256-entry grid
         GGML_TYPE_F8_E4M3 = 43,
+        GGML_TYPE_Q4_U    = 44, // runtime only: Q4_K blocks with one scale and one min, 134 bytes per 256 values, whole matrices of 16*n rows.
+                                // u4 q - 8 [row/16][block][values 64*j..][8 rows][4]{row, row + 8 (2 x 4 bytes of values 0-15 | 32-47), same for 16-31 | 48-63},
+                                // then {f16 d, f16 dmin} [row/16][block][row%16], then {u8 m, u8 s} [row/16][block][row%16]: w = d*s*q - dmin*m
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };

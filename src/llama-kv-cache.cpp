@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
@@ -1161,6 +1163,58 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     if (new_head != cells.size() && new_head < head) {
         head = new_head;
     }
+}
+
+bool llama_kv_cache::can_keep_batch() const {
+    return n_stream == 1 && !hparams.use_alibi;
+}
+
+bool llama_kv_cache::seq_keep_batch(llama_seq_id seq_id, const int32_t * idxs, int32_t n_idxs) {
+    if (other) {
+        return true;
+    }
+
+    if (n_stream != 1 || last_cells.empty()) {
+        return false;
+    }
+
+    auto & cells = v_cells[0];
+    auto & head  = v_heads[0];
+
+    for (const auto & [idx, cell] : last_cells) {
+        if (std::find(idxs, idxs + n_idxs, idx) != idxs + n_idxs) {
+            continue;
+        }
+
+        if (!cells.is_empty(cell) && cells.seq_has(cell, seq_id) && cells.seq_rm(cell, seq_id)) {
+            // the next ubatch fills the holes first
+            head = std::min(head, cell);
+        }
+    }
+
+    last_cells.clear();
+
+    // env LLAMA_TREE_CHECK=1: one cell per position is left, without gaps
+    static const bool check = getenv("LLAMA_TREE_CHECK") && atoi(getenv("LLAMA_TREE_CHECK")) != 0;
+    if (check) {
+        std::vector<llama_pos> pos;
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (!cells.is_empty(i) && cells.seq_has(i, seq_id)) {
+                pos.push_back(cells.pos_get(i));
+            }
+        }
+        std::sort(pos.begin(), pos.end());
+        GGML_ASSERT(std::adjacent_find(pos.begin(), pos.end()) == pos.end() && "a rejected tree node is still visible");
+        // a sliding window cache may reuse old cells in any order
+        const llama_pos p_min = n_swa == 0 ? pos.front() : std::max(pos.front(), pos.back() + 2 - (llama_pos) n_swa);
+        GGML_ASSERT(pos.end() - std::lower_bound(pos.begin(), pos.end(), p_min) == pos.back() - p_min + 1 && "an accepted tree node is missing");
+        static int n_ok = 0;
+        if (++n_ok % 500 == 0) {
+            LLAMA_LOG_WARN("%s: %d tree commits checked, %zu cells in positions [%d, %d]\n", __func__, n_ok, pos.size(), pos.front(), pos.back());
+        }
+    }
+
+    return true;
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
@@ -2431,6 +2485,13 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             }
 
             seq_rm(s, p_min, seq_pos_max_rm[s] + 1);
+        }
+    }
+
+    last_cells.clear();
+    if (n_stream == 1 && !other && ubatch.data && ubatch.n_tokens <= 64 && ubatch.data->batch_idxs.size() == ubatch.n_tokens) {
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            last_cells.emplace_back(ubatch.data->batch_idxs[i], sinfo.idxs[0][i]);
         }
     }
 
@@ -3752,6 +3813,44 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+// hide the entries of other branches: the positions alone let an entry see the siblings of its ancestors and its own siblings
+template<typename T>
+static void set_input_attn_mask_tree(const args_set_input_attn_mask & args, const std::vector<std::pair<int32_t, uint32_t>> & last_cells, T * data) {
+    const int32_t * parent   = args.ubatch->tree_parent;
+    const int64_t   n_tokens = args.ubatch->n_tokens;
+    const int64_t   n_kv     = args.n_kv;
+
+    GGML_ASSERT(args.n_stream == 1 && (int64_t) last_cells.size() == n_tokens);
+
+    std::vector<int64_t> cols(n_tokens, -1);
+    for (int64_t k = 0; k < n_tokens; ++k) {
+        if (args.rows) {
+            const int32_t * it = std::find(args.rows, args.rows + n_kv, (int32_t) last_cells[k].second);
+            GGML_ASSERT(it != args.rows + n_kv);
+            cols[k] = it - args.rows;
+        } else {
+            cols[k] = last_cells[k].second;
+        }
+        GGML_ASSERT(cols[k] < n_kv);
+    }
+
+    const T mask_drop = llama_cast<T>(-INFINITY);
+
+    std::vector<uint8_t> anc(n_tokens*n_tokens, 0);
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        if (parent[i] >= 0) {
+            std::copy_n(anc.begin() + parent[i]*n_tokens, n_tokens, anc.begin() + i*n_tokens);
+        }
+        anc[i*n_tokens + i] = 1;
+
+        for (int64_t k = 0; k < n_tokens; ++k) {
+            if (!anc[i*n_tokens + k]) {
+                data[i*n_kv + cols[k]] = mask_drop;
+            }
+        }
+    }
+}
+
 template<typename T>
 static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data, bool causal_attn) {
     if (causal_attn) {
@@ -3904,6 +4003,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         const uint32_t n_tokens = ubatch->n_tokens;
 
+        GGML_ASSERT(!(ubatch->tree_parent && dst->type == GGML_TYPE_I32) && "a position mask cannot hold a draft tree");
+
         if (dst->type == GGML_TYPE_I32 && rows) {
             GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
             GGML_ASSERT(n_stream == 1);
@@ -4009,6 +4110,15 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+        }
+
+        if (ubatch->tree_parent) {
+            GGML_ASSERT(causal_attn && "draft trees need causal attention");
+            if (dst->type == GGML_TYPE_F16) {
+                set_input_attn_mask_tree<ggml_fp16_t>(args, last_cells, (ggml_fp16_t *) dst->data);
+            } else {
+                set_input_attn_mask_tree<float>(args, last_cells, (float *) dst->data);
+            }
         }
 
         //const int64_t t_end = ggml_time_us();

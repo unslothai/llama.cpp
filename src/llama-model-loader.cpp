@@ -1,4 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-model-loader.h"
+
+#include "llama-q4u.h"
 
 #include "ggml-alloc.h"
 #include "ggml.h"
@@ -1229,6 +1233,18 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+// LLAMA_Q4U=1: Q4_K tensors with uniform blocks take the smaller GGML_TYPE_Q4_U on devices that multiply with it. Off by default.
+static bool q4u_enabled() {
+    const char * env = getenv("LLAMA_Q4U");
+    return env != nullptr && atoi(env) != 0;
+}
+
+// CUDA devices only: other backends, and RPC devices in front of one, do not know the type
+static bool q4u_device(ggml_backend_dev_t dev) {
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg != nullptr && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -1481,6 +1497,27 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             matmul_weight_bufts[tn.str()] = buft;
         }
 
+        // buft can have changed above, and the host buffer type also belongs to the GPU
+        buft_dev = ggml_backend_buft_get_device(buft);
+        if (t_meta->type == GGML_TYPE_Q4_K && op == GGML_OP_MUL_MAT && (use_mmap || (!use_direct_io && llama_mmap::SUPPORTED)) && !no_alloc && !files.empty() && !scale_meta &&
+                q4u_enabled() && q4u_device(buft_dev) && buft == ggml_backend_dev_buffer_type(buft_dev)) {
+            ggml_tensor t_q4u = *t_meta;
+            t_q4u.type  = GGML_TYPE_Q4_U;
+            t_q4u.nb[0] = ggml_type_size(GGML_TYPE_Q4_U);
+            t_q4u.nb[1] = ggml_row_size(GGML_TYPE_Q4_U, t_q4u.ne[0]);
+            t_q4u.nb[2] = t_q4u.nb[3] = t_q4u.nb[1]*t_q4u.ne[1];
+            if (weight_buft_supported(hparams, &t_q4u, nullptr, op, buft, buft_dev)) {
+                const auto & w = require_weight(t_meta->name);
+                auto & mapping = q4u_mappings[w.idx];
+                if (!mapping) {
+                    mapping = std::make_unique<llama_mmap>(files[w.idx].get(), /*prefetch =*/ 0); // a file without such tensors is not read
+                }
+                if (q4u_is_uniform((const uint8_t *) mapping->addr() + w.offs, ggml_nelements(t_meta)/256)) {
+                    *t_meta = t_q4u;
+                }
+            }
+        }
+
         return buft;
     };
 
@@ -1578,6 +1615,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     if (duplicated) {
         size_data += ggml_nbytes(&t_meta);
     } else {
+        size_data -= ggml_nbytes(cur) - ggml_nbytes(&t_meta); // the type can have changed to Q4_U
         n_created++;
     }
 
@@ -1707,7 +1745,7 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
             for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
                 const auto * w = get_weight(ggml_get_name(t));
                 if (w && w->idx == idx && !lazy.has(t)) {
-                    rs.emplace_back(w->offs, w->offs + ggml_nbytes(t));
+                    rs.emplace_back(w->offs, w->offs + ggml_nbytes(w->tensor)); // t can be the smaller Q4_U
                 }
             }
         }
@@ -1730,6 +1768,10 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 (ggml_time_us() - t_start_us)/1000.0);
     };
 #endif
+
+    if (use_mmap) {
+        q4u_mappings.clear(); // else load_all_data() converts from them
+    }
 
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
@@ -1896,6 +1938,24 @@ static int64_t llama_host_mem_available() {
 #else
     return -1;
 #endif
+}
+
+// uploads a uniform Q4_K tensor as Q4_U
+static void q4u_upload(ggml_tensor * cur, const uint8_t * data) {
+    const int64_t nu       = cur->ne[0]/256;
+    const int64_t n_groups = cur->ne[1]/16;
+    const int64_t n_slice  = std::clamp<int64_t>(32*1024*1024/(nu*16*134), 1, n_groups);
+    std::vector<uint8_t> tmp(n_slice*nu*16*134);
+    for (int64_t i = 0; i < n_groups; i += n_slice) {
+        const int64_t n  = std::min(n_slice, n_groups - i);
+        const size_t  nb = n*nu*16; // blocks
+        const size_t  ib = i*nu*16;
+        const size_t  nt = n_groups*nu*16;
+        q4u_from_q4k(data + ib*144, nu, n, (uint32_t *) tmp.data(), (uint32_t *) (tmp.data() + nb*128), (uint16_t *) (tmp.data() + nb*132));
+        ggml_backend_tensor_set(cur, tmp.data(),          ib*128,          nb*128);
+        ggml_backend_tensor_set(cur, tmp.data() + nb*128, nt*128 + ib*4,   nb*4);
+        ggml_backend_tensor_set(cur, tmp.data() + nb*132, nt*132 + ib*2,   nb*2);
+    }
 }
 
 bool llama_model_loader::load_all_data(
@@ -2133,9 +2193,15 @@ bool llama_model_loader::load_all_data(
             }
 
             if (check_tensors) {
-                validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
-                    return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
+                validation_result.emplace_back(std::async(std::launch::async, [cur, data, file = weight->tensor] {
+                    return std::make_pair(cur, ggml_validate_row_data(file->type, data, ggml_nbytes(file)));
                 }));
+            }
+
+            if (cur->type == GGML_TYPE_Q4_U && weight->tensor->type == GGML_TYPE_Q4_K) {
+                q4u_upload(cur, data);
+                size_done += n_size;
+                continue;
             }
 
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
@@ -2172,6 +2238,16 @@ bool llama_model_loader::load_all_data(
             }
         } else {
             const auto & file = files.at(weight->idx);
+
+            if (cur->type == GGML_TYPE_Q4_U && weight->tensor->type == GGML_TYPE_Q4_K) {
+                const uint8_t * data = (const uint8_t *) q4u_mappings.at(weight->idx)->addr() + weight->offs;
+                if (check_tensors && !ggml_validate_row_data(GGML_TYPE_Q4_K, data, ggml_nbytes(weight->tensor))) {
+                    throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+                }
+                q4u_upload(cur, data);
+                size_done += n_size;
+                continue;
+            }
 
             if (ggml_backend_buffer_is_host(cur->buffer)) {
                 file->seek(weight->offs, SEEK_SET);
@@ -2286,6 +2362,7 @@ bool llama_model_loader::load_all_data(
 
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
+        q4u_mappings.clear();
         // unmap offloaded tensors and metadata
         if (use_mmap) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {

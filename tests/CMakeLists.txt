@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -305,6 +307,11 @@ endif()
 
 llama_build(test-llama-archs.cpp)
 llama_build(test-kv-window.cpp)
+llama_build_and_test(test-q4u.cpp)
+llama_build(test-tree.cpp)
+llama_build(test-tree-sampling.cpp)
+llama_build(test-tree-real.cpp)
+llama_build(test-tree-indep.cpp)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
