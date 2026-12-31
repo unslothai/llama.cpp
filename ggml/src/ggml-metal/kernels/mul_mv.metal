@@ -217,6 +217,32 @@ constant bool  FC_mul_mv_split [[function_constant(FC_MUL_MV + 5)]];
 constant bool  FC_mul_mv_bounds [[function_constant(FC_MUL_MV + 6)]]; // the last row group is not full
 constant bool  FC_mul_mv_zero1  [[function_constant(FC_MUL_MV + 7)]]; // mul_mv_id: one threadgroup clears the result of a skipped expert
 
+// lanes of a simdgroup that share a row of the weights, 32 = all of them. a row whose blocks do not fill the last round of 32 lanes takes
+// fewer lanes and more rounds, the other lanes take the next rows
+constant short FC_mul_mv_lanes [[function_constant(FC_MUL_MV + 8)]];
+constant short mul_mv_lanes = is_function_constant_defined(FC_mul_mv_lanes) ? FC_mul_mv_lanes : 32;
+
+// first of the nr0 rows of a lane
+static inline int mul_mv_first_row(int isg, short nr0, ushort tiisg) {
+    return (isg*(32/mul_mv_lanes) + tiisg/mul_mv_lanes)*nr0;
+}
+
+// the sum over the lanes that share a row
+static inline float mul_mv_sum(float v) {
+    if (mul_mv_lanes == 32) {
+        return simd_sum(v);
+    }
+    v += simd_shuffle_xor(v, (ushort) 1);
+    v += simd_shuffle_xor(v, (ushort) 2);
+    if (mul_mv_lanes >= 8) {
+        v += simd_shuffle_xor(v, (ushort) 4);
+    }
+    if (mul_mv_lanes >= 16) {
+        v += simd_shuffle_xor(v, (ushort) 8);
+    }
+    return v;
+}
+
 // the multi-row kernels load all rows of a group and drop the sums past ne01 at the store
 // in a group that is not full, these rows load the last row again instead of memory behind src0
 static inline int mul_mv_row(int row, int ne01) {
@@ -1805,7 +1831,7 @@ void kernel_mul_mv_q4_K_f32_impl(
     constexpr uint16_t kmask2 = 0x0f0f;
     constexpr uint16_t kmask3 = 0xc0c0;
 
-    const short ix = tiisg/8;  // 0...3
+    const short ix = (tiisg%mul_mv_lanes)/8;  // 0...3
     const short it = tiisg%8;  // 0...7
     const short iq = it/4;     // 0 or 1
     const short ir = it%4;     // 0...3
@@ -1816,7 +1842,7 @@ void kernel_mul_mv_q4_K_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    const int first_row = (r0 * NSG + sgitg) * nr0;
+    const int first_row = mul_mv_first_row(r0 * NSG + sgitg, nr0, tiisg);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
@@ -1837,7 +1863,7 @@ void kernel_mul_mv_q4_K_f32_impl(
     uint16_t sc16[4];
     thread const uint8_t * sc8 = (thread const uint8_t *)sc16;
 
-    for (int ib = ix; ib < nb; ib += 4) {
+    for (int ib = ix; ib < nb; ib += mul_mv_lanes/8) {
         float4 sumy = {0.f, 0.f, 0.f, 0.f};
 
         for (short i = 0; i < 8; ++i) {
@@ -1886,14 +1912,14 @@ void kernel_mul_mv_q4_K_f32_impl(
             dh += nb01/2;
         }
 
-        y4 += 4 * QK_K;
+        y4 += mul_mv_lanes/8 * QK_K;
     }
 
     device float * dst_f32 = (device float *) dst + (int64_t)im*args.ne0*args.ne1 + (int64_t)r1*args.ne0;
 
     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
-        float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+        float sum_all = mul_mv_sum(sumf[row]);
+        if (tiisg%mul_mv_lanes == 0) {
             dst_f32[first_row + row] = sum_all;
         }
     }
@@ -2227,18 +2253,18 @@ void kernel_mul_mv_iq2_xxs_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    const int first_row = (r0 * NSG + sgitg) * nr0;
+    const int first_row = mul_mv_first_row(r0 * NSG + sgitg, nr0, tiisg);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
     const int nb32 = nb * (QK_K / 32);
 
-    const short ntx  = FC_mul_mv_split ? nb32 : 32;
-    const short nrep = 32 / ntx;
+    const short ntx  = FC_mul_mv_split ? nb32 : mul_mv_lanes;
+    const short nrep = FC_mul_mv_split ? 32 / ntx : 1;
 
     const short ix   = tiisg % ntx;
-    const short irep = tiisg / ntx;
+    const short irep = FC_mul_mv_split ? tiisg / ntx : 0;
 
     const short row0 = (nr0 * irep      ) / nrep;
     const short row1 = (nr0 * (irep + 1)) / nrep;
@@ -2306,8 +2332,8 @@ void kernel_mul_mv_iq2_xxs_f32_impl(
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
-        float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+        float sum_all = mul_mv_sum(sumf[row]);
+        if (tiisg%mul_mv_lanes == 0) {
             dst_f32[first_row + row] = sum_all * 0.25f;
         }
     }
@@ -2361,18 +2387,18 @@ void kernel_mul_mv_iq2_xs_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    const int first_row = (r0 * NSG + sgitg) * nr0;
+    const int first_row = mul_mv_first_row(r0 * NSG + sgitg, nr0, tiisg);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
     const int nb32 = nb * (QK_K / 32);
 
-    const short ntx  = FC_mul_mv_split ? nb32 : 32;
-    const short nrep = 32 / ntx;
+    const short ntx  = FC_mul_mv_split ? nb32 : mul_mv_lanes;
+    const short nrep = FC_mul_mv_split ? 32 / ntx : 1;
 
     const short ix   = tiisg % ntx;
-    const short irep = tiisg / ntx;
+    const short irep = FC_mul_mv_split ? tiisg / ntx : 0;
 
     const short row0 = (nr0 * irep      ) / nrep;
     const short row1 = (nr0 * (irep + 1)) / nrep;
@@ -2450,8 +2476,8 @@ void kernel_mul_mv_iq2_xs_f32_impl(
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
-        float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+        float sum_all = mul_mv_sum(sumf[row]);
+        if (tiisg%mul_mv_lanes == 0) {
             dst_f32[first_row + row] = sum_all * 0.25f;
         }
     }
@@ -2507,18 +2533,18 @@ void kernel_mul_mv_iq3_xxs_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    const int first_row = (r0 * NSG + sgitg) * nr0;
+    const int first_row = mul_mv_first_row(r0 * NSG + sgitg, nr0, tiisg);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
     const int nb32 = nb * (QK_K / 32);
 
-    const short ntx  = FC_mul_mv_split ? nb32 : 32;
-    const short nrep = 32 / ntx;
+    const short ntx  = FC_mul_mv_split ? nb32 : mul_mv_lanes;
+    const short nrep = FC_mul_mv_split ? 32 / ntx : 1;
 
     const short ix   = tiisg % ntx;
-    const short irep = tiisg / ntx;
+    const short irep = FC_mul_mv_split ? tiisg / ntx : 0;
 
     const short row0 = (nr0 * irep      ) / nrep;
     const short row1 = (nr0 * (irep + 1)) / nrep;
@@ -2589,8 +2615,8 @@ void kernel_mul_mv_iq3_xxs_f32_impl(
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
-        float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+        float sum_all = mul_mv_sum(sumf[row]);
+        if (tiisg%mul_mv_lanes == 0) {
             dst_f32[first_row + row] = sum_all * 0.5f;
         }
     }
@@ -2645,18 +2671,18 @@ void kernel_mul_mv_iq3_s_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    const int first_row = (r0 * NSG + sgitg) * nr0;
+    const int first_row = mul_mv_first_row(r0 * NSG + sgitg, nr0, tiisg);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
     const int nb32 = nb * (QK_K / 32);
 
-    const short ntx  = FC_mul_mv_split ? nb32 : 32;
-    const short nrep = 32 / ntx;
+    const short ntx  = FC_mul_mv_split ? nb32 : mul_mv_lanes;
+    const short nrep = FC_mul_mv_split ? 32 / ntx : 1;
 
     const short ix   = tiisg % ntx;
-    const short irep = tiisg / ntx;
+    const short irep = FC_mul_mv_split ? tiisg / ntx : 0;
 
     const short row0 = (nr0 * irep      ) / nrep;
     const short row1 = (nr0 * (irep + 1)) / nrep;
@@ -2727,8 +2753,8 @@ void kernel_mul_mv_iq3_s_f32_impl(
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
-        float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+        float sum_all = mul_mv_sum(sumf[row]);
+        if (tiisg%mul_mv_lanes == 0) {
             dst_f32[first_row + row] = sum_all;
         }
     }
@@ -2783,18 +2809,18 @@ void kernel_mul_mv_iq2_s_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    const int first_row = (r0 * NSG + sgitg) * nr0;
+    const int first_row = mul_mv_first_row(r0 * NSG + sgitg, nr0, tiisg);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
     const int nb32 = nb * (QK_K / 32);
 
-    const short ntx  = FC_mul_mv_split ? nb32 : 32;
-    const short nrep = 32 / ntx;
+    const short ntx  = FC_mul_mv_split ? nb32 : mul_mv_lanes;
+    const short nrep = FC_mul_mv_split ? 32 / ntx : 1;
 
     const short ix   = tiisg % ntx;
-    const short irep = tiisg / ntx;
+    const short irep = FC_mul_mv_split ? tiisg / ntx : 0;
 
     const short row0 = (nr0 * irep      ) / nrep;
     const short row1 = (nr0 * (irep + 1)) / nrep;
@@ -2866,8 +2892,8 @@ void kernel_mul_mv_iq2_s_f32_impl(
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
-        float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+        float sum_all = mul_mv_sum(sumf[row]);
+        if (tiisg%mul_mv_lanes == 0) {
             dst_f32[first_row + row] = sum_all * 0.25f;
         }
     }
@@ -2922,18 +2948,18 @@ void kernel_mul_mv_iq1_s_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    const int first_row = (r0 * NSG + sgitg) * nr0;
+    const int first_row = mul_mv_first_row(r0 * NSG + sgitg, nr0, tiisg);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
     const int nb32 = nb * (QK_K / 32);
 
-    const short ntx  = FC_mul_mv_split ? nb32 : 32;
-    const short nrep = 32 / ntx;
+    const short ntx  = FC_mul_mv_split ? nb32 : mul_mv_lanes;
+    const short nrep = FC_mul_mv_split ? 32 / ntx : 1;
 
     const short ix   = tiisg % ntx;
-    const short irep = tiisg / ntx;
+    const short irep = FC_mul_mv_split ? tiisg / ntx : 0;
 
     const short row0 = (nr0 * irep      ) / nrep;
     const short row1 = (nr0 * (irep + 1)) / nrep;
@@ -2992,8 +3018,8 @@ void kernel_mul_mv_iq1_s_f32_impl(
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
-        float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+        float sum_all = mul_mv_sum(sumf[row]);
+        if (tiisg%mul_mv_lanes == 0) {
             dst_f32[first_row + row] = sum_all;
         }
     }
@@ -3047,18 +3073,18 @@ void kernel_mul_mv_iq1_m_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    const int first_row = (r0 * NSG + sgitg) * nr0;
+    const int first_row = mul_mv_first_row(r0 * NSG + sgitg, nr0, tiisg);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
     const int nb32 = nb * (QK_K / 32);
 
-    const short ntx  = FC_mul_mv_split ? nb32 : 32;
-    const short nrep = 32 / ntx;
+    const short ntx  = FC_mul_mv_split ? nb32 : mul_mv_lanes;
+    const short nrep = FC_mul_mv_split ? 32 / ntx : 1;
 
     const short ix   = tiisg % ntx;
-    const short irep = tiisg / ntx;
+    const short irep = FC_mul_mv_split ? tiisg / ntx : 0;
 
     const short row0 = (nr0 * irep      ) / nrep;
     const short row1 = (nr0 * (irep + 1)) / nrep;
@@ -3127,8 +3153,8 @@ void kernel_mul_mv_iq1_m_f32_impl(
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
-        float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+        float sum_all = mul_mv_sum(sumf[row]);
+        if (tiisg%mul_mv_lanes == 0) {
             dst_f32[first_row + row] = sum_all;
         }
     }
@@ -3182,7 +3208,7 @@ void kernel_mul_mv_iq4_nl_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    const int first_row = (r0 * NSG + sgitg) * NR0;
+    const int first_row = mul_mv_first_row(r0 * NSG + sgitg, NR0, tiisg);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
@@ -3196,7 +3222,7 @@ void kernel_mul_mv_iq4_nl_f32_impl(
     const int nb   = args.ne00/QK4_NL;
     const int ns01 = args.nb01/args.nb00;
 
-    const short ix = tiisg/2;  // 0...15
+    const short ix = (tiisg%mul_mv_lanes)/2;  // 0...15
     const short it = tiisg%2;  // 0 or 1
 
     shmem_f32[tiisg] = kvalues_iq4nl_f[tiisg%16];
@@ -3213,7 +3239,7 @@ void kernel_mul_mv_iq4_nl_f32_impl(
     float4 qf1, qf2;
 
     // [TAG_MUL_MV_WEIRD]
-    for (int ib = ix; ib < nb && ib < ns01; ib += 16) {
+    for (int ib = ix; ib < nb && ib < ns01; ib += mul_mv_lanes/2) {
         device const float4 * y4 = (device const float4 *)yb;
         yl[0] = y4[0];
         yl[1] = y4[4];
@@ -3247,14 +3273,14 @@ void kernel_mul_mv_iq4_nl_f32_impl(
             sumf[row] += (float)xb.d * (acc1[0] + acc1[1] + acc1[2] + acc1[3]);
         }
 
-        yb += 16 * QK4_NL;
+        yb += mul_mv_lanes/2 * QK4_NL;
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
     for (int row = 0; row < NR0 && first_row + row < args.ne0; ++row) {
-        float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+        float sum_all = mul_mv_sum(sumf[row]);
+        if (tiisg%mul_mv_lanes == 0) {
             dst_f32[first_row + row] = sum_all;
         }
     }
@@ -3416,7 +3442,7 @@ void kernel_mul_mv_mxfp4_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    const int first_row = (r0 * NSG + sgitg) * NR0;
+    const int first_row = mul_mv_first_row(r0 * NSG + sgitg, NR0, tiisg);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
@@ -3430,7 +3456,7 @@ void kernel_mul_mv_mxfp4_f32_impl(
     const int nb   = args.ne00/QK_MXFP4;
     const int ns01 = args.nb01/args.nb00; // this can be larger than nb for permuted src0 tensors
 
-    const short ix = tiisg/2;  // 0...15
+    const short ix = (tiisg%mul_mv_lanes)/2;  // 0...15
     const short it = tiisg%2;  // 0 or 1
 
     float4 yl[4];
@@ -3440,7 +3466,7 @@ void kernel_mul_mv_mxfp4_f32_impl(
 
     // note: just the check `ib < nb` is enough, but adding the redundant `&& ib < ns01` check makes the kernel a bit faster
     //       no idea why that is - needs some deeper investigation [TAG_MUL_MV_WEIRD]
-    for (int ib = ix; ib < nb && ib < ns01; ib += 16) {
+    for (int ib = ix; ib < nb && ib < ns01; ib += mul_mv_lanes/2) {
         device const float4 * y4 = (device const float4 *) yb;
 
         yl[0] = y4[0];
@@ -3473,14 +3499,14 @@ void kernel_mul_mv_mxfp4_f32_impl(
             sumf[row] += (e8m0_to_fp32(xb.e)*16384.0f) * ((acc1[0] + acc1[1]) + (acc1[2] + acc1[3]));
         }
 
-        yb += 16 * QK_MXFP4;
+        yb += mul_mv_lanes/2 * QK_MXFP4;
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
     for (int row = 0; row < NR0 && first_row + row < args.ne0; ++row) {
-        float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+        float sum_all = mul_mv_sum(sumf[row]);
+        if (tiisg%mul_mv_lanes == 0) {
             dst_f32[first_row + row] = sum_all;
         }
     }
@@ -3518,7 +3544,7 @@ void kernel_mul_mv_nvfp4_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    const int first_row = (r0 * NSG + sgitg) * NR0;
+    const int first_row = mul_mv_first_row(r0 * NSG + sgitg, NR0, tiisg);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
@@ -3532,7 +3558,7 @@ void kernel_mul_mv_nvfp4_f32_impl(
     const int nb   = args.ne00/QK_NVFP4;
     const int ns01 = args.nb01/args.nb00; // this can be larger than nb for permuted src0 tensors
 
-    const short ix = tiisg/2;  // 0...15
+    const short ix = (tiisg%mul_mv_lanes)/2;  // 0...15
     const short it = tiisg%2;  // 0 or 1
 
     float4 yl[8];
@@ -3542,7 +3568,7 @@ void kernel_mul_mv_nvfp4_f32_impl(
 
     // note: just the check `ib < nb` is enough, but adding the redundant `&& ib < ns01` check makes the kernel a bit faster
     //       no idea why that is - needs some deeper investigation [TAG_MUL_MV_WEIRD]
-    for (int ib = ix; ib < nb && ib < ns01; ib += 16) {
+    for (int ib = ix; ib < nb && ib < ns01; ib += mul_mv_lanes/2) {
         device const float4 * y4 = (device const float4 *) yb;
 
         yl[0] = y4[0];
@@ -3583,14 +3609,14 @@ void kernel_mul_mv_nvfp4_f32_impl(
                          ue4m3_to_fp32(xb.d[2*it + 1])*16384.0f*((acc5[0] + acc5[1]) + (acc5[2] + acc5[3]));
         }
 
-        yb += 16 * QK_NVFP4;
+        yb += mul_mv_lanes/2 * QK_NVFP4;
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
     for (int row = 0; row < NR0 && first_row + row < args.ne0; ++row) {
-        float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
+        float sum_all = mul_mv_sum(sumf[row]);
+        if (tiisg%mul_mv_lanes == 0) {
             dst_f32[first_row + row] = sum_all;
         }
     }
@@ -3993,6 +4019,7 @@ template [[host_name("kernel_mul_mv_id_q5_1_f32")]]    kernel kernel_mul_mv_id_t
 
 template [[host_name("kernel_mul_mv_id_mxfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4>>>;
 template [[host_name("kernel_mul_mv_id_nvfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl<N_R0_NVFP4>>>;
+template [[host_name("kernel_mul_mv_id_nvfp4_f32_r4")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl<N_R0_ID_NVFP4>>>;
 
 template [[host_name("kernel_mul_mv_id_q2_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_K_f32_impl   <N_R0_Q2_K>>>;
 template [[host_name("kernel_mul_mv_id_q3_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q3_K_f32_impl   <N_R0_Q3_K>>>;

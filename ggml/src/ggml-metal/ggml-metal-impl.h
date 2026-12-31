@@ -110,6 +110,7 @@
 #define N_R0_ID_Q5_K   4
 #define N_R0_ID_Q6_K   4
 #define N_R0_ID_IQ4_XS 4
+#define N_R0_ID_NVFP4  4
 #define N_R0_ID_SHORT_MAX 1024
 
 #define N_R0_TQ2_0 4
