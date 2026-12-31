@@ -1985,6 +1985,48 @@ struct test_snake_fuse : public test_case {
     }
 };
 
+// the gated activation of Inkling 2 and Kimi K3 on one gate_up tensor: b*tanh(g/b)*sigmoid(g) * l*tanh(u/l)
+struct test_situ_fuse : public test_case {
+    const int64_t n_ff;
+    const int64_t n_used;
+    const int64_t n_tokens;
+
+    test_situ_fuse(int64_t n_ff, int64_t n_used, int64_t n_tokens) : n_ff(n_ff), n_used(n_used), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SITU_FUSE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_ff, n_used, n_tokens);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*n_ff, n_used, n_tokens);
+        ggml_set_name(x, "x");
+        x = ggml_scale(ctx, x, 2.0f); // a tensor of the graph, so its memory can be reused
+        ggml_tensor * g = ggml_view_3d(ctx, x, n_ff, n_used, n_tokens, x->nb[1], x->nb[2], 0);
+        ggml_tensor * u = ggml_view_3d(ctx, x, n_ff, n_used, n_tokens, x->nb[1], x->nb[2], n_ff*x->nb[0]);
+
+        ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, g, 1.0f/3.0f)), 3.0f);
+        act = ggml_mul(ctx, act, ggml_sigmoid(ctx, g));
+        u   = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, u, 1.0f/5.0f)), 5.0f);
+
+        ggml_tensor * out = ggml_mul(ctx, act, u);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -8.0f, 8.0f);
+        }
+    }
+};
+
 // MUL -> ADD -> SIGMOID -> SCALE of the pre/post weights, used by HC_PRE and HC_POST
 struct test_dsv4_hc_weights : public test_case {
     const int64_t n_embd;
@@ -7469,6 +7511,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 256, 16, 1, 1 }, 0.25f, 0.0f, 2.0f, 0.0f, "lower"));
 
     // SNAKE activation fusion: x + sin(a*x)^2 * inv_b
+    test_cases.emplace_back(new test_situ_fuse(1152, 8,  1));
+    test_cases.emplace_back(new test_situ_fuse(1152, 8, 33));
+    test_cases.emplace_back(new test_situ_fuse(4096, 2,  5)); // more float4 than threads
+    test_cases.emplace_back(new test_situ_fuse(  62, 3,  5)); // not a multiple of 4
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
         test_cases.emplace_back(new test_snake_fuse(type, {   5,   7, 1, 1}));   // primes sub-block
         test_cases.emplace_back(new test_snake_fuse(type, {  33,  32, 1, 1}));   // boundary
