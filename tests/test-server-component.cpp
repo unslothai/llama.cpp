@@ -773,6 +773,65 @@ static void test_server_ckpt_forks(testing & t) {
     t.assert_true("some tokens further back", loss_max > 0);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// A long chat in small steps: wherever a prompt parts from it, a checkpoint is near. "near" is the way back to the end of the chat, and the spacing.
+static void test_server_ckpt_spread(testing & t) {
+    std::mt19937 rng(7);
+    const auto rnd = [&](int a, int b) { return (int64_t) std::uniform_int_distribution<int>(a, b)(rng); };
+
+    // the checkpoints of a chat of n_total tokens
+    const auto chat = [&](int64_t n_total, int32_t n_max, int64_t min_step, int step_max) {
+        server_ckpt_forks::ckpt_list ckpts;
+        server_ckpt_forks forks;
+        int64_t n = 0;
+        for (int task = 0; n < n_total; ++task) {
+            n += rnd(step_max / 10, step_max);
+            forks.make_room(ckpts, n, task, -1, min_step, n_max, [](const auto &, bool) {});
+            auto c = std::make_shared<common_prompt_checkpoint>();
+            c->n_tokens = n;
+            c->id_task  = task;
+            ckpts.push_back(c);
+        }
+        return ckpts;
+    };
+    // tokens evaluated again before n
+    const auto loss = [](const server_ckpt_forks::ckpt_list & ckpts, int64_t n) {
+        int64_t res = n;
+        for (const auto & c : ckpts) {
+            res = c->n_tokens <= n ? std::min(res, n - c->n_tokens) : res;
+        }
+        return res;
+    };
+
+    bool room = true, spread = true, few = true, few_last = true, step = true;
+    for (int run = 0; run < 50; ++run) {
+        const auto all = chat(250000, 32, 8192, 3000);
+        const int64_t n_end = all.back()->n_tokens;
+        for (int64_t n_back = 0; n_back < n_end - 3000; n_back += 500) {
+            spread = spread && loss(all, n_end - n_back) <= std::max<int64_t>(8192, n_back / 3) + 3000; // a quarter of the way from the older side of the gap
+        }
+        for (const int32_t n_max : { 1, 2, 3, 5, 10 }) {
+            const auto part = chat(100000, n_max, 8192, 3000);
+            const int64_t n_last = part.back()->n_tokens;
+            room = room && (int32_t) part.size() <= n_max;
+            // the last two requests, whatever else goes
+            few_last = few_last && (n_max < 2 || n_last - (*std::next(part.rbegin()))->n_tokens <= 3000);
+            few      = few      && (n_max < 5 || loss(part, n_last - 10000) < 50000);
+        }
+        // no minimum: the last n_max of a short chat are all there
+        step = step && chat(20000, 1000, 0, 100).size() > 100;
+    }
+    t.assert_true("never more than the maximum", room);
+    t.assert_true("one is near wherever a prompt parts", spread);
+    t.assert_true("full: the last two stay", few_last);
+    t.assert_true("full: one is left between the start and the end", few);
+    t.assert_true("no minimum spacing", step);
+}
+// SPDX-SnippetEnd
+
 static void test_server_slot_sched_donor(testing & t) {
     const int n_min = 64;
 
@@ -2331,6 +2390,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",                    test_json_helpers);
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_ckpt_forks",               test_server_ckpt_forks);
+    t.test("server_ckpt_spread",              test_server_ckpt_spread);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
     t.test("server_pipe",                     test_server_pipe);
