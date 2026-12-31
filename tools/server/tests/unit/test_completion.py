@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import http.client
 import pytest
 import requests
@@ -161,6 +163,25 @@ def test_completion_stream_vs_non_stream():
     for data in res_stream:
         content_stream += data["content"]
     assert content_stream == res_non_stream.body["content"]
+
+
+def test_completion_indent_before_stream():
+    server.start()
+    req = {
+        "prompt": "Book", "temperature": 0.0, "n_predict": 64, "n_indent": 2,
+        "grammar": r'root ::= "Hello\nSuddenly\nSure"',
+    }
+    ref = server.make_request("POST", "/completion", data=req)
+    assert ref.status_code == 200
+    assert ref.body["content"] == "Hello\n"
+    assert ref.body["stop_type"] == "limit"
+    # A token cap on the first rejected piece must trim the same text.
+    for cap in (64, ref.body["tokens_predicted"]):
+        chunks = list(server.make_stream_request("POST", "/completion", data={
+            **req, "n_predict": cap, "stream": True,
+        }))
+        assert "".join(c["content"] for c in chunks) == "Hello\n"
+        assert chunks[-1]["stop_type"] == "limit"
 
 
 def test_stream_partial_stop_at_limit():

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -1497,6 +1499,30 @@ struct server_slot {
 
             callback_on_release(id);
         }
+    }
+
+    // Check only the new bytes. last_nl_pos is the start of the current line, or zero
+    // on the first line. Keep the whitespace before a short indent, as in the final reply.
+    bool trim_short_indent(size_t piece_size) {
+        const size_t min_indent = task->params.n_indent;
+        for (size_t i = generated.text.size() - piece_size; i < generated.text.size(); ++i) {
+            const char c = generated.text[i];
+            if (last_nl_pos > 0 && i - last_nl_pos < min_indent && c != ' ' && c != '\t') {
+                // A complete stop may start in held text and end in this piece. Leave
+                // it to the usual matcher if it cuts the reply at or before this byte.
+                for (const auto & word : task->params.antiprompt) {
+                    if (!word.empty() && generated.text.find(word, n_sent_text) <= i) {
+                        return false;
+                    }
+                }
+                generated.truncate(i);
+                return true;
+            }
+            if (c == '\n') {
+                last_nl_pos = i + 1;
+            }
+        }
+        return false;
     }
 
     size_t find_stopping_strings(const std::string & text, const size_t last_token_size, bool is_full_stop) {
@@ -3838,6 +3864,14 @@ private:
         }
         slot.has_next_token = true;
 
+        // A partial response cannot be retracted. Trim before publishing even when a
+        // token contains both a newline and the beginning of the next line.
+        static const bool early_indent = [] {
+            const char * env = getenv("LLAMA_SERVER_EARLY_INDENT");
+            return env == nullptr || std::strcmp(env, "0") != 0;
+        }();
+        const bool hit_indent = slot.task->params.n_indent > 0 && early_indent && slot.trim_short_indent(token_str.size());
+
         // check if there is incomplete UTF-8 character at the end
         const size_t valid = validate_utf8(slot.generated.text);
         bool incomplete = valid < slot.generated.text.size();
@@ -3894,7 +3928,7 @@ private:
             if (stop_pos != std::string::npos) {
                 slot.generated.truncate(pos + stop_pos);
                 pos = std::min(slot.n_sent_text, slot.generated.text.size());
-            } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok) ) {
+            } else if (!hit_indent && slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok)) {
                 stop_pos = slot.find_stopping_strings(str_test, token_str.size(), false);
                 send_text = stop_pos == std::string::npos;
             }
@@ -3952,6 +3986,12 @@ private:
 
         const bool hit_token_or_context_limit = slot.stop == STOP_TYPE_LIMIT_TOKEN || slot.stop == STOP_TYPE_LIMIT_CONTEXT;
 
+        // Preserve the more specific budget reason when both limits fire together.
+        if (hit_indent && !hit_token_or_context_limit) {
+            slot.stop           = STOP_TYPE_LIMIT_INDENTATION;
+            slot.has_next_token = false;
+        }
+
         // Stream finalization has no content. If the last piece ends mid-character,
         // release only complete bytes, including a stop prefix held on an earlier step.
         // A piece may contain whole characters before its split suffix even with
@@ -3976,7 +4016,7 @@ private:
 
         if (slot.has_new_line) {
             // require that each new line has a whitespace prefix (i.e. indentation) of at least slot.params.n_indent
-            if (slot.task->params.n_indent > 0) {
+            if (!early_indent && slot.task->params.n_indent > 0) {
                 // check the current indentation
                 // TODO: improve by not doing it more than once for each new line
                 if (slot.last_nl_pos > 0) {
