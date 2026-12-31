@@ -19,6 +19,7 @@
 #   include <windows.h>
 #   include <psapi.h>
 #elif defined(__APPLE__) && defined(__MACH__)
+#   include <mach/mach.h>
 #   include <sys/sysctl.h>
 #endif
 
@@ -42,6 +43,13 @@ static int64_t server_host_ram_file_pages() {
 }
 #endif
 
+int64_t server_host_ram_room_mac(int guard, int level, int64_t ready) {
+    if (level >= (guard > 0 ? 2 : 4)) {
+        return 0;
+    }
+    return guard > 1 ? ready : -1;
+}
+
 int64_t server_host_ram_room() {
 #if defined(__APPLE__) && defined(__MACH__)
     int    level = 0; // 1 normal, 2 warning, 4 critical
@@ -49,7 +57,24 @@ int64_t server_host_ram_room() {
     if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &len, nullptr, 0) != 0) {
         return -1;
     }
-    return level >= 4 ? 0 : -1;
+    static const int guard = [] {
+        const char * env = getenv("LLAMA_SERVER_RAM_GUARD_MAC");
+        return env == nullptr ? 0 : atoi(env);
+    }();
+    int64_t ready = -1;
+    if (guard > 1) {
+        static const mach_port_t host = mach_host_self();
+        vm_statistics64_data_t vm = {};
+        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+        vm_size_t page = 0;
+        if (host_page_size(host, &page) == KERN_SUCCESS &&
+            host_statistics64(host, HOST_VM_INFO64, (host_info64_t) &vm, &count) == KERN_SUCCESS) {
+            // read ahead pages are free pages and file pages at the same time
+            const int64_t files = std::max<int64_t>(0, (int64_t) vm.external_page_count - (int64_t) vm.speculative_count);
+            ready = ((int64_t) vm.free_count + files + (int64_t) vm.purgeable_count)*(int64_t) page;
+        }
+    }
+    return server_host_ram_room_mac(guard, level, ready);
 #else
     const uint64_t avail = llama_moe_cache_available_memory();
     if (avail == 0) {
