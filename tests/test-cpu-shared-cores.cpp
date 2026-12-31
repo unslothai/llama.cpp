@@ -118,8 +118,9 @@ int main(int argc, char ** argv) {
     std::atomic<bool> stop{false};
     std::vector<std::thread> others;
     std::atomic<long> n_lost{0};
+    (void) n_lost; // Linux only
     for (unsigned i = 0; i < 2*std::max(1u, std::thread::hardware_concurrency()); i++) {
-        others.emplace_back([&stop, &n_lost] {
+        others.emplace_back([&] {
             while (!stop) {
             }
 #if defined(__linux__) && defined(RUSAGE_THREAD)

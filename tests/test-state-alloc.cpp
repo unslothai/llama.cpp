@@ -42,6 +42,7 @@ static void fill_and_check(size_t size, uint8_t v) {
 // does not ask for them, whatever memory is free, and its small pages are made before the copy. The same where one memory node has no free huge pages, however
 // many another one has ("node"), and where they are gone when the server goes on with a buffer ("gone"). An own process each, the choice is made once
 static int test_no_huge_pages(const std::string & mode) {
+    (void) mode; // Linux only
 #if defined(__linux__)
     const std::string node = "test-state-alloc-" + mode + "-buddyinfo.txt";
     const auto free_huge = [&](int n0, int n1) {
