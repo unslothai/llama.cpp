@@ -40,9 +40,6 @@ static __device__ __forceinline__ float fattn_vec_q_block(const char * row, cons
     return __half2float(h);
 }
 
-// read for the padding of a row list (row < 0)
-static __device__ __constant__ __align__(16) char fattn_vec_q_zero_row[512/32*sizeof(block_q8_0)] = {};
-
 // 1 + u/2^bits for the unsigned field of v that starts at bit pos
 template <int pos, int bits>
 static __device__ __forceinline__ float fattn_vec_q_unit(const unsigned v) {
@@ -221,7 +218,10 @@ static __global__ void flash_attn_ext_vec_q(
                 for (int r = 0; r < nC; ++r) {
                     if constexpr (use_rows) {
                         const int32_t i = list[tid - lK + c*nC + r];
-                        d[r] = fattn_vec_q_block<nw>(i < 0 ? fattn_vec_q_zero_row : K_tile + int64_t(i)*s11, lK, w[r]);
+                        d[r] = fattn_vec_q_block<nw>(K_tile + int64_t(max(i, 0))*s11, lK, w[r]);
+                        if (i < 0) {
+                            d[r] = 0.0f; // padding: with this scale the row adds zeros, a pointer to a zero row would make all loads generic
+                        }
                     } else {
                         d[r] = fattn_vec_q_block<nw>(row + int64_t(c*nC + r)*s11, lK, w[r]);
                     }
@@ -308,12 +308,14 @@ static __global__ void flash_attn_ext_vec_q(
         for (int k0 = 0; k0 < nV; ++k0) {
             const int k = WARP_SIZE*threadIdx.y + k0*nVr + threadIdx.x/nV;
             const char * blk = V_tile + int64_t(k)*s21;
+            bool is_padding = false;
             if constexpr (use_rows) {
                 const int32_t i = list[k];
-                blk = i < 0 ? fattn_vec_q_zero_row : V_tile + int64_t(i)*s21;
+                blk = V_tile + int64_t(max(i, 0))*s21;
+                is_padding = i < 0;
             }
             blk += ib*(2 + 4*nw);
-            const float  d   = __half2float(*(const half *) blk);
+            const float  d   = is_padding ? 0.0f : __half2float(*(const half *) blk);
             float x[nE];
 #pragma unroll
             for (int iE = 0; iE < nW; ++iE) {
