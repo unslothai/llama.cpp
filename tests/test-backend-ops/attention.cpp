@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -3012,6 +3014,18 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     for (const auto & [kv, nb] : std::vector<std::pair<int64_t, int64_t>>{{8192, 512}, {4096, 2048}, {4096, 9}, {4096, 8}, {16384, 3}}) {
         test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
             GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false));
+    }
+    // the same kernel with F16 and Q8_0 K/V, 4 (stays on the tile kernel), 8 and 16 query heads per K/V head, 9 = its first width,
+    // 75 = a partial tile; its value sum has blocks of 512 cells: none, one that ends with the cells, and several
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int kv : {256, 512, 544, 2048}) {
+            for (int nb : {9, 75, 512}) {
+                for (int gqa : {4, 8, 16}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                        type_KV, type_KV, {0, 2, 1, 3}, true, false));
+                }
+            }
+        }
     }
 
     // sparse mask with large batch size
