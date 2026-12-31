@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -54,6 +56,9 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
+
+// the number of tokens common_sampler_sample took as the argmax of the logits row instead of running the chain (greedy chains)
+uint64_t common_sampler_n_argmax(const struct common_sampler * gsmpl);
 
 // extended sampling implementation:
 //
