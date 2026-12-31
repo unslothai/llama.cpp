@@ -10,8 +10,8 @@ int main() {
         std::vector<std::string> regs;
         bool                     want;
     } cases[] = {
-        { nullptr, { "CUDA" },           true  },
-        { nullptr, { "CUDA", "CUDA" },   true  },
+        { nullptr, { "CUDA" },           false },
+        { nullptr, { "CUDA", "CUDA" },   false },
         { nullptr, { "Vulkan" },         false },
         { nullptr, { "MTL" },            false },
         { nullptr, { "ROCm" },           false },

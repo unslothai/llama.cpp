@@ -15,10 +15,6 @@ static inline bool llama_swa_rows_wanted(const char * env, const std::vector<std
     if (env != nullptr) {
         return std::strcmp(env, "0") != 0;
     }
-    for (const auto & reg : regs) {
-        if (reg != "CUDA") {
-            return false;
-        }
-    }
-    return !regs.empty();
+    (void) regs;
+    return false;
 }
