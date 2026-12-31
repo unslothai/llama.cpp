@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-slot-sched.h"
 
 #include "common.h"
 #include "file-lock.h"
 #include "hash/hash.h"
 #include "llama.h"
+#include "../../src/llama-ext.h" // staging API: llama_state_seq_set_data_cells
 #include "log.h"
 #include "server-host-ram.h"
 
@@ -1482,7 +1485,10 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
     return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, std::optional<std::vector<uint8_t>> * data_spec) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, std::optional<std::vector<uint8_t>> * data_spec, int32_t * need_cells) {
+    if (need_cells) {
+        *need_cells = 0;
+    }
     int lcp_best = 0;
     float f_keep_best = -1.0f;
     auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
@@ -1528,8 +1534,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             const auto & data = it_best->data.main;
 
             const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
+            uint32_t need = 0;
+            const size_t n = need_cells ? llama_state_seq_set_data_cells(ctx_tgt, data.data(), size, id_slot, need)
+                                        : llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
             if (n != size) {
+                // only when the cells for the whole saved prompt are missing, and all of it can be used
+                if (need_cells && lcp_best == it_best->prompt.n_tokens() && need == (uint32_t) lcp_best) {
+                    *need_cells = lcp_best;
+                }
                 SRV_ERR("failed to restore state with size %zu\n", size);
 
                 return false;

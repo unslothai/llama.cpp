@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // this is a staging header for new llama.cpp API
@@ -257,6 +259,10 @@ struct llama_test_moe_cache_borrow_info {
 };
 
 LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
+
+// llama_state_seq_set_data_ext with flags 0. need: the cells that the KV cache did not find, 0 on success or when the cause is another one
+LLAMA_API size_t llama_state_seq_set_data_cells(struct llama_context * ctx, const uint8_t * src, size_t size,
+                                               llama_seq_id id, uint32_t & need);
 
 // LLAMA_KV_LEND: the cells the KV holds while it cannot grow to the size of the context for want of device memory, 0 if nothing is wrong
 // llama_decode returns 1 (no memory slot) for the batches that do not fit in them

@@ -741,9 +741,9 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, int32_t * need_cells = nullptr) {
         std::optional<std::vector<uint8_t>> data_spec;
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, &data_spec);
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, &data_spec, need_cells);
         if (data_spec && server_cache_spec_state()) {
             // what the drafter still has is of the chat that was in this slot before
             if (data_spec->empty()) {
@@ -790,6 +790,9 @@ struct server_slot {
 
     // [TAG_PREEMPT] The prompt cache may hold a chat this request goes on with, but there was no room for it yet: it is loaded when the request starts.
     bool                 prompt_load_later = false;
+    // LLAMA_SERVER_CACHE_WAIT: until when this request waits for the task cache_wait_task, in us. 0 = not yet, -1 = has waited
+    int64_t              cache_wait_until  = 0;
+    int                  cache_wait_task   = -1;
 
     // [TAG_PREEMPT] What a swap park saved, checked on restore: the task it belongs to and the end of its positions.
     int32_t              preempt_task_id   = -1;
@@ -1222,6 +1225,8 @@ struct server_slot {
         wait_notified        = false;
         preempt_ckpt_restored = false;
         prompt_load_later    = false;
+        cache_wait_until     = 0;
+        cache_wait_task      = -1;
         preempt_rank         = -1;
         preempt_refused_n    = -1;
         preempt_task_id      = -1;
@@ -4406,7 +4411,9 @@ private:
             slot.t_wait_us = t_now;
         } else if (t_now - slot.t_wait_us >= t_min_us) {
             slot.wait_notified = true;
-            SLT_INF(slot, "%s", "prompt waits: the prompts of other slots fill the batch\n");
+            if (slot.cache_wait_until <= 0) {
+                SLT_INF(slot, "%s", "prompt waits: the prompts of other slots fill the batch\n");
+            }
             send_preempt_notice(slot, true);
         }
     }
@@ -7132,10 +7139,122 @@ private:
         slot.preempt_ckpt_restored = false;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+    // LLAMA_SERVER_CACHE_WAIT: a saved chat that fits into the KV cache alone, but not beside the one chat that writes, waits once for
+    // that chat. Without it the whole prompt is read again, and the other chat writes at the speed of the prompt's batches meanwhile.
+    // 0 (default) = off, 1 = on with the limits below, larger = wait at most that many ms.
+    static int64_t cache_wait_ms() {
+        static const int64_t ms = [] {
+            const char * v = getenv("LLAMA_SERVER_CACHE_WAIT");
+            return v ? std::max<int64_t>(0, atoll(v)) : 0;
+        }();
+        return ms;
+    }
+
+    // the only chat in flight, if it writes: not a prompt that is read, a parked chat, or one that may never end. Others that have not started do not count
+    const server_slot * cache_wait_writer() const {
+        const server_slot * writer = nullptr;
+        for (const auto & other : slots) {
+            if (!other.is_processing() || (other.state == SLOT_STATE_STARTED && other.prompt.n_tokens() == 0 && other.n_preempt == 0)) {
+                continue;
+            }
+            if (writer || other.state != SLOT_STATE_GENERATING || !other.task || other.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                    preempt_is_family(other) || other.preempt_passes || preempt_endless(other)) {
+                return nullptr;
+            }
+            writer = &other;
+        }
+        return writer;
+    }
+
+    // how long to wait at most, in us
+    int64_t cache_wait_limit(const server_slot & writer, int32_t need) const {
+        if (cache_wait_ms() > 1) {
+            return cache_wait_ms()*1000;
+        }
+
+        // the time to read the prefix again, only known once the server has read that many tokens
+        const auto & read = metrics.prompt;
+        if (read.count < (uint64_t) need) {
+            return 0;
+        }
+        const double t_read = (double) read.time/read.count*need;
+
+        // nobody knows when a reply ends, and a wait for nothing comes on top of the reading: a tenth of it at most
+        double res = std::min(15e6, 0.1*t_read);
+
+        // the token limit of the reply is the latest end: when it comes in less than half of that time, waiting is shorter in any case
+        if (writer.n_remaining() >= 0 && writer.stats.n_gen >= 8) {
+            const double t_end = 1.1*writer.n_remaining()*writer.stats.t_gen_us()/writer.stats.n_gen;
+            if (t_end < 0.5*t_read) {
+                res = std::max(res, t_end);
+            }
+        }
+        return (int64_t) res;
+    }
+
+    // the saved prefix of `need` tokens did not fit: wait for the chat that writes, if its cells are the reason. Once per request
+    void cache_wait_start(server_slot & slot, int32_t need) {
+        if (need <= 0 || slot.cache_wait_until != 0 || slot.n_preempt || slot.preempt_reprefill || slot.preempt_passes ||
+                slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->tokens.n_media() > 0 || preempt_is_family(slot) ||
+                slot.alora_invocation_start > 0 || slot.task->n_tokens_shared > 0 ||
+                slot.task->n_tokens() > kv_cells_now() || llama_kv_lend_stuck_cells(ctx_tgt)) {
+            return;
+        }
+
+        const auto * writer = cache_wait_writer();
+        std::string msg;
+        error_type type = ERROR_TYPE_SERVER;
+        if (!writer || slot_prompt_rejected(slot, msg, type)) {
+            return;
+        }
+
+        // the writer has all cells that are in use, and they are too many
+        int32_t owned = 0;
+        const llama_seq_id seq = writer->id;
+        const int32_t used = llama_memory_n_cells_used(preempt_kv_mem(), &seq, 1, &owned);
+        if (used <= n_ctx - need || owned != used) {
+            return;
+        }
+
+        const int64_t limit = cache_wait_limit(*writer, need);
+        if (limit <= 0) {
+            return;
+        }
+        slot.cache_wait_until = ggml_time_us() + limit;
+        slot.cache_wait_task  = writer->task->id;
+        SLT_INF(slot, "its saved chat of %d tokens does not fit beside task %d that writes: waits for it, at most %.1f s (LLAMA_SERVER_CACHE_WAIT)\n",
+                need, slot.cache_wait_task, limit/1e6);
+    }
+
+    // whether the slot still waits. The end is only decided here, before the restore is tried again, so that a batch in between does not start the prompt.
+    bool cache_wait_goes_on(server_slot & slot) {
+        if (slot.cache_wait_until <= 0) {
+            return false;
+        }
+        const auto * writer = cache_wait_writer();
+        const bool   writes = writer && writer->task->id == slot.cache_wait_task;
+        if (writes && ggml_time_us() < slot.cache_wait_until) {
+            notice_wait(slot);
+            return true;
+        }
+        slot.cache_wait_until = -1;
+        SLT_INF(slot, "%s\n", writes ? "the other chat still writes: no longer waits for it" : "the other chat has ended or another prompt has started: tries its saved chat again");
+        return false;
+    }
+    // SPDX-SnippetEnd
+
     // [TAG_PREEMPT] A request that starts now gets its saved chat back from the prompt cache, if there was no room for it at its launch. Else the whole
     // chat was read again: with three chats on two recurrent state rows that was nearly every turn.
     void preempt_load_waiting() {
         for (auto & slot : slots) {
+            if (cache_wait_goes_on(slot)) {
+                continue;
+            }
+
             if (!slot.prompt_load_later || slot.state != SLOT_STATE_STARTED || !slot.task || slot.prompt.n_tokens() > 0 || preempt_held(slot)) {
                 continue;
             }
@@ -7152,14 +7271,30 @@ private:
             while (is_better && !preempt_rs_free(slot) && try_clear_idle_slots()) {
             }
 
-            bool loaded = slot.prompt_load(*prompt_cache, slot.task->tokens, lora);
-            while (!loaded && try_clear_idle_slots()) {
-                loaded = slot.prompt_load(*prompt_cache, slot.task->tokens, lora);
+            // the chat it has waited for is saved now, and that copy must not push out the one it has waited with
+            if (slot.cache_wait_until != 0) {
+                int   lcp    = 0;
+                float f_keep = -1.0f;
+                const auto it = prompt_cache->find_better(slot.prompt, slot.task->tokens, lora, lcp, f_keep);
+                // the save of a chat removes the saved prompts that it starts with
+                const bool stays = it != prompt_cache->states.cend() && std::none_of(slots.begin(), slots.end(), [&](const server_slot & other) {
+                    return !other.is_processing() && other.prompt.tokens.get_common_prefix(it->prompt.tokens) == it->prompt.tokens.size();
+                });
+                prompt_cache->keep = stays ? &*it : nullptr;
             }
+
+            int32_t   need   = 0; // the cells that were missing
+            int32_t * p_need = cache_wait_ms() > 0 ? &need : nullptr;
+            bool loaded = slot.prompt_load(*prompt_cache, slot.task->tokens, lora, p_need);
+            while (!loaded && try_clear_idle_slots()) {
+                loaded = slot.prompt_load(*prompt_cache, slot.task->tokens, lora, p_need);
+            }
+            prompt_cache->keep = nullptr;
 
             // no room yet: it starts without, or is parked before its first token and tries again when it comes back
             if (!loaded) {
                 slot.prompt_clear();
+                cache_wait_start(slot, need);
                 continue;
             }
 
@@ -7510,7 +7645,7 @@ private:
 
     // [TAG_PREEMPT] A never-resident prompt waits while the head's reservation stands. Re-prefills, resumed prompts, and empty or rejected prompts go on.
     bool preempt_held(const server_slot & slot) const {
-        if (preempt_concurrency_held(slot)) {
+        if (slot.cache_wait_until > 0 || preempt_concurrency_held(slot)) {
             return true;
         }
 
@@ -7560,7 +7695,7 @@ private:
     }
 
     void preempt_log_held(server_slot & slot) {
-        if (slot.preempt_hold_logged) {
+        if (slot.cache_wait_until > 0 || slot.preempt_hold_logged) {
             return;
         }
 
