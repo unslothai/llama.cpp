@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 find_package(Threads REQUIRED)
 
 llama_add_compile_flags()
@@ -448,6 +450,10 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
+
+if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-dflash2-conv-fuse calls the CPU backend directly: not buildable with dynamic loading
+    llama_build_and_test(test-dflash2-conv-fuse.cpp  LABEL "model behavior"  LINK ggml)
+endif() # test-dflash2-conv-fuse
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
