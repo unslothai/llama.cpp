@@ -184,7 +184,7 @@ int main(int argc, char ** argv) {
     check("dist", chain_of(base), common_sampler_draw_has_history(base));
 
     int n_types = 0;
-    for (int t = 1; t < 256; ++t) {
+    for (int t = 1; t < 16; ++t) { // the enum has no more bits, another value is undefined
         const auto        type = (common_sampler_type) t;
         const std::string name = common_sampler_type_to_str(type);
         if (name.empty()) {
