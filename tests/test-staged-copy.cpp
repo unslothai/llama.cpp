@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Tensor data to the first GPU and back with sizes, offsets and strides around the pieces of GGML_HIP_STAGED_COPY=1 (state saved and restored), from two threads at once. Every byte must
-// come back, and no byte beside the target may change. Runs on every GPU backend. GGML_CUDA_STAGED_COPY=1 does the same for saved chats on NVIDIA cards (Linux).
+// Tensor data to the first GPU and back, from two threads at once: every byte must come back, and no byte beside the target may change.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
