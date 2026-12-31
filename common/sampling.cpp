@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "sampling.h"
 
 #include "common.h"
@@ -555,6 +557,21 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
+}
+
+bool common_sampler_copy_keep_rng(const common_sampler * src, common_sampler * dst) {
+    if (!src || !dst || src == dst) {
+        return false;
+    }
+
+    const std::mt19937 rng = dst->rng;
+    const bool moved = rng != src->rng;
+
+    common_sampler_copy(src, dst);
+
+    dst->rng = rng;
+
+    return moved;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {

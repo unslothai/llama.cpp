@@ -786,6 +786,14 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     backend_ctx->driver_version = driver_version.data();
 
     backend_ctx->adreno_cl_compiler_version = get_adreno_cl_compiler_version(driver_version.data());
+    // Newer Adreno 850 drivers report the compiler as a changelist ("build: 900.0
+    // Compiler 7327125/3") rather than "E17.51.xx", which leaves the version unparsed and
+    // every E17 workaround off. It is the same compiler family, so treat an unparsed 850
+    // as E17.
+    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO && backend_ctx->adreno_cl_compiler_version.major < 0 &&
+        strstr(backend_ctx->device_name.c_str(), "850")) {
+        backend_ctx->adreno_cl_compiler_version = { ADRENO_CL_COMPILER_TYPE::E17, -1, -1, -1 };
+    }
     backend_ctx->has_vector_subgroup_broadcast =
         (backend_ctx->adreno_cl_compiler_version.type == E031 && backend_ctx->adreno_cl_compiler_version.major >= 47) ||
         (backend_ctx->adreno_cl_compiler_version.type == DX   && backend_ctx->adreno_cl_compiler_version.major >= 17) ||
@@ -972,6 +980,12 @@ static ggml_backend_opencl_context * ggml_cl_init(ggml_backend_dev_t dev) {
     }
     if (const char * env = getenv("GGML_OPENCL_FUSE_RMS_ADD")) {
         backend_ctx->fuse_rms_add = atoi(env) != 0;
+    }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_CACHE")) {
+        backend_ctx->fuse_gdn_cache = atoi(env) != 0;
+    }
+    if (const char * env = getenv("GGML_OPENCL_FUSE_GDN_STATE")) {
+        backend_ctx->fuse_gdn_state = atoi(env) != 0;
     }
     if (const char * env = getenv("GGML_OPENCL_F16_MROW")) {
         backend_ctx->f16_mrow = atoi(env) != 0;
@@ -1519,6 +1533,13 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
 
     ggml_cl_pin_self pin;
 
+    // nodes folded into a later node's dispatch: the get_rows that gathers a
+    // gated_delta_net input state runs before the gdn, so it is marked up front
+    std::vector<char> skip_node(cgraph->n_nodes, 0);
+    if (!backend_ctx->disable_fusion && backend_ctx->fuse_gdn_state) {
+        ggml_opencl_mark_gdn_state_fusions(backend_ctx, cgraph, skip_node);
+    }
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
 
@@ -1532,6 +1553,10 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
         }
 
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+
+        if (skip_node[i]) {
             continue;
         }
 
@@ -1590,6 +1615,18 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             }
         }
 
+        // add + rms_norm + mul(weight): the residual add before every pre-norm. Opt out with
+        // GGML_OPENCL_FUSE_ADD_RMS=0.
+        static const bool fuse_add_rms = []{
+            const char * e = std::getenv("GGML_OPENCL_FUSE_ADD_RMS");
+            return !(e && e[0] == '0');
+        }();
+        if (fuse_add_rms && !backend_ctx->disable_fusion && ggml_opencl_can_fuse_add_rms_norm(backend_ctx, cgraph, i)) {
+            ggml_opencl_op_add_rms_norm_mul_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+            i += 2;
+            continue;
+        }
+
         // Fuse rms_norm + mul(weight) + add(residual). Checked before the
         // rms_norm+mul fuse so the 3-op pattern wins over its 2-op prefix.
         // Default on, opt-out GGML_OPENCL_FUSE_RMS_ADD=0.
@@ -1619,6 +1656,29 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             continue;
         }
 #endif
+        // gated_delta_net + the cpy that scatters its state snapshots into the recurrent cache:
+        // the kernel writes them there itself and the cpy is skipped. Input side: the kernel
+        // reads the state from the cache and the get_rows marked above is skipped.
+        if (!backend_ctx->disable_fusion && node->op == GGML_OP_GATED_DELTA_NET &&
+            (backend_ctx->fuse_gdn_cache || backend_ctx->fuse_gdn_state)) {
+            ggml_opencl_gdn_fused fused;
+            const int skip = backend_ctx->fuse_gdn_cache ? ggml_opencl_try_gdn_cache_fusion(backend_ctx, cgraph, i, fused) : 0;
+            bool state_fused = false;
+            if (backend_ctx->fuse_gdn_state) {
+                const int gr_idx = ggml_opencl_try_gdn_state_fusion(backend_ctx, cgraph, i, fused);
+                state_fused = gr_idx >= 0 && skip_node[gr_idx];
+            }
+            if (!state_fused) {
+                fused.state_rows       = nullptr;
+                fused.state_ids        = nullptr;
+                fused.state_row_stride = 0;
+            }
+            if (skip > 0 || state_fused) {
+                ggml_cl_gated_delta_net_recurrent(backend, node, &fused, 0, nullptr, 0);
+                i += skip;
+                continue;
+            }
+        }
 
         bool ok = ggml_cl_compute_forward(backend, node);
         if (!ok) {
