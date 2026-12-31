@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include <cstdint>
@@ -83,6 +85,9 @@ struct llama_mlock {
 
     void init(void * ptr);
     void grow_to(size_t target_size);
+
+    // true if the whole range is locked
+    bool covers(const void * ptr, size_t len) const;
 
     // memory a lock can still take in bytes, 0 if unknown (see llama-mlock-budget.h)
     static uint64_t available_memory();

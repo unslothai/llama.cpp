@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-ingraph.h"
 #include "llama-moe-prompt-cpu.h"
@@ -3527,8 +3529,10 @@ struct llama_moe_cache::impl {
 
             // when the unpinned mmap'd experts do not fit in the remaining page cache, read them with direct I/O
             // close to the limit the page cache still serves most of the misses after the first batches, so mmap stays faster in decode
+            // the experts that --mlock holds in RAM are no longer part of the available memory, but they never have to be read again
             // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
             size_t mapped = 0;
+            size_t locked = 0;
             for (const layer & l : layers) {
                 for (const ggml_tensor * t : l.experts) {
                     if (pins.has(t) || !ggml_backend_buffer_is_host(t->buffer)) {
@@ -3538,6 +3542,7 @@ struct llama_moe_cache::impl {
                     for (const auto & m : mappings) {
                         if (data >= (const uint8_t *) m.addr && data + ggml_nbytes(t) <= (const uint8_t *) m.addr + m.size) {
                             mapped += ggml_nbytes(t);
+                            locked += model.is_mlocked(t) ? ggml_nbytes(t) : 0;
                             break;
                         }
                     }
@@ -3553,12 +3558,12 @@ struct llama_moe_cache::impl {
                     const size_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
                     mem_avail = mem_after > deferred ? mem_after - deferred : 0;
                 }
-                bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
+                bool direct_io = mem_after > 0 && (double) (mapped - locked) > 1.2*(double) mem_avail;
                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
                     direct_io = atoi(env_direct_io) != 0;
                 }
-                LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
-                    mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
+                LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts (%.2f GiB locked), %.2f GiB of memory available, direct I/O %s%s\n", __func__,
+                    mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", locked/1024.0/1024.0/1024.0, mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
                     env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
                 if (direct_io) {
                     std::vector<ggml_backend_t> cache_backends;

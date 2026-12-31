@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -1073,6 +1075,9 @@ struct llama_model {
         size_t       size;
     };
     std::vector<mapping> get_mappings() const;
+
+    // true if --mlock holds the data of this memory mapped tensor in RAM
+    bool is_mlocked(const ggml_tensor * t) const;
 
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;

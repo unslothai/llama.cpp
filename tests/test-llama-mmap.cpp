@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "testing.h"
 
 #include "../src/llama-mmap.h"
@@ -218,6 +220,30 @@ static void check_mmap(testing & t, const std::filesystem::path & path) {
     }
 }
 
+static void check_mlock_covers(testing & t, const std::filesystem::path & path) {
+    if (!llama_mlock::SUPPORTED) {
+        return;
+    }
+    llama_file file(path.string().c_str(), "rb");
+    llama_mmap mapping(&file, 0, false);
+    const auto * data = static_cast<const uint8_t *>(mapping.addr());
+
+    llama_mlock lock;
+    t.assert_true("nothing is locked before init", !lock.covers(data, 1));
+    lock.init(mapping.addr());
+    t.assert_true("nothing is locked before grow_to", !lock.covers(data, 1));
+    // below the usual RLIMIT_MEMLOCK of 64 KiB; the lock can still be refused, then nothing is covered
+    lock.grow_to(16*1024);
+    if (!lock.covers(data, 16*1024)) {
+        t.assert_true("a refused lock covers nothing", !lock.covers(data, 1));
+        return;
+    }
+    t.assert_true("a range inside",         lock.covers(data + 4096, 4096));
+    t.assert_true("a range over the end",  !lock.covers(data + 1024*1024 - 1, 2));
+    t.assert_true("a range that crosses",  !lock.covers(data, 1024*1024));
+    t.assert_true("a range before",        !lock.covers(data - 1, 1));
+}
+
 int main() {
     testing t;
     temporary_file test_file;
@@ -228,5 +254,6 @@ int main() {
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
+    t.test("llama_mlock.covers", [&] (testing & t) { check_mlock_covers(t, test_file.path); });
     return t.summary();
 }

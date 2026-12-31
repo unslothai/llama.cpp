@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -3588,6 +3590,15 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
         res.push_back({ pimpl->mapping_paths[i], pimpl->mappings[i]->addr(), pimpl->mappings[i]->size() });
     }
     return res;
+}
+
+bool llama_model::is_mlocked(const ggml_tensor * t) const {
+    for (const auto & lock : pimpl->mlock_mmaps) {
+        if (lock->covers(t->data, ggml_nbytes(t))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool llama_model::no_alloc() const {
