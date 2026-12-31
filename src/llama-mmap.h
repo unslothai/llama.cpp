@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include <cstdint>
@@ -57,6 +59,17 @@ struct llama_mmap {
     void * addr() const;
 
     void unmap_fragment(size_t first, size_t last);
+
+    // fault in the pages of these ranges now, like MAP_POPULATE does for the whole file (Linux 5.14+, else a no-op)
+    // returns the number of bytes populated
+    size_t populate(const ranges & rs);
+
+    // the ranges widened to whole pages, clamped to [0, limit), sorted and merged
+    static ranges page_runs(ranges rs, size_t limit, size_t page_size);
+
+    // budget lowered to what the memory limits of this process's cgroup and its ancestors leave (Linux, else unchanged)
+    static size_t cgroup_budget(size_t budget, const char * self = "/proc/self/cgroup", const char * root = "/sys/fs/cgroup",
+            const char * mountinfo = "/proc/self/mountinfo");
 
     static const bool SUPPORTED;
 
