@@ -191,3 +191,39 @@ template <> struct moe_unit<GGML_TYPE_Q8_0> {
         }
     }
 };
+
+// 4 codes of E2M1 (bytes) -> 4 fp16 values: twice the value of the code times s. The high byte of the fp16 number comes from a table, the low one is 0
+static __device__ __forceinline__ void moe_fp4(const uint32_t codes, const moe_h2 s, uint32_t & lo, uint32_t & hi) {
+    const uint32_t h = __builtin_amdgcn_perm(0x4A484644u, 0x42403C00u, codes & 0x07070707u) | ((codes & 0x08080808u) << 4);
+    lo = __builtin_bit_cast(uint32_t, __builtin_bit_cast(moe_h2, (uint32_t) __builtin_amdgcn_perm(0u, h, 0x010C000Cu))*s);
+    hi = __builtin_bit_cast(uint32_t, __builtin_bit_cast(moe_h2, (uint32_t) __builtin_amdgcn_perm(0u, h, 0x030C020Cu))*s);
+}
+
+// the scales reach 224 and the codes 12: staged times MOE_FFN_WSCALE_FP4 to stay below 65504
+#define MOE_FFN_WSCALE_FP4 16.0f
+
+template <> struct moe_unit<GGML_TYPE_NVFP4> {
+    uint32_t c[4];
+    uint32_t d;
+    __device__ __forceinline__ void load(const uint8_t * row, const int b) {
+        const uint32_t * bl = (const uint32_t *) (row + size_t(b >> 1)*36);
+        d = bl[0] >> (16*(b & 1));
+        memcpy(c, bl + 1 + 4*(b & 1), 16);
+    }
+    static __device__ __forceinline__ float scale(const uint32_t x) { // half of the unsigned E4M3 number
+        const float v = (x >> 3) ? __builtin_bit_cast(float, (x + (119u << 3)) << 20) : (float) x*(1.0f/1024.0f);
+        return x == 0x7Fu ? 0.0f : v;
+    }
+    __device__ __forceinline__ void decode(const int, uint32_t (&o)[16]) const {
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const float fs = scale((d >> (8*q)) & 0xFFu)*MOE_FFN_WSCALE_FP4;
+            const moe_h2 s = { (_Float16) fs, (_Float16) fs };
+#pragma unroll
+            for (int i = 0; i < 2; ++i) { // values 0 to 7 of 16 in the low halves of the bytes, 8 to 15 in the high ones
+                moe_fp4( c[2*q + i]       & 0x0F0F0F0Fu, s, o[8*q + 2*i],     o[8*q + 2*i + 1]);
+                moe_fp4((c[2*q + i] >> 4) & 0x0F0F0F0Fu, s, o[8*q + 2*i + 4], o[8*q + 2*i + 5]);
+            }
+        }
+    }
+};

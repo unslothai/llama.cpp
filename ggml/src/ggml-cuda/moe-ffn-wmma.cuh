@@ -33,14 +33,21 @@
 #define MOE_FFN_BN 128 // token rows per block
 #define MOE_FFN_NTHREADS 256
 
+// the block of Inkling 2 (GGML_HIP_MOE_FFN_SITU): the activation is (s1*tanh(s0*gate + b0) + b1)*sigmoid(gate)*(s3*tanh(s2*up + b2) + b3)
+struct moe_ffn_situ {
+    const float * w_scale; // one factor per expert or null
+    float s[4], b[4];
+};
+
 // One block: up to 128 token rows of one expert x 128 weight rows.
 // GU: gate and up at once, 64 output columns, out[row][64*blockIdx.x + c] = silu(gate)*up; else down, 128 output columns.
+// SITU: one moe_ffn_situ or nothing. Without it the kernel has no argument and no instruction more (the registers of these kernels are few).
 // act: fp16 [K] rows, read through rows_in (GU) or in the compact order of the tiles (down); out: fp16 [M] rows in the compact order.
-template <ggml_type T, bool GU>
+template <ggml_type T, bool GU, typename... SITU>
 static __global__ void __launch_bounds__(MOE_FFN_NTHREADS, 2) moe_ffn_wmma_kernel(
         const uint8_t * __restrict__ w0, const uint8_t * __restrict__ w1, const int64_t expert_bytes, const int64_t row_bytes,
         const ggml_cuda_mm_id_tile_spec * __restrict__ tiles, const int32_t * __restrict__ rows_in,
-        const _Float16 * __restrict__ act, _Float16 * __restrict__ out, const int K, const int M) {
+        const _Float16 * __restrict__ act, _Float16 * __restrict__ out, const int K, const int M, const SITU... situ) {
 #ifdef MOE_FFN_WMMA_DEVICE
     __shared__ __align__(16) _Float16 wt[MOE_FFN_BM][64];
     __shared__ __align__(16) _Float16 bt[MOE_FFN_BN][32];
@@ -139,6 +146,11 @@ static __global__ void __launch_bounds__(MOE_FFN_NTHREADS, 2) moe_ffn_wmma_kerne
         }
     }
 
+    float f_out = 1.0f/(T == GGML_TYPE_NVFP4 ? MOE_FFN_WSCALE_FP4 : MOE_FFN_WSCALE);
+    if constexpr (sizeof...(SITU) > 0) {
+        const float * w_scale = (situ, ...).w_scale;
+        f_out *= w_scale ? w_scale[tile.expert] : 1.0f;
+    }
     // acc[i][j][v]: weight row 32*wm + 16*i + 8*hi + v, token row 64*wn + 16*j + l16
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -148,13 +160,19 @@ static __global__ void __launch_bounds__(MOE_FFN_NTHREADS, 2) moe_ffn_wmma_kerne
             if (j >= n_nt || t >= nrows) {
                 continue;
             }
-            const moe_f8 a = acc[i][j] * (1.0f/MOE_FFN_WSCALE);
+            const moe_f8 a = acc[i][j] * f_out;
             _Float16 * o = out + int64_t(tile.col_low + t)*M;
             if constexpr (GU) {
                 float v[4];
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
-                    v[c] = moe_clamp16(a[2*c]/(1.0f + expf(-a[2*c]))*a[2*c + 1]);
+                    if constexpr (sizeof...(SITU) > 0) {
+                        const moe_ffn_situ & p = (situ, ...);
+                        const float g = (p.s[1]*tanhf(p.s[0]*a[2*c] + p.b[0]) + p.b[1])/(1.0f + expf(-a[2*c]));
+                        v[c] = moe_clamp16(g*(p.s[3]*tanhf(p.s[2]*a[2*c + 1] + p.b[2]) + p.b[3]));
+                    } else {
+                        v[c] = moe_clamp16(a[2*c]/(1.0f + expf(-a[2*c]))*a[2*c + 1]);
+                    }
                 }
                 *(uint2 *) (o + 64*fb + 16*wm + 8*i + 4*hi) = make_uint2(moe_pack(v[0], v[1]), moe_pack(v[2], v[3]));
             } else {
@@ -166,6 +184,7 @@ static __global__ void __launch_bounds__(MOE_FFN_NTHREADS, 2) moe_ffn_wmma_kerne
     }
 #else
     (void) w0; (void) w1; (void) expert_bytes; (void) row_bytes; (void) tiles; (void) rows_in; (void) act; (void) out; (void) K; (void) M;
+    ((void) situ, ...);
 #endif // MOE_FFN_WMMA_DEVICE
 }
 
