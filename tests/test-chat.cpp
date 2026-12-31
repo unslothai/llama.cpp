@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 //  Tests chat handling, including grammar genration and parsing for tool calling, for various templates.
 //
 //  Also acts as a CLI to generate a Markdown summary of the formats of Jinja templates,
@@ -6823,6 +6825,46 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect_reasoning("Thinking.")
             .expect_content("Working on it.Hello!")
+            .run();
+    }
+
+    // Reflection Beam (Harmony with XML tool calls)
+    {
+        auto tst = peg_tester("models/templates/reflection-Beam-1.0-501B-A23B.jinja", detailed_debug);
+
+        tst.test("<|channel|>analysis<|message|>I'm\nthinking<|end|><|start|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        tst.test("<|channel|>analysis<|message|>I'm\nthinking<|constrain|><|start|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        // empty analysis closed with <|constrain|><|constrain|> instead of <|end|><|start|>
+        tst.test("<|channel|>analysis<|message|><|constrain|><|constrain|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("Hello, world!\nWhat's up?")
+            .run();
+
+        tst.test("<|channel|>analysis<|message|>I'm\nthinking<|constrain|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        // a stray <|constrain|> at the start of the analysis stays reasoning
+        tst.test("<|channel|>analysis<|message|><|constrain|>I'm\nthinking<|end|><|start|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("<|constrain|>I'm\nthinking")
+            .expect_content("Hello, world!\nWhat's up?")
+            .run();
+
+        // partial analysis ending in <|constrain|> is still reasoning while streaming
+        tst.test("<|channel|>analysis<|message|>I'm\nthinking<|constrain|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .is_partial(true)
+            .expect_reasoning("I'm\nthinking")
             .run();
     }
 
