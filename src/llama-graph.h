@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // at most this many output rows per decode keep their logits on the device, see llama_set_logits_topk()
@@ -1082,6 +1084,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.mtp_chain != other.cparams.mtp_chain) {
+            return false;
+        }
+
         if (cparams.draft_head_full != other.cparams.draft_head_full) {
             return false;
         }
@@ -1178,6 +1184,11 @@ public:
     std::vector<ggml_tensor *> t_candidates;
 
     std::vector<ggml_tensor *> t_sampling_all;
+
+    // llama_mtp_chain: per stage the chosen token, the candidates and their logits
+    std::vector<ggml_tensor *> t_chain_id;
+    std::vector<ggml_tensor *> t_chain_cand;
+    std::vector<ggml_tensor *> t_chain_logits;
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
@@ -1340,6 +1351,11 @@ struct llm_graph_context {
 
     // MTP draft logits from the restricted draft head (llama_model::get_draft_head), nullptr if it does not apply
     ggml_tensor * build_draft_head(
+              ggml_tensor * w,
+              ggml_tensor * cur) const;
+
+    // the logits of the subset alone, [n_sub, n_outputs] in d2t order. For llama_mtp_chain, which checked that the head applies
+    ggml_tensor * build_draft_head_rows(
               ggml_tensor * w,
               ggml_tensor * cur) const;
 

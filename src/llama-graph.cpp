@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-graph.h"
 
 #include "llama-lookahead.h"
@@ -2098,6 +2100,9 @@ void llm_graph_result::reset() {
     t_sampled_logits.clear();
     t_candidates.clear();
     t_sampling_all.clear();
+    t_chain_id.clear();
+    t_chain_cand.clear();
+    t_chain_logits.clear();
     t_moe_ids.clear();
 
     params = {};
@@ -2436,6 +2441,32 @@ ggml_tensor * llm_graph_context::build_draft_head(
             ggml_reshape_3d(ctx0, res,    1,     n_sub, n_outputs),
             ggml_reshape_3d(ctx0, dh->d2t, n_sub, 1,     1));
     return ggml_reshape_2d(ctx0, full, n_vocab, n_outputs);
+}
+
+ggml_tensor * llm_graph_context::build_draft_head_rows(
+          ggml_tensor * w,
+          ggml_tensor * cur) const {
+    const auto * dh = model.get_draft_head(w, cparams.n_ubatch);
+    GGML_ASSERT(dh != nullptr && dh->extra_w == nullptr);
+
+    ggml_tensor * w_s = get_weight_scale(w);
+    ggml_tensor * res = nullptr;
+    const auto mul = [&](ggml_tensor * rows) {
+        ggml_tensor * part = ggml_mul_mat_ext(ctx0, rows, cur, w_s, get_input_scale(w));
+        if (w->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(part, GGML_PREC_BF16);
+        }
+        prec_policy.apply(part, w);
+        res = res == nullptr ? part : ggml_concat(ctx0, res, part, 0);
+    };
+    if (dh->runs.empty()) {
+        mul(dh->w);
+    }
+    for (const auto & [first, n_rows] : dh->runs) {
+        mul(ggml_view_2d(ctx0, w, w->ne[0], n_rows, w->nb[1], (size_t) first * w->nb[1]));
+    }
+    cb(res, "draft_head_logits", -1);
+    return res;
 }
 
 // each output row is the dot product of one weight row with cur, so the rows of a contiguous range read in place give the

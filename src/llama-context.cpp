@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-kv-cache-hot.h"
 #include "llama-logits-bsum.h"
@@ -3204,6 +3206,121 @@ void llama_context::set_draft_head_full(llama_seq_id seq_id, bool value) {
     draft_head_full_seq[seq_id] = value;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+bool llama_context::mtp_chain_begin(int32_t n, const float * noise) {
+    const auto & hparams = model.hparams;
+    const int il = (int) hparams.n_layer();
+
+    // what the graph of the chain supports, see llama_model_qwen4exp::graph_mtp::build_chain
+    if (n < 2 || n > llama_mtp_chain::n_max || (uint32_t) n > cparams.n_ubatch || cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ||
+            model.arch != LLM_ARCH_QWEN4EXP || hparams.n_layer_nextn != 1 || hparams.indexer_kpool == 0 || hparams.dsv4_compress_ratios[il] == 0 ||
+            moe_cache || !loras->empty() || cparams.training || cparams.embeddings || cparams.embeddings_nextn_dev || !cparams.embeddings_nextn_masked ||
+            cparams.cb_eval != nullptr || !cparams.flash_attn || !cparams.causal_attn || sched_params_cur.parallel ||
+            (!cparams.kv_unified && cparams.n_seq_max > 1) || !cparams.kv_offload_dir.empty()) {
+        return false;
+    }
+
+    if (!mtp_chain_tried) {
+        mtp_chain_tried = true;
+
+        ggml_tensor * tok = model.tok_embd ? model.tok_embd : cparams.tok_embd_tgt;
+        ggml_tensor * out = model.output   ? model.output   : cparams.output_tgt;
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        if (!tok || !out || !tok->buffer || !dev) {
+            return false;
+        }
+
+        auto chain = std::make_unique<llama_mtp_chain>();
+        const auto * dh = model.get_draft_head(out, cparams.n_ubatch);
+        const bool sub = dh != nullptr && dh->extra_w == nullptr && loras->empty();
+
+        ggml_init_params ip = { /*.mem_size =*/ 2*ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
+        chain->ctx.reset(ggml_init(ip));
+
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        const bool on_cpu = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+        const bool host   = ggml_backend_buffer_is_host(tok->buffer);
+        if (on_cpu ? host : ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tok->buffer)) == dev) {
+            chain->tok_embd = tok;
+        } else if (host && props.caps.buffer_from_host_ptr) {
+            // the same memory, without a copy
+            ggml_backend_buffer_ptr buf(ggml_backend_dev_buffer_from_host_ptr(dev, tok->data, ggml_nbytes(tok), ggml_nbytes(tok)));
+            if (buf) {
+                ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                ggml_tensor * t = ggml_new_tensor(chain->ctx.get(), tok->type, GGML_MAX_DIMS, tok->ne);
+                ggml_set_name(t, "mtp_chain.token_embd");
+                if (ggml_backend_tensor_alloc(buf.get(), t, tok->data) == GGML_STATUS_SUCCESS) {
+                    chain->tok_embd = t;
+                    chain->bufs.push_back(std::move(buf));
+                }
+            }
+        }
+        if (!chain->tok_embd) {
+            LLAMA_LOG_WARN("%s: the drafter's device cannot read the token embedding, each draft is a graph of its own\n", __func__);
+            return false;
+        }
+        if (sub) {
+            const int64_t n_sub = ggml_nelements(dh->d2t);
+            std::vector<int64_t> d2t(n_sub);
+            ggml_backend_tensor_get(dh->d2t, d2t.data(), 0, n_sub*sizeof(int64_t));
+            const std::vector<int32_t> ids(d2t.begin(), d2t.end());
+
+            ggml_tensor * t = ggml_new_tensor_1d(chain->ctx.get(), GGML_TYPE_I32, n_sub);
+            ggml_set_name(t, "mtp_chain.ids");
+            auto * buft = ggml_backend_dev_buffer_type(dev);
+            ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, t)));
+            if (!buf || ggml_backend_tensor_alloc(buf.get(), t, ggml_backend_buffer_get_base(buf.get())) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_tensor_set(t, ids.data(), 0, n_sub*sizeof(int32_t));
+            chain->ids = t;
+            chain->bufs.push_back(std::move(buf));
+        }
+        mtp_chain = std::move(chain);
+        LLAMA_LOG_INFO("%s: all drafts of a step run in one graph (token embedding %s, %" PRId64 " of %d output rows)\n", __func__,
+                mtp_chain->tok_embd == tok ? "in place" : "mapped", mtp_chain->ids ? ggml_nelements(mtp_chain->ids) : (int64_t) model.vocab.n_tokens(), (int) model.vocab.n_tokens());
+    }
+    if (!mtp_chain) {
+        return false;
+    }
+
+    mtp_chain->n   = n;
+    mtp_chain->res = nullptr;
+    mtp_chain->noise.clear();
+    if (noise) {
+        mtp_chain->noise.assign(noise, noise + (size_t) n*llama_mtp_chain::n_cand);
+    }
+    cparams.mtp_chain = mtp_chain.get();
+    return true;
+}
+
+int32_t llama_context::mtp_chain_end(llama_token * ids, llama_token * cand, float * logits) {
+    if (cparams.mtp_chain == nullptr) {
+        return 0;
+    }
+    cparams.mtp_chain = nullptr;
+
+    const auto * res = mtp_chain->res;
+    mtp_chain->res = nullptr;
+    const int32_t n = mtp_chain->n;
+    if (res == nullptr || (int32_t) res->t_chain_id.size() != n) {
+        return 0;
+    }
+    ggml_backend_sched_synchronize(sched.get());
+    for (int32_t i = 0; i < n; ++i) {
+        ggml_backend_tensor_get(res->t_chain_id    [i], ids    + i,                                      0, sizeof(int32_t));
+        ggml_backend_tensor_get(res->t_chain_cand  [i], cand   + (size_t) i*llama_mtp_chain::n_cand,     0, llama_mtp_chain::n_cand*sizeof(int32_t));
+        ggml_backend_tensor_get(res->t_chain_logits[i], logits + (size_t) i*llama_mtp_chain::n_cand,     0, llama_mtp_chain::n_cand*sizeof(float));
+    }
+    return n;
+}
+// SPDX-SnippetEnd
+
 bool llama_context::set_embeddings_nextn_dev(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -4514,7 +4631,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                 seq_output_count[seq_id]++;
                 auto sampler = sampling.samplers.find(seq_id);
-                if (sampler != sampling.samplers.end() && sampling.parked.count(seq_id) == 0 &&
+                if (sampler != sampling.samplers.end() && sampling.parked.count(seq_id) == 0 && !cparams.mtp_chain &&
                         seq_output_count[seq_id] > (int32_t) cparams.n_outputs_max_per_seq) {
                     LLAMA_LOG_ERROR("%s: backend sampling supports at most %u outputs per sequence "
                             "(seq_id %d had %d)\n", __func__, cparams.n_outputs_max_per_seq,
@@ -4919,6 +5036,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        if (cparams.mtp_chain) {
+            mtp_chain->res = res;
+        }
 
         if (moe_cache) {
             moe_cache_seed_end(ubatch, res ? n_outputs : -1);
@@ -7374,7 +7495,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, bool sampled_ids, bool
     const auto n_embd_out   = hparams.n_embd_out();
     const auto n_embd_nextn = hparams.n_embd_nextn();
 
-    bool has_logits     = !sampled_ids && (!cparams.embeddings || graph_has_logits);
+    const bool chain    = cparams.mtp_chain != nullptr; // its results stay in the graph, see mtp_chain_end
+    bool has_logits     = !chain && !sampled_ids && (!cparams.embeddings || graph_has_logits);
     bool has_embd       = cparams.embeddings;
     bool has_embd_nextn = cparams.embeddings_nextn;
 
@@ -7405,7 +7527,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, bool sampled_ids, bool
     }
 
     // Allocate backend sampling output buffers if there are backend samplers configured.
-    const bool has_sampling = !sampling.samplers.empty();
+    const bool has_sampling = !sampling.samplers.empty() && !chain;
     const bool sampling_lazy = has_sampling && llama_output_lazy();
     if (sampling_lazy) {
         backend_float_count = sampled_probs ? n_vocab * n_outputs_max : 0;
@@ -7558,7 +7680,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, bool sampled_ids, bool
 
     this->n_outputs = 0;
 
-    GGML_ASSERT(n_outputs_max <= cparams.n_outputs_max);
+    GGML_ASSERT(n_outputs_max <= cparams.n_outputs_max || chain);
 
     return n_outputs_max;
 }
@@ -12279,6 +12401,22 @@ bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
 
 void llama_set_draft_head_full(llama_context * ctx, llama_seq_id seq_id, bool value) {
     ctx->set_draft_head_full(seq_id, value);
+}
+
+bool llama_mtp_chain_begin(llama_context * ctx, int32_t n, const float * noise) {
+    return ctx->mtp_chain_begin(n, noise);
+}
+
+int32_t llama_mtp_chain_end(llama_context * ctx, llama_token * ids, llama_token * cand, float * logits) {
+    return ctx->mtp_chain_end(ids, cand, logits);
+}
+
+int32_t llama_mtp_chain_n_cand() {
+    return llama_mtp_chain::n_cand;
+}
+
+int32_t llama_mtp_chain_n_max() {
+    return llama_mtp_chain::n_max;
 }
 
 bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, float * out) {

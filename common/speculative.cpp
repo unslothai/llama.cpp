@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "speculative.h"
 
 #include "common.h"
@@ -2978,10 +2980,128 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_embeddings_nextn_dev(ctx_tgt, false);
             }
         }
+        if (const char * env = getenv("LLAMA_MTP_CHAIN")) {
+            dev_chain = atoi(env) != 0 && !is_mem_shared && !chain_heads;
+        }
+        dev_chain_seq.resize(n_seq);
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+    // LLAMA_MTP_CHAIN=1: a chat that drafts alone gets all drafts of a step from one graph, see llama_mtp_chain_begin(). The rules for the
+    // length of a draft are those of the other path. Several chats at a time draft as they do without the switch
+    bool dev_chain = false;
+    struct dev_chain_state {
+        bool    seeded = false;
+        std::mt19937 rng;
+    };
+    std::vector<dev_chain_state> dev_chain_seq;
+    int64_t n_dev_chain[2] = { 0, 0 }; // steps, drafted tokens
+    std::vector<float>       dev_noise, dev_logits;
+    std::vector<llama_token> dev_ids, dev_cand;
+
+    int32_t dev_chain_len(llama_seq_id seq_id, const common_speculative_draft_params & dp) const {
+        int32_t n = std::min(length.on ? length.get(seq_id) : params.n_max, llama_mtp_chain_n_max());
+        if (dp.n_max_model > 0) {
+            n = std::min(n, dp.n_max_model);
+        }
+        return n;
+    }
+
+    // the drafts of the one sequence that drafts. false: this step has to take the path with one decode for each draft
+    bool draft_dev_chain(llama_seq_id seq_id, common_speculative_draft_params & dp, common_draft_chain_cut & cut) {
+        auto & st = dev_chain_seq[seq_id];
+        const int32_t n      = dev_chain_len(seq_id, dp);
+        const int32_t n_cand = llama_mtp_chain_n_cand();
+        const float   temp   = dp.result_q ? dp.temp : 1.0f;
+        if (n < 2 || temp <= 0.0f) {
+            return false;
+        }
+
+        // a draft drawn on the device: highest of logit + temperature*Gumbel
+        dev_noise.clear();
+        if (dp.result_q) {
+            if (!st.seeded) {
+                st.seeded = true;
+                st.rng.seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed);
+            }
+            std::uniform_real_distribution<double> uni(0.0, 1.0);
+            dev_noise.resize((size_t) n*n_cand);
+            for (float & v : dev_noise) {
+                const double u = std::min(std::max(uni(st.rng), 1e-300), 1.0 - 1e-16);
+                v = (float) (-std::log(-std::log(u))*temp);
+            }
+        }
+
+        auto * ctx_dft = params.ctx_dft;
+        if (!llama_mtp_chain_begin(ctx_dft, n, dev_noise.empty() ? nullptr : dev_noise.data())) {
+            return false;
+        }
+
+        batch.clear();
+        for (int32_t i = 0; i < n; ++i) {
+            const int32_t idx = batch.add(dp.id_last, dp.pos0 + i, seq_id, true);
+            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+        }
+
+        dev_ids.resize(n);
+        dev_cand.resize((size_t) n*n_cand);
+        dev_logits.resize((size_t) n*n_cand);
+        const int ret   = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        const int n_got = llama_mtp_chain_end(ctx_dft, dev_ids.data(), dev_cand.data(), dev_logits.data());
+        batch.clear();
+        if (ret != 0 || n_got != n) {
+            SPC_ERR("llama_process of %d drafts in one graph returned %d\n", n, ret);
+            return true;
+        }
+        n_dev_chain[0]++;
+        n_dev_chain[1] += n;
+
+        auto & result = *dp.result;
+        std::vector<llama_token_data> cur(n_cand);
+        for (int32_t i = 0; i < n; ++i) {
+            for (int32_t k = 0; k < n_cand; ++k) {
+                cur[k] = { dev_cand[(size_t) i*n_cand + k], dev_logits[(size_t) i*n_cand + k], 0.0f };
+            }
+            std::stable_sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; });
+            float sum = 0.0f;
+            for (auto & c : cur) {
+                c.p  = expf((c.logit - cur[0].logit)/temp);
+                sum += c.p;
+            }
+            const llama_token id = dev_ids[i];
+            float p_id = 0.0f;
+            for (auto & c : cur) {
+                c.p /= sum;
+                if (c.id == id) {
+                    p_id = c.p;
+                }
+            }
+            if (cur[0].p < params.p_min || !cut.next(i, cur[0].p)) {
+                break;
+            }
+            result.push_back(id);
+            if (dp.result_q) {
+                dp.result_q->push_back(cur);
+            }
+            if (cut.on()) {
+                cut.took(p_id);
+                if (!cut.next(i + 1, 1.0f)) {
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+    // SPDX-SnippetEnd
+
     ~common_speculative_impl_draft_mtp() override {
+        if (dev_chain) {
+            LOG_WRN("LLAMA_MTP_CHAIN: %lld steps with %lld drafts in one graph\n", (long long) n_dev_chain[0], (long long) n_dev_chain[1]);
+        }
         if (chain_cut.on()) {
             std::string by_len;
             for (size_t i = 0; i < n_cut_len.size(); ++i) {
@@ -3017,6 +3137,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
         length.reset(seq_id);
+        dev_chain_seq[seq_id] = {};
 
         prompt_end[seq_id] = -1;
 
@@ -3388,6 +3509,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        if (dev_chain && one) {
+            const auto it = std::find(drafting.begin(), drafting.end(), true);
+            const auto s  = (llama_seq_id) (it - drafting.begin());
+            if (draft_dev_chain(s, dparams[s], cut)) {
+                n_drafting = 0;
+            }
+        }
+
         int i = 0;
 
         while (n_drafting > 0) {
@@ -3511,6 +3640,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
+            }
+
+            static const bool log_drafts = getenv("LLAMA_MTP_LOG_DRAFTS") != nullptr;
+            if (log_drafts) {
+                std::string line;
+                for (size_t k = 0; k < dp.result->size(); ++k) {
+                    line += string_format(" %d", (*dp.result)[k]);
+                    if (dp.result_q) {
+                        for (const auto & c : (*dp.result_q)[k]) {
+                            line += string_format("/%d:%.6g", c.id, c.p);
+                        }
+                    }
+                }
+                LOG_WRN("DRAFT seq %d pos %d last %d:%s\n", (int) seq_id, (int) dp.pos0, dp.id_last, line.c_str());
             }
 
             if (cut.on() && dp.result->size() < n_cut_len.size()) {
