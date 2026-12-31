@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "ggml.h"
@@ -262,6 +264,10 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         int32_t nh,
         int32_t gt);
 
+// no pipeline: this OS does not have the kernel
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sel8_tensor(
+        ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nh, bool qdev);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sel_runs(ggml_metal_library_t lib, int32_t gt);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sel_idx(ggml_metal_library_t lib, int32_t gt);
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec(
