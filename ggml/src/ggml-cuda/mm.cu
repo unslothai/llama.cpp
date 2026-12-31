@@ -18,6 +18,7 @@
 #include "mm-small-k.cuh"
 #include "wmma-f32.h"
 #include "u4.cuh"
+#include "mm-small-m.cuh"
 
 #include <cctype>
 #include <cinttypes>
@@ -242,9 +243,10 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     }
 
     bool scale_alpha = false;
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
     // a per-tensor weight scale is passed as alpha in device memory if the GEMM takes F32 scalars
     // NVIDIA only: the HIP and MUSA headers do not map the pointer mode, and it is not tested there
+    // HGGC does not support device scalars
     const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
     ggml_cuda_pool_alloc<float> beta_dev(ctx.pool());
     if (scale != nullptr && ggml_nelements(scale) == 1 && cu_compute_type == CUBLAS_COMPUTE_32F) {
@@ -256,7 +258,7 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         CUBLAS_CHECK(cublasSetPointerMode(cublas_h, CUBLAS_POINTER_MODE_DEVICE));
         scale_alpha = true;
     }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 
     if (f32_pedantic) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11020
@@ -322,6 +324,21 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 ne12*ne13,
                 cu_compute_type,
                 cu_gemm_algo));
+    } else if (r2 == 1 && ne03 == 1 && ne02 > 1 && is_src0_cont_2 && is_src1_cont_2) {
+        // src0 is broadcast across dim 3 only and src0, src1 are contiguous across dim 2
+        // use one cublasGemmStridedBatchedEx per dim 3 index
+        const int64_t stride_c = nbd2 / ggml_type_size(dst->type);
+        for (int64_t i13 = 0; i13 < ne13; ++i13) {
+            CUBLAS_CHECK(
+            cublasGemmStridedBatchedEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                    ne01, ne11, ne10,
+                    alpha, src0_ptr,           cu_data_type_a, s01, s02,       // strideA
+                           src1_ptr + i13*s13, cu_data_type_b, s11, s12,       // strideB
+                    beta,   dst_ptr + i13*nbd3, cu_data_type,   ldc, stride_c, // strideC
+                    ne12,
+                    cu_compute_type,
+                    cu_gemm_algo));
+        }
     } else {
         const size_t nb02_eff = s02 * sizeof(cuda_t);
         const size_t nb03_eff = s03 * sizeof(cuda_t);
@@ -401,11 +418,11 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         }
     }
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
     if (scale_alpha) {
         CUBLAS_CHECK(cublasSetPointerMode(cublas_h, CUBLAS_POINTER_MODE_HOST));
     }
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
     return scale_alpha;
 }
 
@@ -631,6 +648,18 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 #endif // GGML_USE_HIP
+
+    // few src1 columns and skinny weights: the kernels assume 32-lane warps
+    if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+        if (ggml_cuda_should_use_gemv16(src0, src1, dst)) {
+            ggml_cuda_mul_mat_gemv16(ctx, src0, src1, dst);
+            return false;
+        }
+        if (ggml_cuda_should_use_mm_small_m(src0, src1, dst, ggml_cuda_info().devices[ctx.device].nsm)) {
+            ggml_cuda_mul_mat_small_m(ctx, src0, src1, dst);
+            return false;
+        }
+    }
 
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
