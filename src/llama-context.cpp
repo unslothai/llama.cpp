@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-kv-cache-hot.h"
 #include "llama-logits-bsum.h"
@@ -10105,7 +10107,12 @@ size_t llama_context::kv_lend_dev_free() const {
             res = std::min(res, fr);
         }
     }
-    return res;
+    // for tests: a card that is full, without filling it
+    static const size_t hide = [] {
+        const char * e = getenv("LLAMA_KV_LEND_TEST_HIDE_MIB");
+        return e != nullptr ? (size_t) std::max(0, atoi(e)) << 20 : (size_t) 0;
+    }();
+    return res == SIZE_MAX ? res : res - std::min(res, hide);
 }
 
 uint32_t llama_context::kv_lend_extent() const {
@@ -10856,6 +10863,7 @@ bool llama_context::kv_lend_shrink(uint32_t n_new, uint32_t need) {
         d->kv_lend_release_compute();
     }
 
+    size_t rejected = 0;
     int res = 0;
     llama_moe_cache_carry carry; // both as in kv_lend_grow
     const std::shared_ptr<void> host_locks = llama_kv_lend_hold_locks(moe_cache.get());
@@ -10875,7 +10883,7 @@ bool llama_context::kv_lend_shrink(uint32_t n_new, uint32_t need) {
             kv_lend_release_compute();
         }
     } else {
-        res = kv_lend_grow_keep(n_new, kv_old, std::max(cache_old, kv_lend.cache_want), copied, cache_new);
+        res = kv_lend_grow_keep(n_new, kv_old, std::max(cache_old, kv_lend.cache_want), copied, cache_new, &rejected);
     }
     if (res == 3) {
         kv_lend.t_retry_us = kv_lend.cache_want != 0 ? ggml_time_us() : kv_lend.t_retry_us;
@@ -10896,7 +10904,7 @@ bool llama_context::kv_lend_shrink(uint32_t n_new, uint32_t need) {
         // the cache next to the smaller KV has to be made again
         cache_new = kv_lend_cache_size(kv_lend.n_phys, kv_lend_dev_bytes(memory.get()));
         moe_cache.reset();
-        if (kv_lend_rebuild(cache_new) && moe_cache) {
+        if (kv_lend_rebuild(cache_new, rejected) && moe_cache) {
             moe_cache->warm();
             if (!carry.groups.empty()) {
                 size_t n_carried = 0;
@@ -10926,7 +10934,7 @@ bool llama_context::kv_lend_shrink(uint32_t n_new, uint32_t need) {
 // returns 4: no memory, the KV has its old size, the cache has to be made again; 3: no memory, the KV has its old size, the cache may be
 // smaller; 2: done; 1: the KV has its new size, the cache has to be made again; 0: nothing has changed, the caller grows by making the cache
 // again (a device without chunk-mapped memory, a cache that would get too few slots)
-int llama_context::kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache_old, bool & copied, size_t & cache_new) {
+int llama_context::kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache_old, bool & copied, size_t & cache_new, size_t * rejected) {
     if (!moe_cache->resizable() || kv_lend.broken || kv_lend.cache_want > kv_lend.cache_made) {
         static bool logged = false;
         if (!logged) {
@@ -11087,6 +11095,20 @@ int llama_context::kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache
     }
     const size_t free1 = kv_lend_dev_free();
     if (free1 < kv_lend.free_keep) {
+        // On a full Windows CUDA card the next rebuild can map the same banks
+        // again, see zero free again, then tear them all down a second time.
+        static const bool skip = [] {
+            const char * e = getenv("LLAMA_KV_LEND_SKIP_REFUSED");
+            return e && strcmp(e, "1") == 0;
+        }();
+        if (skip && rejected && shrink && free1 == 0 && kv_lend.free_keep == (256u << 20) &&
+                !lm_prompt_lend && model.n_devices() == 1 && model.devices[0].dev &&
+                cache_new == cache_full && cache_new == kv_lend.cache_made) {
+            const auto reg = ggml_backend_dev_backend_reg(model.devices[0].dev);
+            if (reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && moe_cache->device_size() + (32u << 20) >= cache_new) {
+                *rejected = cache_new;
+            }
+        }
         LLAMA_LOG_WARN("%s: KV lend: the kept MoE cache leaves only %.2f MiB of device memory free, %.2f MiB are kept: it is made again\n", __func__,
             free1/1048576.0, kv_lend.free_keep/1048576.0);
         return 1;
@@ -11228,7 +11250,7 @@ bool llama_context::kv_lend_remake(uint32_t n_new, bool compact, bool & copied, 
 
 // the MoE cache and the compute buffers for the memory as it is now; with too little free device memory the cache gets smaller until both fit
 // false if nothing fits: then decode() refuses to run, and the next growth or decode tries again
-bool llama_context::kv_lend_rebuild(size_t cache_size) {
+bool llama_context::kv_lend_rebuild(size_t cache_size, size_t rejected) {
     const bool required = llama_moe_cache::required(model);
 
     kv_lend.broken     = false;
@@ -11250,7 +11272,12 @@ bool llama_context::kv_lend_rebuild(size_t cache_size) {
         lm_enabled = lm;
     }
 
-    for (size_t size = cache_size; ; ) {
+    const size_t first = rejected ? llama_kv_lend_rebuild_first(cache_size, rejected, kv_lend_dev_free()) : cache_size;
+    if (first < cache_size) {
+        LLAMA_LOG_INFO("%s: KV lend: skipped duplicate %.2f MiB cache, retrying at %.2f MiB (LLAMA_KV_LEND_SKIP_REFUSED)\n",
+                __func__, cache_size/1048576.0, first/1048576.0);
+    }
+    for (size_t size = first; ; ) {
         moe_cache.reset();
         const char * what = "the MoE cache";
         try {

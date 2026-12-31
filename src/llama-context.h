@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -468,8 +470,8 @@ private:
     bool     kv_lend_fits(uint64_t n) const;
     bool     kv_lend_grow(uint32_t need, const char * why);
     bool     kv_lend_remake(uint32_t n_new, bool compact, bool & copied, size_t & state_bytes);
-    bool     kv_lend_rebuild(size_t cache_size);
-    int      kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache_old, bool & copied, size_t & cache_new);
+    bool     kv_lend_rebuild(size_t cache_size, size_t rejected = 0);
+    int      kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache_old, bool & copied, size_t & cache_new, size_t * rejected = nullptr);
     bool     kv_lend_shrink(uint32_t n_new, uint32_t need);
     uint32_t kv_lend_step(uint64_t need) const;
     size_t   kv_lend_cache_size(uint32_t n_cells, size_t kv_bytes) const;

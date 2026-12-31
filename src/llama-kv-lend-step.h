@@ -25,3 +25,14 @@ static inline uint64_t llama_kv_lend_step_for(uint64_t need, uint32_t step, uint
 static inline bool llama_kv_lend_grow_first(uint64_t end, uint32_t room, uint64_t n_phys) {
     return end + room > n_phys;
 }
+
+// The full cache just left zero free after a shrink. Only skip a duplicate allocation
+// if releasing that same cache still left less than half the 256 MiB margin beside it.
+// Use the ordinary first retry, including its rounding. Never change the recovery target.
+static inline size_t llama_kv_lend_rebuild_first(size_t want, size_t rejected, size_t free_after) {
+    if (rejected == want && want > (64u << 20) && free_after > 0 &&
+            (free_after <= want || free_after - want < (128u << 20))) {
+        return want/4*3;
+    }
+    return want;
+}
