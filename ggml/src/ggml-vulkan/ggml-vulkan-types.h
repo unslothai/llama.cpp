@@ -1635,6 +1635,8 @@ struct ggml_backend_vk_context {
     // and set to true after the buffer contents are consumed.
     bool prealloc_x_need_sync, prealloc_y_need_sync, prealloc_split_k_need_sync;
 
+    uint64_t n_fa_rows_groups {}; // flash attention operations that ran in groups of chats
+
     vk_context_ref compute_ctx;
 
     vk_context_ref transfer_ctx;

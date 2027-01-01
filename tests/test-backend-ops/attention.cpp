@@ -3516,6 +3516,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             }
         }
     }
+    // several lists that together are longer than the cache and than 16384 rows: a backend may copy the rows in groups of chats
+    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows_uneven(128, 2, 4, 8192, 64, 3, type_KV, false));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows_uneven(128, 2, 4, 6144, 130, 4, type_KV, true));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_uneven(512, 2, 8, 6144, 64, 4, GGML_TYPE_F16, false));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_uneven(256, 8, 1, 6144, 128, 5, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 4608, 8, 4));
     for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
         for (int64_t hs : { 64, 128, 256, 512 }) {
