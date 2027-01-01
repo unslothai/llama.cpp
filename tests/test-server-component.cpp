@@ -869,6 +869,68 @@ static void test_server_ckpt_spread(testing & t) {
     t.assert_true("no minimum spacing", step);
 }
 
+// With 2 to 4 checkpoints the list is the one of before the spread, whatever is written. From 5 on they are spread.
+static void test_server_ckpt_few(testing & t) {
+    using forks_t = server_ckpt_forks;
+    for (const char * env : { (const char *) nullptr, "" }) {
+        for (const int32_t n : { 1, 2, 3, 4 }) {
+            t.assert_true("as before with " + std::to_string(n), !forks_t::use_spread(n, env));
+        }
+        for (const int32_t n : { 5, 6, 32 }) {
+            t.assert_true("spread with " + std::to_string(n), forks_t::use_spread(n, env));
+        }
+    }
+    t.assert_true("LLAMA_SERVER_CKPT_SPREAD=0: never",   !forks_t::use_spread(32, "0"));
+    t.assert_true("LLAMA_SERVER_CKPT_SPREAD=1: always",   forks_t::use_spread(2, "1"));
+    t.assert_true("LLAMA_SERVER_CKPT_SPREAD=3: from 3",  !forks_t::use_spread(2, "3") && forks_t::use_spread(3, "3"));
+
+    std::mt19937 rng(11);
+    const auto rnd = [&](int a, int b) { return (int64_t) std::uniform_int_distribution<int>(a, b)(rng); };
+    for (const int32_t n_max : { 2, 3, 4, 5 }) {
+        bool same = true, before_last = true;
+        for (int run = 0; run < 100; ++run) {
+            forks_t::ckpt_list ckpts;
+            forks_t forks;
+            forks.is_spread = forks_t::use_spread(n_max, nullptr);
+            std::vector<std::pair<int64_t, int>> want; // tokens and task, the rule of before written down once more
+            const auto add = [&](int64_t n, int task) {
+                forks.make_room(ckpts, n, task, -1, 8192, n_max, [](const auto &, bool) {});
+                auto c = std::make_shared<common_prompt_checkpoint>();
+                c->n_tokens = n;
+                c->id_task  = task;
+                ckpts.push_back(c);
+
+                int64_t next = n;
+                for (size_t i = want.size(); i-- > 0; ) {
+                    if (want[i].second != task && i > 0 && want[i].first + 8192 < n && want[i].first + 8192 > next) {
+                        want.erase(want.begin() + i);
+                    } else {
+                        next = want[i].first;
+                    }
+                }
+                while ((int32_t) want.size() >= n_max) {
+                    want.erase(want.begin());
+                }
+                want.push_back({ n, task });
+                same = same && std::equal(ckpts.begin(), ckpts.end(), want.begin(), want.end(), [](const auto & a, const auto & b) { return a->n_tokens == b.first; });
+            };
+            // short messages and answers after a long start: one checkpoint for each message
+            int64_t n = rnd(20000, 50000);
+            for (int task = 0; task < 12; ++task) {
+                const int64_t n_prev = n;
+                n += rnd(200, 600);
+                forks.n_last_user  = n;
+                forks.n_prompt_end = n + 30;
+                add(n, task);
+                // an edit of the message before the last one goes back to its start
+                before_last = before_last && (task == 0 || std::any_of(ckpts.begin(), ckpts.end(), [&](const auto & c) { return c->n_tokens == n_prev; }));
+            }
+        }
+        t.assert_equal("the rule of before, list of " + std::to_string(n_max), n_max < 5, same);
+        t.assert_true("the message before the last one, list of " + std::to_string(n_max), before_last || n_max == 5);
+    }
+}
+
 static void test_server_slot_sched_donor(testing & t) {
     const int n_min = 64;
 
@@ -2428,6 +2490,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_ckpt_forks",               test_server_ckpt_forks);
     t.test("server_ckpt_spread",              test_server_ckpt_spread);
+    t.test("server_ckpt_few",                 test_server_ckpt_few);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
     t.test("server_pipe",                     test_server_pipe);

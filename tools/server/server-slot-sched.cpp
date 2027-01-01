@@ -150,6 +150,29 @@ void server_ckpt_forks::make_room(ckpt_list & checkpoints, int64_t n_new, int id
         drop_before(checkpoints, cur.n_tokens);
     };
 
+    if (!is_spread && id_task >= 0) {
+        int64_t next = n_new;
+        for (auto it = ckpts.end(); it != ckpts.begin(); ) {
+            --it;
+
+            const bool keep = it->id_task == id_task || it->n_tokens == n_kept || it == ckpts.begin() ||
+                it->n_tokens + min_step >= n_new || it->n_tokens + min_step <= next;
+
+            if (!keep) {
+                drop(*it, false);
+                it = ckpts.erase(it);
+                continue;
+            }
+
+            next = it->n_tokens;
+        }
+
+        for (size_t i = 0; i + n_max <= ckpts.size(); ++i) {
+            drop(ckpts[i], true);
+        }
+        return;
+    }
+
     // the last one of the prompt, before the answer
     const auto is_prompt_end = [&](size_t i) {
         return ckpts[i].n_tokens <= n_prompt_end && (i + 1 == ckpts.size() || ckpts[i + 1].n_tokens > n_prompt_end);

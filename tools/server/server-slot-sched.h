@@ -74,6 +74,16 @@ struct server_ckpt_forks {
     int64_t n_last_user  = -1;
     int64_t n_prompt_end = -1;
 
+    // Whether the checkpoints stay spread over the chat. In a list of 2 to 4 they do not: an edit of one of the last messages would read thousands of tokens again,
+    // so there the rule is the one of before: the oldest ones go.
+    // env: LLAMA_SERVER_CKPT_SPREAD=N, spread with --ctx-checkpoints N or more (1: always), 0: never
+    static constexpr int32_t n_spread_min = 5;
+    static bool use_spread(int32_t n_ctx_checkpoints, const char * env) {
+        const int32_t n_min = env != nullptr && *env != '\0' ? atoi(env) : n_spread_min;
+        return n_min > 0 && n_ctx_checkpoints >= n_min;
+    }
+    bool is_spread = true;
+
     bool is_fork(int64_t n_tokens) const {
         return n_tokens == n_fork[0] || n_tokens == n_fork[1];
     }
@@ -98,7 +108,9 @@ struct server_ckpt_forks {
     // drops one that would be dropped without forks
     void drop_before(ckpt_list & checkpoints, int64_t n_tokens);
 
-    // before a checkpoint at n_new: the ones of the current task, of the last min_step tokens and the oldest one are kept, else as few as leave no gap wider
+    // is_spread = false: before a checkpoint at n_new, the ones of the current task, of the last min_step tokens and the oldest one are kept, else only the newest
+    // one of every min_step span. Then the oldest ones go until there is room for one more in n_max. An idle chat (id_task -1) gives up one as with is_spread
+    // is_spread = true: the ones of the current task, of the last min_step tokens and the oldest one are kept, else as few as leave no gap wider
     // than min_step or, far back, a quarter of the way back to n_new. Then, until there is room for one more in n_max, the one goes that costs least to be
     // without. The newest one stays (in the answer: the one at n_new), with room for it also the last one of the prompt (n_max > 2) and the one at the last user
     // message (n_max > 3). id_task -1: an idle chat gives one up, then nothing is added and these two stay down to a list of 2
