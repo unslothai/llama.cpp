@@ -869,15 +869,12 @@ static void test_server_ckpt_spread(testing & t) {
     t.assert_true("no minimum spacing", step);
 }
 
-// With 2 to 4 checkpoints the list is the one of before the spread, whatever is written. From 5 on they are spread.
+// By default the list is the one of before the spread, whatever is written.
 static void test_server_ckpt_few(testing & t) {
     using forks_t = server_ckpt_forks;
     for (const char * env : { (const char *) nullptr, "" }) {
-        for (const int32_t n : { 1, 2, 3, 4 }) {
+        for (const int32_t n : { 1, 2, 3, 4, 5, 6, 32 }) {
             t.assert_true("as before with " + std::to_string(n), !forks_t::use_spread(n, env));
-        }
-        for (const int32_t n : { 5, 6, 32 }) {
-            t.assert_true("spread with " + std::to_string(n), forks_t::use_spread(n, env));
         }
     }
     t.assert_true("LLAMA_SERVER_CKPT_SPREAD=0: never",   !forks_t::use_spread(32, "0"));
@@ -926,8 +923,8 @@ static void test_server_ckpt_few(testing & t) {
                 before_last = before_last && (task == 0 || std::any_of(ckpts.begin(), ckpts.end(), [&](const auto & c) { return c->n_tokens == n_prev; }));
             }
         }
-        t.assert_equal("the rule of before, list of " + std::to_string(n_max), n_max < 5, same);
-        t.assert_true("the message before the last one, list of " + std::to_string(n_max), before_last || n_max == 5);
+        t.assert_equal("the rule of before, list of " + std::to_string(n_max), true, same);
+        t.assert_true("the message before the last one, list of " + std::to_string(n_max), before_last);
     }
 }
 

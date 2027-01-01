@@ -74,10 +74,10 @@ struct server_ckpt_forks {
     int64_t n_last_user  = -1;
     int64_t n_prompt_end = -1;
 
-    // Whether the checkpoints stay spread over the chat. In a list of 2 to 4 they do not: an edit of one of the last messages would read thousands of tokens again,
-    // so there the rule is the one of before: the oldest ones go.
+    // Whether the checkpoints stay spread over the chat. By default they do not, the oldest ones go: with a short list an edit of one of the last messages would
+    // read thousands of tokens again.
     // env: LLAMA_SERVER_CKPT_SPREAD=N, spread with --ctx-checkpoints N or more (1: always), 0: never
-    static constexpr int32_t n_spread_min = 5;
+    static constexpr int32_t n_spread_min = 0;
     static bool use_spread(int32_t n_ctx_checkpoints, const char * env) {
         const int32_t n_min = env != nullptr && *env != '\0' ? atoi(env) : n_spread_min;
         return n_min > 0 && n_ctx_checkpoints >= n_min;
