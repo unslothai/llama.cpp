@@ -12201,13 +12201,24 @@ static void ggml_vk_flash_attn_hot(ggml_backend_vk_context * ctx, vk_context & s
 // one, so a copy for all chats at once takes n_chats times the longest chat. The room is at most one cache (or 16384 rows)
 // instead, and the chats that do not fit next to each other go one group after the other.
 // GGML_VK_FA_ROWS_CAP=0: no limit. A value above 1 is the smallest room in rows (for tests)
+// GGML_VK_FA_ROWS_ROOM=N: room for N rows at most. Longer lists are not copied, the shader reads their rows in the cache,
+// which is slower
+static uint64_t ggml_vk_fa_rows_room_max() {
+    static const uint64_t n_max = [] {
+        const char * env = getenv("GGML_VK_FA_ROWS_ROOM");
+        const int64_t val = env ? atoll(env) : 0;
+        return val <= 0 ? UINT64_MAX : uint64_t(val);
+    }();
+    return n_max;
+}
+
 static uint64_t ggml_vk_fa_rows_room(uint64_t n_cells, uint64_t n_rows) {
     static const uint64_t n_min = [] {
         const char * env = getenv("GGML_VK_FA_ROWS_CAP");
         const int64_t val = env ? atoll(env) : 1;
         return val <= 0 ? UINT64_MAX : val == 1 ? uint64_t(16384) : uint64_t(val);
     }();
-    return std::max({ n_cells, n_rows, n_min });
+    return std::max(n_rows, std::min(std::max(n_cells, n_min), ggml_vk_fa_rows_room_max()));
 }
 
 static bool ggml_vk_flash_attn_groups(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, uint32_t n_group, uint64_t sz_all);
@@ -12373,7 +12384,8 @@ static void ggml_vk_flash_attn_impl(ggml_backend_vk_context * ctx, vk_context& s
         return;
     }
     const bool kv_f8 = k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3;
-    const bool use_dequant_kv = hot_dequant || ((fp8.mode == FA_FP8_NONE || kv_rows) &&
+    const bool rows_in_place = kv_rows && !k_quant && !v_quant && KV > ggml_vk_fa_rows_room_max();
+    const bool use_dequant_kv = hot_dequant || (!rows_in_place && (fp8.mode == FA_FP8_NONE || kv_rows) &&
                                 ((dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
