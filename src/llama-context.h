@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -401,6 +403,7 @@ public:
             std::swap(lm_refused_min,    lm_learned_other.refused_min);
             std::swap(lm_refused_pos,    lm_learned_other.refused_pos);
             std::swap(lm_growth_learned, lm_learned_other.growth);
+            std::swap(lm_learned_steps,  lm_learned_other.steps);
         }
         lm_window     = std::max(0, n_batch);
         lm_window_max = std::max(lm_window_max, lm_window);
@@ -897,6 +900,7 @@ private:
     // the growth per member learned from a refused graph and the position its group ended at (the masks grow with it)
     size_t  lm_learned_pm  = 0;
     int64_t lm_learned_pos = -1;
+    llama_lm_refused_steps lm_learned_steps; // the same with one growth per position (LLAMA_MOE_LAYER_MAJOR_LEARN_STEPS)
     // LLAMA_MOE_PROMPT_LEND=1 (default off): a group that still does not fit borrows MoE cache slots for the prompt; their device
     // memory is unmapped while the prompt runs and mapped again, with the experts uploaded, before the next small ubatch
     // (llama_moe_cache::prompt_lend). _FRAC: at most this share of each cache group's slots (0.25); _MARGIN_MIB: asked beyond the

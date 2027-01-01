@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-kv-cache-hot.h"
 #include "llama-logits-bsum.h"
@@ -5936,6 +5938,11 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         // a learned growth applies from the position it was measured at on (the masks grow with the position)
         auto per_member = [&](int k) -> size_t {
             const int64_t pos_end = pos0 + (int64_t) k*cparams.n_ubatch;
+            static const char * env = getenv("LLAMA_MOE_LAYER_MAJOR_LEARN_STEPS");
+            static const bool steps = env == nullptr || atoi(env) != 0;
+            if (steps) {
+                return std::max(lm_per_member, lm_learned_steps.at(pos_end));
+            }
             return lm_learned_pm > 0 && pos_end >= lm_learned_pos ? std::max(lm_per_member, lm_learned_pm) : lm_per_member;
         };
         const size_t lend_c_log = kv_lend.active && llama_kv_lend_group_staging() ? kv_lend.compute_log : 0;
@@ -7244,6 +7251,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                             lm_learned_pos = pos_end;
                         }
                         lm_learned_pm = std::max(lm_learned_pm, over/(b - a - 1));
+                        lm_learned_steps.add(pos_end, over/(b - a - 1));
                     }
                     if (lm_verbose) {
                         LLAMA_LOG_INFO("decode_layer_major: the graph of ubatches [%zu, %zu) would grow the compute buffers by %.2f MiB (%.2f MiB free): "
@@ -7266,6 +7274,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                     lm_learned_pos = pos_end;
                 }
                 lm_learned_pm = std::max(lm_learned_pm, over/(b - a - 1));
+                lm_learned_steps.add(pos_end, over/(b - a - 1));
             }
         }
         lm_refused_min = std::min(lm_refused_min, b - a);
