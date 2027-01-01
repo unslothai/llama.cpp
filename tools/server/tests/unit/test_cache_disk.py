@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import glob
 import os
 import shutil
@@ -199,8 +201,9 @@ def test_cache_disk_evict_next():
     assert timings["prompt_n"] == 3
 
 
-def test_cache_disk_evict_short():
-    # A and B fit together after dropping the short entry between them.
+def test_cache_disk_evict_short(monkeypatch):
+    # A and B fit together after dropping the short entry between them. Only with this switch a short one goes before an older long one.
+    monkeypatch.setenv("LLAMA_SERVER_CACHE_KEEP_CKPT", "2")
     server.cache_ram = 2
     server.n_ctx = 2048
     server.start()

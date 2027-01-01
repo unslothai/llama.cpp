@@ -65,6 +65,105 @@ static const server_prompt_cache_state * find(const server_prompt_cache & cache,
     return nullptr;
 }
 
+// a chat that stayed in its slot is saved after a newer one: in a full cache the older one goes, as if each had been saved after its last use
+static void test_older_prompt(testing & t) {
+    const auto old_chat = make_prompt(2000, 100000, {});
+    const auto new_chat = make_prompt(2000, 200000, {});
+    const auto title    = make_prompt(80,   300000, {});
+    const auto run = [&](size_t limit, size_t keep, bool can_stay, const server_prompt & first) {
+        auto cache = make_cache(limit, false, false);
+        cache.ckpt_keep = keep;
+        cache.t_last    = 20;
+        cache.alloc(first, 100, 0);
+        cache.can_stay  = can_stay;
+        cache.t_last    = 10;
+        cache.alloc(old_chat, 100, 0);
+        return cache;
+    };
+    {
+        auto cache = run(150, 2, false, new_chat);
+        t.assert_true("the newer one stays", find(cache, 200000) != nullptr && find(cache, 100000) == nullptr);
+        t.assert_equal("the older one does not stay in its slot", false, cache.refused);
+    }
+    t.assert_equal("it does next to a short request", true, run(150, 2, true, new_chat).refused);
+    {
+        auto cache = run(150, 0, false, new_chat);
+        t.assert_true("0: as before", find(cache, 200000) == nullptr && find(cache, 100000) != nullptr);
+    }
+    {
+        auto cache = run(150, 2, false, title);
+        t.assert_true("a newer short one goes for a chat", find(cache, 300000) == nullptr && find(cache, 100000) != nullptr);
+    }
+    {
+        auto cache = run(250, 2, false, new_chat);
+        t.assert_true("room for both, the older one first", cache.states.size() == 2 && cache.states.front().prompt.tokens[0] == 100000);
+        cache.t_last = 30;
+        cache.alloc(make_prompt(2000, 400000, {}), 100, 0);
+        t.assert_true("and it goes first", find(cache, 100000) == nullptr && find(cache, 200000) != nullptr && find(cache, 400000) != nullptr);
+    }
+}
+
+// the checkpoints that a saved chat gives up in a full cache go back to the system: no new chat fits into their buffers
+static void test_ckpt_keep_frees(testing & t) {
+    const size_t mib = 1024*1024;
+    common_state_trim();
+    auto cache = make_cache(48*mib, false, false);
+    cache.ckpt_keep = 2;
+    cache.alloc(make_prompt(1000, 100000, { 8*mib, 8*mib, 8*mib, 8*mib }), 100, 0);
+    t.assert_equal("nothing is kept beside the chat", (size_t) 0, common_state_trim());
+    cache.alloc(make_prompt(1000, 200000, { 8*mib, 8*mib, 8*mib }), 100, 0);
+    const auto * first = find(cache, 100000);
+    t.assert_true("the first chat gave up checkpoints for the second", first != nullptr && first->prompt.checkpoints.size() < 4 && find(cache, 200000) != nullptr);
+    t.assert_equal("their buffers are not kept", (size_t) 0, common_state_trim());
+}
+
+// the checkpoint at the end of the system prompt is not one of the older ones: the next new chat with the same system prompt starts there
+static void test_ckpt_keep_system(testing & t) {
+    const auto make = [](int first_token, int n_system, int last_user_pos) {
+        auto res = make_prompt(1000, first_token, { 60, 60, 60, 60 }); // 100 + 240, without one of them 280
+        int i = 0;
+        for (auto & ckpt : res.checkpoints) {
+            auto copy = std::make_shared<common_prompt_checkpoint>(*ckpt);
+            copy->n_tokens = std::vector<int> { 500, 700, 900, 990 }[i++];
+            ckpt = copy;
+        }
+        res.n_system      = n_system;
+        res.last_user_pos = last_user_pos;
+        return res;
+    };
+    const auto get = [](const server_prompt_cache & cache, int first_token) {
+        std::vector<int64_t> res;
+        if (const auto * state = find(cache, first_token)) {
+            for (const auto & ckpt : state->prompt.checkpoints) {
+                res.push_back(ckpt->n_tokens);
+            }
+        }
+        return res;
+    };
+    using pos = std::vector<int64_t>;
+    const auto run = [&](size_t limit, int n_system, int last_user_pos, bool other) {
+        auto cache = make_cache(limit, false, false);
+        cache.ckpt_keep = 2;
+        cache.alloc(make(100000, n_system, last_user_pos), 100, 0);
+        if (other) {
+            cache.alloc(make(200000, n_system, last_user_pos), 100, 0);
+        }
+        t.assert_true("in the limit", cache.size() <= cache.limit_size);
+        return get(cache, 100000);
+    };
+    t.assert_true("one is enough",                     run(620, 510, 900, true)  == pos({ 500, 900, 990 }));
+    t.assert_true("no room with it: the chat goes",    run(550, 510, 900, true)  == pos());
+    t.assert_true("not known: the oldest goes",        run(620, -1,  900, true)  == pos({ 700, 900, 990 }));
+    t.assert_true("not known: the last two are left",  run(560, -1,  900, true)  == pos({ 900, 990 }));
+    t.assert_true("the last one before its end",       run(620, 800, 900, true)  == pos({ 700, 900, 990 }));
+    t.assert_true("too large for the cache",           run(290, 510, 900, false) == pos({ 500, 900, 990 }));
+    t.assert_true("first message: it is the last user message as well", run(560, 510, 500, true) == pos({ 500, 990 }));
+
+    auto prompt = make(100000, 510, 900);
+    prompt.drop_old_ckpts(2, SIZE_MAX);
+    t.assert_true("short of RAM: the last two stay", prompt.checkpoints.size() == 2 && prompt.checkpoints.front()->n_tokens == 900);
+}
+
 // a full cache gives up the older checkpoints of a prompt before the prompt
 static void test_ckpt_keep(testing & t) {
     const auto make = [](size_t limit, size_t keep) {
@@ -108,6 +207,9 @@ static void test_ckpt_keep(testing & t) {
         t.assert_true("cached", cache.alloc(a, 100, 0) != nullptr);
         t.assert_equal("two are left", (size_t) 2, n(find(cache, 100000)));
         t.assert_equal("not refused", false, cache.refused);
+        auto stay = make(250, 2);
+        stay.can_stay = true;
+        t.assert_true("it stays in its slot if it can", stay.alloc(a, 100, 0) == nullptr && stay.refused);
         auto small = make(210, 2);
         t.assert_true("too large with two", small.alloc(a, 100, 0) == nullptr);
         t.assert_equal("refused, it stays in its slot", true, small.refused);
@@ -148,10 +250,19 @@ static void test_ckpt_keep(testing & t) {
         cache.can_stay = false;
         t.assert_true("cached", cache.alloc(b, 100, 0) != nullptr && !cache.refused);
         t.assert_true("the first chat went", find(cache, 100000) == nullptr);
-        auto other = make(300, 2);
+        auto other = make(350, 2);
         other.alloc(title, 100, 0);
         other.can_stay = true;
         t.assert_true("in place of a title", other.alloc(b, 100, 0) != nullptr && find(other, 300000) == nullptr);
+        // two chats in a full cache: the oldest one goes for a third, that does not stay in its slot
+        auto full = make(600, 2);
+        full.alloc(a, 100, 0);
+        full.alloc(b, 100, 0);
+        const auto c = make_prompt(1000, 400000, {});
+        full.can_stay = true;
+        full.n_stay   = 1;
+        t.assert_true("the third chat is cached", full.alloc(c, 350, 0) != nullptr && !full.refused);
+        t.assert_true("the oldest one went", find(full, 100000) == nullptr && find(full, 400000) != nullptr);
     }
     {
         // the next task restores the chat in the cache: the prompt of its slot does not push it out
@@ -238,12 +349,32 @@ static void test_slot_of_short_prompt(testing & t) {
     t.assert_equal("0: the older one",       0, run(title, 0));
 
     // a title request that shares its first tokens with both chats, of which one is in the prompt cache
-    task.tokens = make_prompt(130, 100000, {}).tokens.clone();
+    const auto start = [&](int n) {
+        auto tokens = make_prompt(n, 100000, {}).tokens.get_text_tokens();
+        tokens.resize(130, 999999);
+        task.tokens = server_tokens(tokens, false);
+    };
+    start(60);
     const auto empty = make_prompt(0, 0, {});
     t.assert_equal("an empty slot, not the one of the chat", 1, run(empty, 2));
     t.assert_equal("a short prompt, not the chat",           1, run(title, 2));
     t.assert_equal("two chats: the one that it shares with", 0, run(other, 2));
     t.assert_equal("0: the one that it shares with",         0, run(empty, 0));
+
+    // a short request with the same system prompt goes on from it instead of reading it again
+    start(100);
+    t.assert_equal("the slot with the system prompt",        0, run(empty, 2));
+
+    // the same next to a chat that is short itself
+    {
+        const auto question = make_prompt(300, 100000, {});
+        auto cache = make_cache(0, false, false);
+        std::vector<server_slot_info> slots(2);
+        slots[0].id = 0; slots[0].prompt = &empty;    slots[0].t_last_used = 1; slots[0].n_ctx = 4096;
+        slots[1].id = 1; slots[1].prompt = &question; slots[1].t_last_used = 2; slots[1].n_ctx = 4096;
+        task.tokens = make_prompt(12, 100000, {}).tokens.clone();
+        t.assert_equal("short questions in turn keep their slot", 1, sched.select(slots, task, {}, &cache, 0, 4096).id_slot);
+    }
 
     // the next message of the chat still takes its slot
     task.tokens = make_prompt(2100, 100000, {}).tokens.clone();
@@ -260,6 +391,40 @@ static void test_free_room(testing & t) {
         cache.alloc(other, 100, 0);
         t.assert_equal("room for both chats with all checkpoints", limit == 400, cache.make_idle_room(edited, 100));
         t.assert_true("the other chat stays with all its checkpoints", cache.states.size() == 1 && cache.states.front().prompt.checkpoints.size() == 4);
+    }
+}
+
+// two chats with the same system prompt: the one with a checkpoint at its end is the better start for a third one
+static void test_start_with_checkpoint(testing & t) {
+    const auto make = [](int n_tokens, int n_ckpt) {
+        auto tokens = make_prompt(1000, 1, {}).tokens.get_text_tokens();
+        for (int i = 1000; i < n_tokens; i++) {
+            tokens.push_back(100000*n_tokens + i);
+        }
+        auto prompt = make_prompt(1, 1, { 10 });
+        prompt.tokens = server_tokens(tokens, false);
+        auto ckpt = std::make_shared<common_prompt_checkpoint>(*prompt.checkpoints.front());
+        ckpt->n_tokens = n_ckpt;
+        ckpt->pos_min  = n_ckpt - 1;
+        ckpt->pos_max  = n_ckpt - 1;
+        prompt.checkpoints = { ckpt };
+        return prompt;
+    };
+    const auto chat  = make(1500, 1490);
+    const auto other = make(1100, 1000);
+    const auto next  = make(1200, 1190);
+    for (const bool only_ckpt : { false, true }) {
+        auto cache = make_cache(0, false, false);
+        cache.only_ckpt = only_ckpt;
+        cache.alloc(other, 100, 0);
+        t.assert_equal("the start with a checkpoint", only_ckpt, cache.has_better(chat, next.tokens, {}, 4096));
+        t.assert_equal("the whole chat", false, cache.has_better(chat, chat.tokens, {}, 4096));
+
+        auto cache_without = make_cache(0, false, false);
+        cache_without.only_ckpt = only_ckpt;
+        cache_without.alloc(make(1100, 1090), 100, 0);
+        t.assert_equal("an empty slot takes a chat without one there", true, cache_without.has_better(server_prompt(), next.tokens, {}, 4096));
+        t.assert_equal("a slot with the same start does not",         false, cache_without.has_better(chat, next.tokens, {}, 4096));
     }
 }
 
@@ -368,6 +533,11 @@ static void test_env(testing & t) {
         t.assert_true("hybrid keep: both on", cache.ckpt_trim && cache.keep_next);
     }
     set_env("LLAMA_SERVER_CACHE_HYBRID_KEEP", nullptr);
+    for (const char * keep : { (const char *) nullptr, "", "0", "2" }) {
+        set_env("LLAMA_SERVER_CACHE_KEEP_CKPT", keep);
+        t.assert_equal("checkpoints go before a chat only if asked for", (size_t) (keep != nullptr && *keep == '2' ? 2 : 0), server_prompt_cache(1, 0).ckpt_keep);
+    }
+    set_env("LLAMA_SERVER_CACHE_KEEP_CKPT", nullptr);
 }
 
 int main(int argc, char ** argv) {
@@ -384,9 +554,13 @@ int main(int argc, char ** argv) {
 
     t.test("ckpt_trim", test_ckpt_trim);
     t.test("ckpt_keep", test_ckpt_keep);
+    t.test("ckpt_keep gives memory back", test_ckpt_keep_frees);
+    t.test("older prompt", test_older_prompt);
+    t.test("ckpt_keep of a system prompt", test_ckpt_keep_system);
     t.test("slot of a short prompt", test_slot_of_short_prompt);
     t.test("free room", test_free_room);
     t.test("keep_next", test_keep_next);
+    t.test("start with a checkpoint", test_start_with_checkpoint);
     t.test("both",      test_both);
     t.test("env",       test_env);
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "server-common.h"
@@ -217,7 +219,14 @@ struct server_prompt {
         return tokens.size();
     }
 
-    // the checkpoint that goes first when RAM is short: one at a fork, else the oldest, but the one at the last user message only if it is alone
+    // the checkpoint at the end of the system prompt, which every new chat with the same one starts from
+    const common_prompt_checkpoint * system_ckpt() const;
+
+    // whether that one is apart from the last two that the next message of this chat needs
+    bool has_system_ckpt() const;
+
+    // the checkpoint that goes first when RAM is short: one at a fork, else the oldest, but the one at the last user message only if it is alone,
+    // and the one at the end of the system prompt after all but the last two
     std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator first_ckpt_to_drop();
 
     // gives up the oldest checkpoints but the last n_keep, until `need` bytes are free. returns the bytes that came back: none for one that a cached prompt shares
@@ -299,6 +308,9 @@ struct server_prompt_cache_state {
 
     // without forks: what the limits of the cache are for, so that it keeps the same prompts
     size_t size_before() const;
+
+    // when the chat was last used, see server_prompt_cache::t_last
+    int64_t t_last = INT64_MAX;
 };
 
 // value of a LLAMA_SERVER_CACHE_* switch: on when `name` or LLAMA_SERVER_CACHE_HYBRID_KEEP is a non-zero integer
@@ -415,20 +427,26 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
-    // env: LLAMA_SERVER_CACHE_KEEP_CKPT, 2 by default. When the cache is full, the oldest prompt gives up its older checkpoints but this many before it goes
+    // env: LLAMA_SERVER_CACHE_KEEP_CKPT, 0 by default, 2 is the value to turn it on. It saves reading chats again, and the server can need about an eighth more RAM then (9B model, --cache-ram 8192). When the cache is full, the oldest prompt gives up its older checkpoints but this many, and the one at the end of the system prompt, before it goes
     // as a whole, and a new one too if that saves a prompt worth it. Its next message starts from the last two (the last user message and the newest).
     // Short prompts (at most 1024 tokens and 1/8 of the oldest one) go before it, and the entry that the next task restores stays (`keep`).
-    // 0: whole prompts go and one that is too large with all its checkpoints is not cached, as before
+    // 0: only whole prompts go, and one that is too large with all its checkpoints is not cached, as before
     size_t ckpt_keep = get_ckpt_keep();
     static size_t get_ckpt_keep();
 
     // a prompt of n tokens is not worth much next to a chat of n_chat: reading it again costs little
+    static constexpr int n_short = 1024;
     static bool is_short(int n, int n_chat) {
-        return n <= 1024 && n < n_chat/8;
+        return n <= n_short && n < n_chat/8;
     }
 
-    // the prompt that alloc() gets can stay in its slot: no other chat goes for it, alloc() refuses it then (`refused`)
-    bool can_stay = false;
+    // the prompt that alloc() gets can stay in its slot: alloc() refuses it (`refused`) when the RAM is short, and when another chat would have to go for it
+    // and the cache holds at most n_stay others
+    bool   can_stay = false;
+    size_t n_stay   = SIZE_MAX;
+
+    // when the prompt that alloc() gets was last used, in us. In a full cache it does not take the place of a chat that was used after it
+    int64_t t_last = INT64_MAX;
 
     // env: LLAMA_SERVER_CACHE_HYBRID_KEEP=1 turns on both switches below; each one also has its own variable.
     // both are default off, and with both off the cache behaves exactly as before.
@@ -490,6 +508,13 @@ struct server_prompt_cache {
     size_t n_free() const {
         return limit_size > 0 ? limit_size - std::min(limit_size, size() + staged.data.size()) : SIZE_MAX;
     }
+
+    // the memory of the model goes back only to a checkpoint (recurrent state, sliding window), and the window (0 with a recurrent state)
+    bool    only_ckpt = false;
+    int32_t n_swa     = 0;
+
+    // the tokens that do not have to be read again of the lcp ones that the prompt shares with a longer new one
+    int n_reused(const server_prompt & prompt, const server_tokens & tokens_new, int lcp) const;
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
@@ -572,6 +597,9 @@ struct server_slot_sched {
 
     // a donor must give at least this many tokens more than the slot of the task already has
     int32_t n_donor_min = 256;
+
+    // a short request leaves a long chat in its slot if it reads at most this many shared tokens again in another one
+    static constexpr int32_t n_start_again = 64;
 
     // another conversation takes the slot: its state is saved only if at least this many tokens would be lost
     int32_t n_save_min = 256;
