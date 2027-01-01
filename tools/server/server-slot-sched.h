@@ -217,7 +217,14 @@ struct server_prompt {
         return tokens.size();
     }
 
-    // the checkpoint that goes first when RAM is short: one at a fork, else the oldest, but the one at the last user message only if it is alone
+    // the checkpoint at the end of the system prompt, which every new chat with the same one starts from
+    const common_prompt_checkpoint * system_ckpt() const;
+
+    // whether that one is apart from the last two that the next message of this chat needs
+    bool has_system_ckpt() const;
+
+    // the checkpoint that goes first when RAM is short: one at a fork, else the oldest, but the one at the last user message only if it is alone,
+    // and the one at the end of the system prompt after all but the last two
     std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator first_ckpt_to_drop();
 
     // gives up the oldest checkpoints but the last n_keep, until `need` bytes are free. returns the bytes that came back: none for one that a cached prompt shares
@@ -415,7 +422,7 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
-    // env: LLAMA_SERVER_CACHE_KEEP_CKPT, 2 by default. When the cache is full, the oldest prompt gives up its older checkpoints but this many before it goes
+    // env: LLAMA_SERVER_CACHE_KEEP_CKPT, 2 by default. When the cache is full, the oldest prompt gives up its older checkpoints but this many, and the one at the end of the system prompt, before it goes
     // as a whole, and a new one too if that saves a prompt worth it. Its next message starts from the last two (the last user message and the newest).
     // Short prompts (at most 1024 tokens and 1/8 of the oldest one) go before it, and the entry that the next task restores stays (`keep`).
     // 0: whole prompts go and one that is too large with all its checkpoints is not cached, as before

@@ -1164,9 +1164,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         server_prompt copy;
         copy.checkpoints   = kept_checkpoints;
         copy.forks         = kept_forks;
+        copy.n_system      = prompt.n_system;
         copy.last_user_pos = prompt.last_user_pos;
         size_t size = state_size_new;
-        while (size > size_max && copy.checkpoints.size() > ckpt_keep) {
+        while (size > size_max && copy.checkpoints.size() > ckpt_keep + copy.has_system_ckpt()) {
             copy.drop_old_ckpts(copy.checkpoints.size() - 1, SIZE_MAX);
             size = state_size;
             for (const auto & c : copy.forks.get_before(copy.checkpoints)) {
@@ -1225,7 +1226,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         if (ckpt_keep == 0) {
             return false;
         }
-        if (state.prompt.checkpoints.size() > ckpt_keep) {
+        if (state.prompt.checkpoints.size() > ckpt_keep + state.prompt.has_system_ckpt()) {
             state.prompt.drop_old_ckpts(state.prompt.checkpoints.size() - 1, SIZE_MAX);
             return true;
         }
@@ -1935,11 +1936,34 @@ std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator server_prom
             return it;
         }
     }
+    if (has_system_ckpt()) {
+        const auto * ckpt_system = system_ckpt();
+        for (auto it = checkpoints.begin(); std::next(it) != checkpoints.end(); ++it) {
+            if (it->get() != ckpt_system && (*it)->n_tokens != last_user_pos) {
+                return it;
+            }
+        }
+    }
     auto it = checkpoints.begin();
     if (checkpoints.size() > 1 && (*it)->n_tokens == last_user_pos) {
         ++it;
     }
     return it;
+}
+
+const common_prompt_checkpoint * server_prompt::system_ckpt() const {
+    const common_prompt_checkpoint * res = nullptr;
+    for (const auto & ckpt : checkpoints) {
+        if (ckpt->n_tokens > server_slot_sched::n_start_again && ckpt->n_tokens <= n_system && !forks.is_fork(ckpt->n_tokens)) {
+            res = ckpt.get();
+        }
+    }
+    return res;
+}
+
+bool server_prompt::has_system_ckpt() const {
+    const auto * ckpt = system_ckpt();
+    return ckpt != nullptr && ckpt->n_tokens != last_user_pos && ckpt != checkpoints.back().get();
 }
 
 size_t server_prompt::drop_old_ckpts(size_t n_keep, size_t need) {

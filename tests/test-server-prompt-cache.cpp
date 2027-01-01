@@ -65,6 +65,53 @@ static const server_prompt_cache_state * find(const server_prompt_cache & cache,
     return nullptr;
 }
 
+// the checkpoint at the end of the system prompt is not one of the older ones: the next new chat with the same system prompt starts there
+static void test_ckpt_keep_system(testing & t) {
+    const auto make = [](int first_token, int n_system, int last_user_pos) {
+        auto res = make_prompt(1000, first_token, { 60, 60, 60, 60 }); // 100 + 240, without one of them 280
+        int i = 0;
+        for (auto & ckpt : res.checkpoints) {
+            auto copy = std::make_shared<common_prompt_checkpoint>(*ckpt);
+            copy->n_tokens = std::vector<int> { 500, 700, 900, 990 }[i++];
+            ckpt = copy;
+        }
+        res.n_system      = n_system;
+        res.last_user_pos = last_user_pos;
+        return res;
+    };
+    const auto get = [](const server_prompt_cache & cache, int first_token) {
+        std::vector<int64_t> res;
+        if (const auto * state = find(cache, first_token)) {
+            for (const auto & ckpt : state->prompt.checkpoints) {
+                res.push_back(ckpt->n_tokens);
+            }
+        }
+        return res;
+    };
+    using pos = std::vector<int64_t>;
+    const auto run = [&](size_t limit, int n_system, int last_user_pos, bool other) {
+        auto cache = make_cache(limit, false, false);
+        cache.ckpt_keep = 2;
+        cache.alloc(make(100000, n_system, last_user_pos), 100, 0);
+        if (other) {
+            cache.alloc(make(200000, n_system, last_user_pos), 100, 0);
+        }
+        t.assert_true("in the limit", cache.size() <= cache.limit_size);
+        return get(cache, 100000);
+    };
+    t.assert_true("one is enough",                     run(620, 510, 900, true)  == pos({ 500, 900, 990 }));
+    t.assert_true("no room with it: the chat goes",    run(550, 510, 900, true)  == pos());
+    t.assert_true("not known: the oldest goes",        run(620, -1,  900, true)  == pos({ 700, 900, 990 }));
+    t.assert_true("not known: the last two are left",  run(560, -1,  900, true)  == pos({ 900, 990 }));
+    t.assert_true("the last one before its end",       run(620, 800, 900, true)  == pos({ 700, 900, 990 }));
+    t.assert_true("too large for the cache",           run(290, 510, 900, false) == pos({ 500, 900, 990 }));
+    t.assert_true("first message: it is the last user message as well", run(560, 510, 500, true) == pos({ 500, 990 }));
+
+    auto prompt = make(100000, 510, 900);
+    prompt.drop_old_ckpts(2, SIZE_MAX);
+    t.assert_true("short of RAM: the last two stay", prompt.checkpoints.size() == 2 && prompt.checkpoints.front()->n_tokens == 900);
+}
+
 // a full cache gives up the older checkpoints of a prompt before the prompt
 static void test_ckpt_keep(testing & t) {
     const auto make = [](size_t limit, size_t keep) {
@@ -447,6 +494,7 @@ int main(int argc, char ** argv) {
 
     t.test("ckpt_trim", test_ckpt_trim);
     t.test("ckpt_keep", test_ckpt_keep);
+    t.test("ckpt_keep of a system prompt", test_ckpt_keep_system);
     t.test("slot of a short prompt", test_slot_of_short_prompt);
     t.test("free room", test_free_room);
     t.test("keep_next", test_keep_next);
