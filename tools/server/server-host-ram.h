@@ -15,7 +15,12 @@
 // Linux:   MemAvailable or the room in the memory cgroup, less the file pages that a GPU driver has locked (both count them as available)
 // Windows: available RAM plus the file pages of this process that Windows can take back (server_host_ram_missing also keeps 256 MiB of commit charge)
 // macOS:   0 while the kernel reports critical memory pressure (free memory says little there, the system compresses and swaps)
+//          LLAMA_SERVER_RAM_GUARD_MAC=1: from the warning on, which comes before it. 2: also what macOS can give without compressing or swapping
+//          (free pages, pages of files, purgeable ones). 0 is the default
 int64_t server_host_ram_room();
+
+// the rule for macOS. guard: LLAMA_SERVER_RAM_GUARD_MAC, level: 1 normal, 2 warning, 4 critical, ready: bytes that need no compressing, -1 if unknown
+int64_t server_host_ram_room_mac(int guard, int level, int64_t ready);
 
 // bytes missing to hold `need` more and keep the margin free, 0 if there is room, if the room is unknown or if the check is off
 // margin_max: a smaller margin than the default for what a chat cannot do without, -1 = the default

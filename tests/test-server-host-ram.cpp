@@ -97,6 +97,16 @@ static void set_world(server_prompt_cache & cache, int64_t total, int64_t margin
     server_host_ram_margin = margin;
 }
 
+// macOS: what each value of LLAMA_SERVER_RAM_GUARD_MAC makes of the memory pressure and of the free memory
+static void test_mac_rule(testing & t) {
+    for (const int level : { 1, 2, 4 }) {
+        t.assert_equal("as before", (int64_t) (level == 4 ? 0 : -1), server_host_ram_room_mac(0, level, 700));
+        t.assert_equal("from the warning on", (int64_t) (level >= 2 ? 0 : -1), server_host_ram_room_mac(1, level, 700));
+        t.assert_equal("and the free memory", (int64_t) (level >= 2 ? 0 : 700), server_host_ram_room_mac(2, level, 700));
+        t.assert_equal("free memory not known", (int64_t) (level >= 2 ? 0 : -1), server_host_ram_room_mac(2, level, -1));
+    }
+}
+
 // room or an unknown amount of it: every entry stays
 static void test_room(testing & t) {
     for (const int64_t total : { (int64_t) INT64_MAX, (int64_t) (5*100 + 1000) }) {
@@ -555,6 +565,7 @@ int main(int argc, char ** argv) {
 
     testing t(std::cerr);
     t.test("room",              test_room);
+    t.test("macOS",             test_mac_rule);
     t.test("oldest go",         test_oldest_go);
     t.test("next stays",        test_next_stays);
     t.test("no room",           test_no_room);
