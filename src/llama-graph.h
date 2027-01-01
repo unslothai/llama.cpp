@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 // at most this many output rows per decode keep their logits on the device, see llama_set_logits_topk()
@@ -1356,6 +1358,16 @@ struct llm_graph_context {
     ggml_tensor * build_draft_head_rows(
               ggml_tensor * w,
               ggml_tensor * cur) const;
+
+    // LLAMA_MTP_DRAFT_HEAD_TYPE: the best n_again of the logits [n_sub, n_outputs] of a head of a smaller type, computed from their rows in
+    // w: F32 [n_again, n_outputs], and which rows of the head they are: I32 [n_again, n_outputs]
+    ggml_tensor * build_draft_head_again(
+              ggml_tensor * w,
+              ggml_tensor * cur,
+              ggml_tensor * logits,
+              ggml_tensor * ids,
+                  int64_t   n_again,
+              ggml_tensor ** top) const;
 
     // the same logits from views of the subset's row ranges of w (LLAMA_MTP_DRAFT_HEAD_VIEW, no copy of the rows)
     ggml_tensor * build_draft_head_view(

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "llama.h"
@@ -862,6 +864,10 @@ struct llama_model {
         ggml_tensor * src = nullptr;
         ggml_tensor * w   = nullptr;
         ggml_tensor * d2t = nullptr;
+        // LLAMA_MTP_DRAFT_HEAD_TYPE: w is a smaller type than src. It only finds the n_again best tokens, whose logits come from their
+        // rows in src
+        int64_t       n_again = 0;
+        ggml_tensor * ids     = nullptr; // d2t as I32 [1, n_sub]
         std::vector<uint8_t> in; // [n_vocab] 1 for the tokens of the subset
         // LLAMA_MTP_DRAFT_HEAD_VIEW: the subset as {first row, rows} ranges of src in d2t order; w is src itself and the draft
         // graph multiplies views of these rows instead of a copy (empty: the copy in w)

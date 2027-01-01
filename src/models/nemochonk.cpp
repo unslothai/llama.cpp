@@ -1,22 +1,68 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 #include "llama-kv-resident-dsa.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-moe-cache.h"
+#include "llama-same-rows.h"
 #include "llama-memory-recurrent.h"
 
 #include <cstdlib>
+#include <fstream>
 #include <mutex>
 #include <set>
 #include <utility>
 
 // LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1 (default off): the MTP sidecar borrows the target's output.weight, see load_arch_tensors
-static bool nemochonk_mtp_share_output() {
-    static const bool on = [] {
+// =2: also one of another type, when the rows of the two files are the same matrix (llama-same-rows.h); if not, the draft keeps its own
+static int nemochonk_mtp_share_mode() {
+    static const int mode = [] {
         const char * env = getenv("LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT");
-        return env != nullptr && atoi(env) != 0;
+        return env != nullptr ? atoi(env) : 0;
     }();
-    return on;
+    return mode;
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// where the output matrix of the model that was loaded last is, for the MTP file that is loaded after it (also with --fit, which measures both)
+struct nemochonk_output_place {
+    std::mutex  mutex;
+    std::string path;
+    size_t      offs   = 0;
+    ggml_type   type   = GGML_TYPE_COUNT;
+    int64_t     n_embd = 0;
+    int64_t     n_rows = 0;
+};
+static nemochonk_output_place & nemochonk_trunk_output() {
+    static nemochonk_output_place place;
+    return place;
+}
+
+static bool nemochonk_same_output(const std::string & path, size_t offs, const ggml_tensor * mtp) {
+    auto & tgt = nemochonk_trunk_output();
+    std::lock_guard<std::mutex> lock(tgt.mutex);
+    if (tgt.path.empty() || tgt.n_embd != mtp->ne[0] || tgt.n_rows != mtp->ne[1]) {
+        LLAMA_LOG_INFO("%s: no output.weight of a matching model, the draft keeps its own (LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=2)\n", __func__);
+        return false;
+    }
+    const auto reader = [](std::ifstream & f, size_t base) {
+        return [&f, base](int64_t i, uint8_t * dst, size_t size) {
+            f.seekg((std::streamoff) (base + (size_t) i*size));
+            return (bool) f.read((char *) dst, (std::streamsize) size);
+        };
+    };
+    std::ifstream fa(path, std::ios::binary), fb(tgt.path, std::ios::binary);
+    const llama_same_rows cmp(mtp->type, reader(fa, offs), tgt.type, reader(fb, tgt.offs), mtp->ne[0], mtp->ne[1]);
+    if (!cmp.same) {
+        LLAMA_LOG_INFO("%s: output.weight of the MTP file is another matrix than the model's (row %lld, cosine %.4f), the draft keeps its own (LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=2)\n",
+            __func__, (long long) cmp.row, cmp.low);
+    }
+    return cmp.same;
+}
+// SPDX-SnippetEnd
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
@@ -107,14 +153,24 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
     // LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1: an MTP-only file (the MTP sidecar) leaves its output.weight in the file and the draft
     // context reads the target's, after checking that the bytes are the same (llama_context), which saves its device copy
     const auto * w_out = ml.get_weight(tn(LLM_TENSOR_OUTPUT, "weight").str().c_str());
-    if (nf.trunk && w_out != nullptr && nemochonk_mtp_share_output()) {
+    if (!nf.trunk && w_out != nullptr && nemochonk_mtp_share_mode() == 2) {
+        auto & place = nemochonk_trunk_output();
+        std::lock_guard<std::mutex> lock(place.mutex);
+        place.path   = ml.files.at(w_out->idx)->path();
+        place.offs   = w_out->offs;
+        place.type   = w_out->tensor->type;
+        place.n_embd = w_out->tensor->ne[0];
+        place.n_rows = w_out->tensor->ne[1];
+    }
+    if (nf.trunk && w_out != nullptr && (nemochonk_mtp_share_mode() == 2 ?
+            nemochonk_same_output(ml.files.at(w_out->idx)->path(), w_out->offs, w_out->tensor) : nemochonk_mtp_share_mode() != 0)) {
         output_shared_path  = ml.files.at(w_out->idx)->path();
         output_shared_offs  = w_out->offs;
         output_shared_bytes = ggml_nbytes(w_out->tensor);
         output_shared_type  = w_out->tensor->type;
         output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_SKIP | TENSOR_NOT_REQUIRED);
         LLAMA_LOG_INFO("%s: NemoChonk MTP file: output.weight (%.2f MiB) is not loaded, the draft reads the target's "
-            "(LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1)\n", __func__, output_shared_bytes/1024.0/1024.0);
+            "(LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=%d)\n", __func__, output_shared_bytes/1024.0/1024.0, nemochonk_mtp_share_mode());
     } else {
         output   = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
     }
