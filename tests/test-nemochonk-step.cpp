@@ -9,6 +9,9 @@
 // test-nemochonk-step --streams N  value of GGML_CUDA_HC_STREAMS: 2 (default) also joins the norms behind the reads, 1 does not
 // test-nemochonk-step --bench N  time of a step in both forms, N steps, three rounds in turn
 // Without a CUDA or ROCm device, or with a library that has no such switch, nothing is tested and the program says so (exit code 0).
+// Not reached here: on a Radeon RX 9070 class card (R9700) a step of one token can compute the two products before the delta net with different
+// kernels, and a join that moves a bias from one to the other changes the order of its sums. These cases pass there with and without the handling of
+// it (gdp-step.cu), so a pass on such a card says nothing about it: compare the replies of the real model after a prompt of 16K.
 
 #include "ggml.h"
 #include "ggml-backend.h"
