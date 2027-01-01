@@ -8290,16 +8290,20 @@ void ggml_vk_matmul(
     ctx->prealloc_split_k_need_sync = true;
 }
 
+// GGML_VK_SRC1_F16=1 (default off): a request for src1 in F16 alone, without one for the accumulation type, is also followed (the gate projections of
+// the hyper-connections of Qwen4). Else such a product keeps its 8-bit activations where the device has integer dot products.
 static bool ggml_vk_src1_prec_allows_q8(const ggml_tensor * dst) {
+    static const bool src1_f16 = getenv("GGML_VK_SRC1_F16") != nullptr && atoi(getenv("GGML_VK_SRC1_F16")) != 0;
     switch (ggml_prec_get_src(dst, 1)) {
         case GGML_PREC_UNDEFINED:
         case GGML_PREC_Q8:
         case GGML_PREC_Q4:
             return true;
+        case GGML_PREC_F16:
+            return !src1_f16 && ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED;
         case GGML_PREC_F32_PEDANTIC:
         case GGML_PREC_F32:
         case GGML_PREC_BF16:
-        case GGML_PREC_F16:
             return false;
     }
     return false;
