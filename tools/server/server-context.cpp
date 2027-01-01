@@ -691,6 +691,8 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
+        prompt_cache.t_last = t_last_used >= 0 ? t_last_used : INT64_MAX;
+
         // the part of it that was copied while the server was idle
         auto & staged = prompt_cache.staged;
         const bool is_staged = staged.matches(id, t_last_used, prompt.tokens.size(), cur_size_tgt, cur_size_dft);

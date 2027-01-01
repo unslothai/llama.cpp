@@ -306,6 +306,9 @@ struct server_prompt_cache_state {
 
     // without forks: what the limits of the cache are for, so that it keeps the same prompts
     size_t size_before() const;
+
+    // when the chat was last used, see server_prompt_cache::t_last
+    int64_t t_last = INT64_MAX;
 };
 
 // value of a LLAMA_SERVER_CACHE_* switch: on when `name` or LLAMA_SERVER_CACHE_HYBRID_KEEP is a non-zero integer
@@ -439,6 +442,9 @@ struct server_prompt_cache {
     // and the cache holds at most n_stay others
     bool   can_stay = false;
     size_t n_stay   = SIZE_MAX;
+
+    // when the prompt that alloc() gets was last used, in us. In a full cache it does not take the place of a chat that was used after it
+    int64_t t_last = INT64_MAX;
 
     // env: LLAMA_SERVER_CACHE_HYBRID_KEEP=1 turns on both switches below; each one also has its own variable.
     // both are default off, and with both off the cache behaves exactly as before.

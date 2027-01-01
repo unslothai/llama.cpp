@@ -1243,11 +1243,26 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return state.prompt.n_tokens() >= prompt.n_tokens()/4 && others < limit_size && shrink_new(limit_size - others);
     };
 
+    // a chat that stayed in its slot is saved later than a newer one: if one of the two has to go, it is the older one, as if it had been saved at once
+    const auto is_older = [&]() {
+        const auto it = std::find_if(states.begin(), states.end(), [&](const auto & cur) {
+            return &cur != keep && !is_short(cur.prompt.n_tokens(), prompt.n_tokens());
+        });
+        if (ckpt_keep == 0 || it == states.end() || it->t_last <= t_last) {
+            return false;
+        }
+        SRV_TRC(" - not caching a prompt with length %d in place of a newer one with %d\n", prompt.n_tokens(), it->prompt.n_tokens());
+        return true;
+    };
+
     // LLAMA_SERVER_CACHE_KEEP_NEXT: make room without evicting `keep`, the entry the next task restores. the loop
     // above cannot remove it: find_better only picks an entry that shares more with the new task than the saved
     // prompt does, so it is never a prefix of the saved prompt.
     if (keep != nullptr && limit_size > 0) {
         while (!states.empty() && size_before() + state_size_new > limit_size) {
+            if (is_older()) {
+                return nullptr;
+            }
             auto it = states.begin();
             if (&*it == keep) {
                 ++it;
@@ -1284,6 +1299,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         });
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size_before() + state_size_new > limit_size) {
+            if (is_older()) {
+                refused = can_stay && n_chats <= n_stay;
+                return nullptr;
+            }
             if (spare(states.front())) {
                 continue;
             }
@@ -1351,19 +1370,25 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
-    states.push_back({
+    // in the order of their last use
+    auto pos = states.end();
+    while (ckpt_keep > 0 && pos != states.begin() && std::prev(pos)->t_last > t_last) {
+        --pos;
+    }
+    const auto it = states.insert(pos, server_prompt_cache_state {
         /*.prompt =*/ prompt.clone(),
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
             /*.spec =*/ std::move(data_spec),
         },
+        /*.t_last =*/ t_last,
     });
 
-    states.back().prompt.checkpoints = std::move(kept_checkpoints);
-    states.back().prompt.forks       = std::move(kept_forks);
+    it->prompt.checkpoints = std::move(kept_checkpoints);
+    it->prompt.forks       = std::move(kept_forks);
 
-    return &states.back();
+    return &*it;
 }
 
 // RAM that comes back with a state: its checkpoints can still belong to a slot

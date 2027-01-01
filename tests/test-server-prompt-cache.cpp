@@ -65,6 +65,44 @@ static const server_prompt_cache_state * find(const server_prompt_cache & cache,
     return nullptr;
 }
 
+// a chat that stayed in its slot is saved after a newer one: in a full cache the older one goes, as if each had been saved after its last use
+static void test_older_prompt(testing & t) {
+    const auto old_chat = make_prompt(2000, 100000, {});
+    const auto new_chat = make_prompt(2000, 200000, {});
+    const auto title    = make_prompt(80,   300000, {});
+    const auto run = [&](size_t limit, size_t keep, bool can_stay, const server_prompt & first) {
+        auto cache = make_cache(limit, false, false);
+        cache.ckpt_keep = keep;
+        cache.t_last    = 20;
+        cache.alloc(first, 100, 0);
+        cache.can_stay  = can_stay;
+        cache.t_last    = 10;
+        cache.alloc(old_chat, 100, 0);
+        return cache;
+    };
+    {
+        auto cache = run(150, 2, false, new_chat);
+        t.assert_true("the newer one stays", find(cache, 200000) != nullptr && find(cache, 100000) == nullptr);
+        t.assert_equal("the older one does not stay in its slot", false, cache.refused);
+    }
+    t.assert_equal("it does next to a short request", true, run(150, 2, true, new_chat).refused);
+    {
+        auto cache = run(150, 0, false, new_chat);
+        t.assert_true("0: as before", find(cache, 200000) == nullptr && find(cache, 100000) != nullptr);
+    }
+    {
+        auto cache = run(150, 2, false, title);
+        t.assert_true("a newer short one goes for a chat", find(cache, 300000) == nullptr && find(cache, 100000) != nullptr);
+    }
+    {
+        auto cache = run(250, 2, false, new_chat);
+        t.assert_true("room for both, the older one first", cache.states.size() == 2 && cache.states.front().prompt.tokens[0] == 100000);
+        cache.t_last = 30;
+        cache.alloc(make_prompt(2000, 400000, {}), 100, 0);
+        t.assert_true("and it goes first", find(cache, 100000) == nullptr && find(cache, 200000) != nullptr && find(cache, 400000) != nullptr);
+    }
+}
+
 // the checkpoint at the end of the system prompt is not one of the older ones: the next new chat with the same system prompt starts there
 static void test_ckpt_keep_system(testing & t) {
     const auto make = [](int first_token, int n_system, int last_user_pos) {
@@ -494,6 +532,7 @@ int main(int argc, char ** argv) {
 
     t.test("ckpt_trim", test_ckpt_trim);
     t.test("ckpt_keep", test_ckpt_keep);
+    t.test("older prompt", test_older_prompt);
     t.test("ckpt_keep of a system prompt", test_ckpt_keep_system);
     t.test("slot of a short prompt", test_slot_of_short_prompt);
     t.test("free room", test_free_room);
