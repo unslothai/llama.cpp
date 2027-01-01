@@ -79,6 +79,11 @@ bool ggml_metal_op_mul_mat_f16_act_shape(const struct ggml_tensor * op, int mode
 // OS 26.2 cooperative tensor layout): unset/0 = off (stock), 1 = from 1024 src1 rows, N >= 16 = from N src1 rows
 // port of LXD-8/llama.cpp metal-m5 54c5f594e (MIT); the weights are dequantized to f16 into the MUL_MAT extra buffer
 int64_t ggml_metal_mm_nax_min_rows(void);
+
+// GGML_METAL_HC_BRANCH=1: a hyper-connection branch between two blocks runs as one group with 16-bit data between its kernels
+// (N >= 16: from N rows). 0 when off or without the NAX kernels
+void    ggml_metal_hc_branch_set_nax(bool has_nax);
+int64_t ggml_metal_hc_branch_min_rows(void);
 bool    ggml_metal_op_mul_mat_nax_shape(const struct ggml_tensor * op, int64_t min_rows);
 
 // n_expert_used values with an instantiated kernel_mul_mm_id_map0 (kernels/mul_mm.metal)

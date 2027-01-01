@@ -97,11 +97,12 @@ template [[host_name("kernel_mul_mm_dq_" #name "_f16")]] kernel mul_mm_dq_t kern
 NAX_QTYPES(DQ_F16_INSTANCE)
 
 // dst[m][n] = sum_k src1[m][k] * src0[n][k] with f16 operands loaded straight into registers, no threadgroup memory
-template<typename T, short BM, short BN, short WM, short WN>
+// T1 = float: the activations are rounded to T in the load
+template<typename T, short BM, short BN, short WM, short WN, typename T1 = T>
 static inline void kernel_mul_mm_nax_impl(
         constant ggml_metal_kargs_mul_mm_nax & args,
         device const T     * src0,
-        device const T     * src1,
+        device const T1    * src1,
         device       float * dst,
         uint3  tgpig,
         ushort tiisg,
@@ -128,7 +129,7 @@ static inline void kernel_mul_mm_nax_impl(
     const short2 sc = nax_coord(tiisg);
 
     // per-lane row pointers, clamped to the last row - rows past the end are computed but never stored
-    device const T * pa[TM][2];
+    device const T1 * pa[TM][2];
     device const T * pb[TN][2];
 
     FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
@@ -170,7 +171,7 @@ static inline void kernel_mul_mm_nax_impl(
             FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
                 FOR_UNROLL (short kk = 0; kk < TK; ++kk) {
                     FOR_UNROLL (short i = 0; i < 2; ++i) {
-                        const vec<T, 4> v = *((device const vec<T, 4> *) (pa[mm][i] + k + kk*16));
+                        const vec<T, 4> v = vec<T, 4>(*((device const vec<T1, 4> *) (pa[mm][i] + k + kk*16)));
                         a[mm][kk][i*4 + 0] = v[0];
                         a[mm][kk][i*4 + 1] = v[1];
                         a[mm][kk][i*4 + 2] = v[2];
@@ -243,6 +244,180 @@ void kernel_mul_mm_nax_f16(
     kernel_mul_mm_nax_impl<half, OP_MUL_MM_NAX_BM, OP_MUL_MM_NAX_BN, OP_MUL_MM_NAX_WM, OP_MUL_MM_NAX_WN>(
             args, src0, src1, dst, tgpig, tiisg, sgitg);
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+[[kernel, max_total_threads_per_threadgroup(OP_MUL_MM_NAX_WM*OP_MUL_MM_NAX_WN*32)]]
+void kernel_mul_mm_nax_f16_f32(
+        constant ggml_metal_kargs_mul_mm_nax & args,
+        device const half  * src0,
+        device const float * src1,
+        device       float * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mm_nax_impl<half, OP_MUL_MM_NAX_BM, OP_MUL_MM_NAX_BN, OP_MUL_MM_NAX_WM, OP_MUL_MM_NAX_WN, float>(
+            args, src0, src1, dst, tgpig, tiisg, sgitg);
+}
+
+// GGML_METAL_HC_BRANCH: the up product of a hyper-connection branch, with its gate and the mean over the streams in registers
+// dst[m][n] = scale * sum_s sigmoid(sum_k lo[m][k] * up[s*N + n][k]) * x[m][s*N + n]
+[[kernel, max_total_threads_per_threadgroup(OP_MUL_MM_NAX_WM*OP_MUL_MM_NAX_WN*32)]]
+void kernel_hc_up_mix_f16(
+        constant ggml_metal_kargs_hc_up_mix & args,
+        device const half  * up,
+        device const half  * lo,
+        device const float * x,
+        device       char * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short SM = OP_MUL_MM_NAX_BM/OP_MUL_MM_NAX_WM;
+    constexpr short SN = OP_MUL_MM_NAX_BN/OP_MUL_MM_NAX_WN;
+    constexpr short TM = SM/16;
+    constexpr short TN = SN/16;
+
+    static_assert(TN == 2, "the up fragments are consumed as one pair");
+
+    const int tile_m = (tgpig.y << args.swz) + (tgpig.x & ((1 << args.swz) - 1));
+    const int tile_n = tgpig.x >> args.swz;
+
+    if (tile_m >= args.tiles_m || tile_n >= args.tiles_n) {
+        return;
+    }
+
+    const int m0 = tile_m*OP_MUL_MM_NAX_BM + SM*(sgitg/OP_MUL_MM_NAX_WN);
+    const int n0 = tile_n*OP_MUL_MM_NAX_BN + SN*(sgitg%OP_MUL_MM_NAX_WN);
+
+    const short2 sc = nax_coord(tiisg);
+
+    // rows and columns past the end are computed from the last ones but never stored
+    int rm[TM][2];
+    int rn[TN][2];
+    int cn[TN];
+
+    FOR_UNROLL (short i = 0; i < 2; ++i) {
+        FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+            rm[mm][i] = min(m0 + mm*16 + sc.y + i*8, args.M - 1);
+        }
+        FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+            rn[nn][i] = min(n0 + nn*16 + sc.y + i*8, args.N - 1);
+        }
+    }
+    FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+        cn[nn] = min(n0 + nn*16 + sc.x, args.N - 4);
+    }
+
+    float4 acc[TM][TN][2];
+    FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+        FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+            FOR_UNROLL (short i = 0; i < 2; ++i) {
+                acc[mm][nn][i] = float4(0.0f);
+            }
+        }
+    }
+
+    #pragma clang loop unroll(disable)
+    for (int s = 0; s < args.n_hc; ++s) {
+        device const half * ups = up + (uint64_t) s*args.N*args.K;
+
+        vec<float, 8> c[TM][TN];
+        FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+            FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+                c[mm][nn] = 0.0f;
+            }
+        }
+
+        #pragma clang loop unroll(disable)
+        for (int k = 0; k < args.K; k += 16) {
+            volatile int compiler_barrier;
+
+            vec<half, 8> a[TM];
+            vec<half, 8> b[TN];
+
+            FOR_UNROLL (short i = 0; i < 2; ++i) {
+                FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+                    const half4 v = *((device const half4 *) (lo + (uint64_t) rm[mm][i]*args.K + k + sc.x));
+                    a[mm][i*4 + 0] = v[0];
+                    a[mm][i*4 + 1] = v[1];
+                    a[mm][i*4 + 2] = v[2];
+                    a[mm][i*4 + 3] = v[3];
+                }
+                FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+                    const half4 v = *((device const half4 *) (ups + (uint64_t) rn[nn][i]*args.K + k + sc.x));
+                    b[nn][i*4 + 0] = v[0];
+                    b[nn][i*4 + 1] = v[1];
+                    b[nn][i*4 + 2] = v[2];
+                    b[nn][i*4 + 3] = v[3];
+                }
+            }
+
+            FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+                nax_mma<float, half, half, true>(c[mm][0], c[mm][1], a[mm], b[0], b[1]);
+            }
+
+            (void) compiler_barrier;
+        }
+
+        FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+            FOR_UNROLL (short i = 0; i < 2; ++i) {
+                device const float * xr = x + ((uint64_t) rm[mm][i]*args.n_hc + s)*args.N;
+
+                FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+                    const float4 g = float4(c[mm][nn][i*4 + 0], c[mm][nn][i*4 + 1], c[mm][nn][i*4 + 2], c[mm][nn][i*4 + 3]);
+
+                    // the expressions and the order of kernel_dsv4_hc_pre_gated_f32
+                    acc[mm][nn][i] = fma(*((device const float4 *) (xr + cn[nn])), 1.0f/(1.0f + exp(-g)), acc[mm][nn][i]);
+                }
+            }
+        }
+    }
+
+    FOR_UNROLL (short mm = 0; mm < TM; ++mm) {
+        FOR_UNROLL (short i = 0; i < 2; ++i) {
+            const int r = m0 + mm*16 + sc.y + i*8;
+            if (r >= args.M) {
+                continue;
+            }
+
+            device float * d = (device float *) (dst + (uint64_t) r*args.nb_d1);
+
+            FOR_UNROLL (short nn = 0; nn < TN; ++nn) {
+                const int col = n0 + nn*16 + sc.x;
+                if (col < args.N) {
+                    *((device float4 *) (d + col)) = args.scale*acc[mm][nn][i];
+                }
+            }
+        }
+    }
+}
+
+// the low-rank rows between the two products: dst = the scaled f32 rows, silu = silu of their first n_silu columns in f16
+kernel void kernel_hc_lo_f16(
+        constant ggml_metal_kargs_hc_lo & args,
+        device const char * src,
+        device       char * dst,
+        device       half * silu,
+        uint3   tgpig [[threadgroup_position_in_grid]],
+        ushort3 tpitg [[thread_position_in_threadgroup]],
+        ushort3   ntg [[threads_per_threadgroup]]) {
+    device const float4 * s = (device const float4 *) (src + tgpig.x*args.nb_s1);
+    device       float4 * d = (device       float4 *) (dst + tgpig.x*args.nb_d1);
+    device       half4  * u = (device       half4  *) (silu + (uint64_t) tgpig.x*args.n_silu);
+
+    for (int i = tpitg.x; i < args.ne0/4; i += ntg.x) {
+        const float4 v = args.scale*s[i] + args.bias;
+
+        d[i] = v;
+
+        if (i < args.n_silu/4) {
+            u[i] = half4(v/(1.0f + exp(-v)));
+        }
+    }
+}
+// SPDX-SnippetEnd
 #endif // GGML_METAL_HAS_TENSOR
 
 // each block_q contains 16*nl weights

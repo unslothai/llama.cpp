@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-fusion.h"
 
 #include "ggml-metal-common.h"
@@ -469,6 +471,129 @@ static bool ggml_metal_fusion_check_hc_tail_attn(
 
     return true;
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+static int32_t ggml_metal_fusion_uses(const ggml_cgraph * gf, const ggml_tensor * t) {
+    const size_t pos = ggml_hash_find(&gf->visited_hash_set, t);
+    return ggml_bitset_get(gf->visited_hash_set.used, pos) ? gf->use_counts[pos] : 0;
+}
+
+// a contiguous f32 view of all of src that is read n times
+static bool ggml_metal_fusion_is_full_view(const ggml_cgraph * gf, const ggml_tensor * v, const ggml_tensor * src, int32_t n) {
+    return v->op == GGML_OP_RESHAPE && v->type == GGML_TYPE_F32 && ggml_is_contiguous(v) && ggml_nelements(v) == ggml_nelements(src) &&
+           !(v->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_metal_fusion_uses(gf, v) == n;
+}
+
+// nodes = sigmoid, scale, hc_post, rms_norm, mul (HC_TAIL_ATTN), mul_mat (down and inject rows), scale, silu, mul_mat (up), hc_pre
+// the silu rows are stored as f16, the up product is not stored: nothing outside of the group may read them
+static bool ggml_metal_fusion_check_hc_branch(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    const int64_t min_rows = ggml_metal_hc_branch_min_rows();
+    if (min_rows <= 0) {
+        return false;
+    }
+
+    const ggml_tensor * hp  = nodes[2];
+    const ggml_tensor * xn  = nodes[4];
+    const ggml_tensor * mm  = nodes[5];
+    const ggml_tensor * sc  = nodes[6];
+    const ggml_tensor * si  = nodes[7];
+    const ggml_tensor * up  = nodes[8];
+    const ggml_tensor * pre = nodes[9];
+
+    if (hp->op != GGML_OP_DSV4_HC_POST || xn->op != GGML_OP_MUL || mm->op != GGML_OP_MUL_MAT || sc->op != GGML_OP_SCALE ||
+        si->op != GGML_OP_UNARY || ggml_get_unary_op(si) != GGML_UNARY_OP_SILU || up->op != GGML_OP_MUL_MAT ||
+        pre->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(pre, 1) == 0) {
+        return false;
+    }
+
+    const int64_t n_embd = hp->ne[0];
+    const int64_t n_hc   = hp->ne[1];
+    const int64_t nt     = hp->ne[2];
+
+    if (nt < min_rows || n_embd % 16 != 0) {
+        return false;
+    }
+
+    const ggml_tensor * wd = mm->src[0];
+    const ggml_tensor * wu = up->src[0];
+    const ggml_tensor * x2 = mm->src[1];
+    const ggml_tensor * x3 = pre->src[0];
+    const ggml_tensor * g3 = pre->src[1];
+    const ggml_tensor * lo = si->src[0];
+
+    // xn -> x2 [n_embd*n_hc, nt] -> x3 [n_embd, n_hc, nt]
+    if (!ggml_metal_fusion_is_private(xn, gf, node_idxs[idx + 4]) || x2->src[0] != xn || x3->src[0] != x2 ||
+        !ggml_metal_fusion_is_full_view(gf, x2, xn, 2) || !ggml_metal_fusion_is_full_view(gf, x3, xn, 1) ||
+        x2->ne[0] != n_embd*n_hc || x2->ne[1] != nt || !ggml_are_same_shape(x3, hp)) {
+        return false;
+    }
+
+    if (wd->type != GGML_TYPE_Q8_0 || wd->ne[0] != n_embd*n_hc || wd->ne[2] != 1 || wd->ne[3] != 1 || !ggml_is_contiguous(wd) ||
+        wu->type != GGML_TYPE_Q8_0 || wu->ne[1] != n_embd*n_hc || wu->ne[2] != 1 || wu->ne[3] != 1 || !ggml_is_contiguous(wu) ||
+        wu->ne[0] % 32 != 0 || wd->ne[1] % 4 != 0 || wd->ne[1] < wu->ne[0] ||
+        ggml_get_src_scale(mm, 0) != nullptr || ggml_get_src_scale(up, 0) != nullptr) {
+        return false;
+    }
+
+    if (!ggml_metal_fusion_is_private(mm, gf, node_idxs[idx + 5]) || sc->src[0] != mm || sc->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(sc, mm) || !ggml_is_contiguous(sc) || !ggml_is_contiguous(mm)) {
+        return false;
+    }
+
+    // the first columns of the scaled rows
+    if (lo->op != GGML_OP_VIEW || lo->view_src != sc || lo->view_offs != 0 || lo->type != GGML_TYPE_F32 ||
+        lo->ne[0] != wu->ne[0] || lo->ne[1] != nt || lo->nb[1] != sc->nb[1] || ggml_metal_fusion_uses(gf, lo) != 1 ||
+        (lo->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+
+    if (!ggml_metal_fusion_is_private(si, gf, node_idxs[idx + 7]) || !ggml_is_contiguous(si) || up->src[1] != si ||
+        !ggml_metal_fusion_is_private(up, gf, node_idxs[idx + 8]) || !ggml_is_contiguous(up) || g3->src[0] != up ||
+        !ggml_metal_fusion_is_full_view(gf, g3, up, 1) || !ggml_are_same_shape(g3, hp) ||
+        pre->type != GGML_TYPE_F32 || pre->nb[0] != sizeof(float) || pre->ne[0] != n_embd || pre->ne[1] != nt) {
+        return false;
+    }
+
+    // the up product is not stored, its memory takes the f16 copy of each weight matrix in turn
+    if (ggml_nbytes(up) < sizeof(ggml_fp16_t)*std::max(ggml_nelements(wd), ggml_nelements(wu))) {
+        return false;
+    }
+
+    if (!ggml_metal_fusion_check_hc_tail_attn(fusion, nodes, gf, node_idxs, idx, mode)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        for (const ggml_tensor * t : { mm, sc, si, up, pre, wd, wu }) {
+            if (!t->data) {
+                return false;
+            }
+        }
+
+        // every node may be written while the ones before it are still read
+        const ggml_tensor * dsts[] = { hp, xn, mm, sc, si, up, pre };
+        for (int i = 1; i < 7; ++i) {
+            for (int j = 0; j < i; ++j) {
+                const bool elementwise = dsts[i] == sc && dsts[j] == mm && sc->data == mm->data;
+                if (!elementwise && ggml_metal_fusion_overlap(dsts[i], dsts[j])) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    return true;
+}
+// SPDX-SnippetEnd
 
 static bool ggml_metal_fusion_check_norm_mul_sigmul(
         const ggml_metal_fusion       * fusion,
@@ -2228,6 +2353,8 @@ static const std::vector<ggml_op> ops_conv_rows         = { GGML_OP_CONCAT, GGML
 static const std::vector<ggml_op> ops_conv_rows_cont    = { GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_norm_mul_sigmul    = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_norm_mul_sigmul_1v = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_hc_branch         = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL,
+                                                            GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
 static const std::vector<ggml_op> ops_gdn_conv_step     = { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY,
                                                             GGML_OP_SSM_CONV, GGML_OP_UNARY,
                                                             GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE,
@@ -2332,6 +2459,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MV_SCALE_SILU, ops_mul_mv_scale_silu, {1}, true, ggml_metal_fusion_check_mul_mv_scale_silu, qwen4exp_only },
     { GGML_METAL_FUSION_HC_POST_NORM_MUL,  ops_hc_post_norm_mul,  {0}, true, ggml_metal_fusion_check_hc_post_norm_mul, qwen4exp_only },
     { GGML_METAL_FUSION_HC_TAIL_ATTN,      ops_hc_tail_attn,      {2}, true, ggml_metal_fusion_check_hc_tail_attn, qwen4exp_only },
+    { GGML_METAL_FUSION_HC_BRANCH,         ops_hc_branch,         {2, 6}, true, ggml_metal_fusion_check_hc_branch, qwen4exp_only },
     { GGML_METAL_FUSION_CONV_ROWS,         ops_conv_rows,         {1},    true, ggml_metal_fusion_check_conv_rows, qwen4exp_only },
     { GGML_METAL_FUSION_CONV_ROWS_CONT,    ops_conv_rows_cont,    {},     true, ggml_metal_fusion_check_conv_rows_cont, qwen4exp_only },
     { GGML_METAL_FUSION_NORM_MUL_SIGMUL,   ops_norm_mul_sigmul,    {},  true, ggml_metal_fusion_check_norm_mul_sigmul, qwen4exp_only },
@@ -2399,6 +2527,55 @@ static void ggml_metal_fusion_add_pattern_alloc_deps(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// HC_BRANCH writes the scaled rows, the silu rows and the mixed rows while their sources are still read, and it keeps the weights
+// in the memory of the up product from the down product on: the sources and the down product must live that long
+static bool ggml_metal_fusion_add_hc_branch_deps(
+        void * user_data,
+        void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
+        ggml_cgraph * gf, int i, int * i_last) {
+    int n = 0;
+    int idxs[16];
+    for (int j = i; j < gf->n_nodes && n < (int) ops_hc_branch.size(); ++j) {
+        if (ggml_op_is_empty(gf->nodes[j]->op)) {
+            continue;
+        }
+        if (gf->nodes[j]->op != ops_hc_branch[n]) {
+            return false;
+        }
+        idxs[n++] = j;
+    }
+    if (n < (int) ops_hc_branch.size()) {
+        return false;
+    }
+
+    ggml_tensor * const sg  = gf->nodes[idxs[0]];
+    ggml_tensor * const hp  = gf->nodes[idxs[2]];
+    ggml_tensor * const mul = gf->nodes[idxs[4]];
+    ggml_tensor * const mm  = gf->nodes[idxs[5]];
+    ggml_tensor * const si  = gf->nodes[idxs[7]];
+    ggml_tensor * const up  = gf->nodes[idxs[8]];
+    ggml_tensor * const pre = gf->nodes[idxs[9]];
+
+    if (pre->ne[1] < ggml_metal_hc_branch_min_rows()) {
+        return false;
+    }
+
+    add_alloc_dep(user_data, sg->src[0], mul);
+    add_alloc_dep(user_data, hp->src[0], mul);
+    add_alloc_dep(user_data, hp->src[1], mul);
+    add_alloc_dep(user_data, mm,         up);
+    add_alloc_dep(user_data, si,         pre);
+
+    *i_last = idxs[9];
+
+    return true;
+}
+// SPDX-SnippetEnd
+
 void ggml_metal_fusion_add_alloc_deps(
         void * user_data,
         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
@@ -2406,15 +2583,25 @@ void ggml_metal_fusion_add_alloc_deps(
     const bool qwen4exp = ggml_metal_fusion_graph_is_qwen4exp(gf);
     const bool wide     = ggml_metal_fusion_wide_enabled();
 
+    const bool hc_branch = qwen4exp && ggml_metal_hc_branch_min_rows() > 0;
+
     for (int i = 0; i < gf->n_nodes; ++i) {
         const ggml_metal_fusion * best = nullptr;
         int best_raw = 0;
+
+        if (hc_branch && gf->nodes[i]->op == GGML_OP_UNARY) {
+            int i_last = i;
+            if (ggml_metal_fusion_add_hc_branch_deps(user_data, add_alloc_dep, gf, i, &i_last)) {
+                i = i_last;
+                continue;
+            }
+        }
 
         for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
             if ((fusion.qwen4exp && !qwen4exp) || (fusion.wide_only && !wide)) {
                 continue;
             }
-            if ((int) fusion.ops_all.size() <= best_raw ||
+            if ((int) fusion.ops_all.size() <= best_raw || fusion.id == GGML_METAL_FUSION_HC_BRANCH ||
                 ((fusion.id == GGML_METAL_FUSION_CONV_ROWS || fusion.id == GGML_METAL_FUSION_CONV_ROWS_CONT) &&
                  (ggml_metal_conv_rows_min() == 0 || gf->nodes[i]->ne[0] - 3 < ggml_metal_conv_rows_min()))) {
                 continue;
@@ -2750,7 +2937,8 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
 
         // the compute phase has allocated tensors and can detect aliasing between
         // external sources and fused outputs; the optimizer phase cannot do this yet
-        if (mode == GGML_METAL_FUSION_FULL &&
+        // HC_BRANCH: its first kernel has read the external sources before the others write, its check covers the rest
+        if (mode == GGML_METAL_FUSION_FULL && fusion.id != GGML_METAL_FUSION_HC_BRANCH &&
                 !ggml_metal_fusion_check_memory_ranges(&fusion, nodes, n_ops)) {
             continue;
         }

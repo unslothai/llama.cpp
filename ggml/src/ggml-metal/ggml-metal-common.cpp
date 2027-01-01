@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <atomic>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -112,6 +113,22 @@ bool ggml_metal_op_mul_mat_f16_act_shape(const struct ggml_tensor * op, int mode
     const double flop = 2.0*(double) src0->ne[0]*(double) src0->ne[1]*(double) ggml_nrows(src1);
 
     return src1->ne[1] >= 128 && flop >= 4e9;
+}
+
+static std::atomic<bool> g_hc_branch_nax { false };
+
+void ggml_metal_hc_branch_set_nax(bool has_nax) {
+    g_hc_branch_nax = has_nax;
+}
+
+int64_t ggml_metal_hc_branch_min_rows(void) {
+    static const int64_t min_rows = [] {
+        const char * env = getenv("GGML_METAL_HC_BRANCH");
+        const long long val = env != nullptr ? atoll(env) : 0;
+        return val == 1 ? (int64_t) 256 : val >= 16 ? (int64_t) val : (int64_t) 0;
+    }();
+
+    return g_hc_branch_nax ? min_rows : 0;
 }
 
 int64_t ggml_metal_mm_nax_min_rows(void) {

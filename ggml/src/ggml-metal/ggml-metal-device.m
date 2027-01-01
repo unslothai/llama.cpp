@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #import "ggml-metal-device.h"
 #import "ggml-metal-fusion.h"
 
@@ -1353,6 +1355,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
 
                 // GGML_METAL_MM_NAX: the register-resident NAX kernels need the cooperative tensor layout of OS 26.2+
                 dev->props.has_nax = dev->props.has_tensor && dev->library && ggml_metal_library_has_function(dev->library, "kernel_nax_ok");
+                ggml_metal_hc_branch_set_nax(dev->props.has_nax);
 
                 if (dev->props.use_residency_sets) {
                     dev->rsets = ggml_metal_rsets_init(dev);
