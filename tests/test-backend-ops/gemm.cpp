@@ -275,6 +275,9 @@ struct test_mul_mat_large_columns : public test_mul_mat {
 
     std::string vars() override { return test_mul_mat::vars() + ",large_columns=1"; }
 
+    // other backends (Vulkan) multiply in fp16 and cannot hold these values
+    bool runs_on(ggml_backend_t backend) override { return strncmp(ggml_backend_name(backend), "CUDA", 4) == 0; }
+
     void initialize_tensors(ggml_context * ctx) override {
         test_mul_mat::initialize_tensors(ctx);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {

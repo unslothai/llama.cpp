@@ -325,6 +325,12 @@ struct test_case {
 
     static bool is_htp_backend(ggml_backend_t backend);
 
+    // false: the values of the test are made for another backend, it is skipped here
+    virtual bool runs_on(ggml_backend_t backend) {
+        GGML_UNUSED(backend);
+        return true;
+    }
+
     // tensors that the graph of the test may have, sentinels included
     virtual size_t max_tensors() {
         return 128;

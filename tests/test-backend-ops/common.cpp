@@ -1216,6 +1216,9 @@ test_status_t test_case::eval(ggml_backend_t backend1,
         //printf("  %s: skipping\n", op_desc(out).c_str());
         return test_status_t::SKIPPED;
     }
+    if (!runs_on(backend1)) {
+        return test_status_t::SKIPPED;
+    }
 
     // check if the backends support the ops
     bool supported = true;
