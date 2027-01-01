@@ -1183,7 +1183,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         state_size_new   = size;
         return true;
     };
-    if (ckpt_keep > 0 && limit_size > 0 && state_size_new > limit_size) {
+    // one that can stay in its slot is not made to fit: the next chat would push it out of the cache
+    if (ckpt_keep > 0 && limit_size > 0 && state_size_new > limit_size && !can_stay) {
         shrink_new(limit_size);
     }
 

@@ -193,6 +193,9 @@ static void test_ckpt_keep(testing & t) {
         t.assert_true("cached", cache.alloc(a, 100, 0) != nullptr);
         t.assert_equal("two are left", (size_t) 2, n(find(cache, 100000)));
         t.assert_equal("not refused", false, cache.refused);
+        auto stay = make(250, 2);
+        stay.can_stay = true;
+        t.assert_true("it stays in its slot if it can", stay.alloc(a, 100, 0) == nullptr && stay.refused);
         auto small = make(210, 2);
         t.assert_true("too large with two", small.alloc(a, 100, 0) == nullptr);
         t.assert_equal("refused, it stays in its slot", true, small.refused);
@@ -233,7 +236,7 @@ static void test_ckpt_keep(testing & t) {
         cache.can_stay = false;
         t.assert_true("cached", cache.alloc(b, 100, 0) != nullptr && !cache.refused);
         t.assert_true("the first chat went", find(cache, 100000) == nullptr);
-        auto other = make(300, 2);
+        auto other = make(350, 2);
         other.alloc(title, 100, 0);
         other.can_stay = true;
         t.assert_true("in place of a title", other.alloc(b, 100, 0) != nullptr && find(other, 300000) == nullptr);
