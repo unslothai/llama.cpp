@@ -704,7 +704,7 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_gated_delta_net_replay(24, 128, n, 1, 1, false, 9, false));
     }
     test_cases.emplace_back(new test_gated_delta_net_replay(24, 128, 193, 2, 1, false, 9, false));
-    // GGML_CUDA_GDN_MMA_24=1: from 64 updates on in chunks of 16, the padding is skipped where the state is zero
+    // 24 heads in the tensor core kernel (GGML_CUDA_GDN_MMA_24): from 64 updates on in chunks of 16, the padding is skipped where the state is zero
     for (bool zero_state : { true, false }) {
         for (int n : { 1, 3, 22, 64, 341, 1024 }) {
             test_cases.emplace_back(new test_gated_delta_net_padded(24, 64, n, 1, zero_state));

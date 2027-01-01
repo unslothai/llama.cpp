@@ -467,20 +467,21 @@ enum class gdn_path {
     whole_head
 };
 
-// GGML_CUDA_GDN_MMA_24=1 (default off): this kernel also for 24 heads (NemoChonk)
-static bool gdn_mma_24_enabled() {
-    static const bool enabled = [] {
+// 24 heads (NemoChonk): on for the two chips that were measured, RTX 30 and RTX 40.
+// GGML_CUDA_GDN_MMA_24=0 turns it off, =1 also turns it on for the other chips of this kernel.
+static bool gdn_mma_24_enabled(int cc) {
+    static const int env = [] {
         const char * e = getenv("GGML_CUDA_GDN_MMA_24");
-        return e != nullptr && atoi(e) != 0;
+        return e != nullptr ? (atoi(e) != 0 ? 1 : 0) : -1;
     }();
-    return enabled;
+    return env >= 0 ? env == 1 : cc == GGML_CUDA_CC_AMPERE_GA10X || cc == GGML_CUDA_CC_ADA_LOVELACE;
 }
 
 template <typename T>
 static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> & a) {
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
     const bool heads_16 = a.H_k == 16 && (a.H == 16 || a.H == 32 || a.H == 48 || a.H == 64);
-    const bool heads_24 = a.H_k == 24 && a.H == 24 && gdn_mma_24_enabled();
+    const bool heads_24 = a.H_k == 24 && a.H == 24 && gdn_mma_24_enabled(ggml_cuda_info().devices[device].cc);
     if (!a.eligible || (!heads_16 && !heads_24) || a.n_tokens < 64 ||
         a.n_tokens > INT64_MAX - 32 || a.rq3 <= 0 || a.n_seqs <= 0 || a.n_seqs > INT_MAX / (a.H * 4)) {
         return gdn_path::ar;
