@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-ops.h"
 
 #include "ggml.h"
@@ -1536,11 +1538,12 @@ static void ggml_metal_op_encode_lightning_indexer(ggml_metal_op_t ctx, const gg
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(k_rows ? k_rows->src[1] : q), 6);
 
-    const int nsg   = OP_LIGHTNING_INDEXER_NSG;
-    const int nkptg = OP_LIGHTNING_INDEXER_NKPSG*nsg;
-    const int nbptg = OP_LIGHTNING_INDEXER_NBPTG;
-
     auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, kd->type, w_fill != nullptr, k_rows != nullptr);
+
+    const int nsg   = pipeline.nsg;
+    const int nkptg = pipeline.nr0;
+    const int nbptg = pipeline.nr1;
+
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
     ggml_metal_encoder_dispatch_threadgroups(enc,

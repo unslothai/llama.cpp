@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -1187,6 +1189,132 @@ void kernel_mul_mm_id_nax(
         }
     }
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+constant bool FC_indexer_nax_w_const [[function_constant(FC_LIGHTNING_INDEXER + 1)]]; // head weights = args.w_val
+constant bool FC_indexer_nax_gather  [[function_constant(FC_LIGHTNING_INDEXER + 2)]]; // key i is the k row kcells[i]
+
+// GGML_METAL_QSA_SCORES: kernel_lightning_indexer for 4 heads on the matrix units, no threadgroup memory and no barriers. Each simdgroup scores
+// 8 queries (32 rows of heads) against 32 keys. Both operands are rounded to half as in kernel_lightning_indexer
+template<typename TK>
+kernel void kernel_lightning_indexer_nax(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        device const int32_t * kcells,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int i_kv    = (tgpig.x*OP_LIGHTNING_INDEXER_NAX_SG + sgitg)*32;
+    const int i_batch = tgpig.y*8;
+    const int i_s     = tgpig.z;
+
+    // the grid covers whole threadgroups
+    if (i_kv >= args.n_kv) {
+        return;
+    }
+
+    const short2 sc = nax_coord(tiisg);
+
+    // rows past the end repeat the last one and are not stored
+    device const float * pq[2][2];
+    device const TK    * pk[2][2];
+
+    FOR_UNROLL (short mm = 0; mm < 2; ++mm) {
+        FOR_UNROLL (short i = 0; i < 2; ++i) {
+            const short r = mm*16 + i*8 + sc.y;
+
+            const int ib = min(i_batch + r/4, args.n_batch - 1);
+            const int ik = min(i_kv + r,      args.n_kv    - 1);
+
+            pq[mm][i] = (device const float *) (q + (r%4)*args.nbq1 + ib*args.nbq2 + i_s*args.nbq3) + sc.x;
+            pk[mm][i] = (device const TK    *) (k + (FC_indexer_nax_gather ? (int64_t) kcells[ik] : (int64_t) ik)*args.nbk2 + i_s*args.nbk3) + sc.x;
+        }
+    }
+
+    vec<float, 8> c[2][2];
+    FOR_UNROLL (short mm = 0; mm < 2; ++mm) {
+        FOR_UNROLL (short nn = 0; nn < 2; ++nn) {
+            c[mm][nn] = 0.0f;
+        }
+    }
+
+    #pragma clang loop unroll(disable)
+    for (short d = 0; d < OP_LIGHTNING_INDEXER_DK; d += 16) {
+        volatile int compiler_barrier;
+
+        vec<half, 8> a[2];
+        vec<half, 8> b[2];
+
+        FOR_UNROLL (short mm = 0; mm < 2; ++mm) {
+            FOR_UNROLL (short i = 0; i < 2; ++i) {
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    a[mm][i*4 + j] = (half) pq[mm][i][d + j];
+                    b[mm][i*4 + j] = (half) pk[mm][i][d + j];
+                }
+            }
+        }
+
+        FOR_UNROLL (short mm = 0; mm < 2; ++mm) {
+            nax_mma<float, half, half, true>(c[mm][0], c[mm][1], a[mm], b[0], b[1]);
+        }
+
+        (void) compiler_barrier;
+    }
+
+    FOR_UNROLL (short mm = 0; mm < 2; ++mm) {
+        FOR_UNROLL (short i = 0; i < 2; ++i) {
+            const short r = mm*16 + i*8 + sc.y;
+
+            const int  ib  = i_batch + r/4;
+            const bool own = r%4 == 0 && ib < args.n_batch;
+
+            const float wh = FC_indexer_nax_w_const ? args.w_val :
+                ((device const float *) (w + min(ib, args.n_batch - 1)*args.nbw1 + i_s*args.nbw3))[r%4];
+
+            device const half  * pm = (device const half  *) (m   + min(ib, args.n_batch - 1)*args.nbm1 + (i_s % args.mask_ne3)*args.nbm3);
+            device       float * pd = (device       float *) (dst + min(ib, args.n_batch - 1)*args.nb1  + i_s*args.nb3);
+
+            FOR_UNROLL (short nn = 0; nn < 2; ++nn) {
+                // the 4 heads of a query lie in 4 lanes with the same columns
+                float4 v = max(float4(c[mm][nn][i*4 + 0], c[mm][nn][i*4 + 1], c[mm][nn][i*4 + 2], c[mm][nn][i*4 + 3]), 0.0f)*wh;
+
+                v += simd_shuffle_xor(v, 2);
+                v += simd_shuffle_xor(v, 4);
+
+                if (!own) {
+                    continue;
+                }
+
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    const int ik = i_kv + nn*16 + sc.x + j;
+
+                    if (ik < args.n_kv) {
+                        if (args.m_range) {
+                            device const int * pr = (device const int *) pm;
+
+                            pd[ik] = ik >= pr[0] && ik < pr[1] ? v[j] : -INFINITY;
+                        } else {
+                            pd[ik] = v[j] + (float) pm[ik];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_lightning_indexer_nax<half>) lightning_indexer_nax_t;
+
+template [[host_name("kernel_lightning_indexer_nax_f16")]] kernel lightning_indexer_nax_t kernel_lightning_indexer_nax<half>;
+template [[host_name("kernel_lightning_indexer_nax_f32")]] kernel lightning_indexer_nax_t kernel_lightning_indexer_nax<float>;
+// SPDX-SnippetEnd
 
 typedef decltype(kernel_mul_mm_id_nax<block_q4_K, 4>) mul_mm_id_nax_t;
 

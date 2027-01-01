@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-common.h"
 #include "ggml-metal-fusion.h"
 
@@ -372,6 +374,12 @@ int ggml_metal_op_mul_mat_id_nax(const struct ggml_tensor * op) {
         (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) && op->src[0]->ne[1] % 32 == 0;
 
     return ok ? (mode == 2 ? 32 : 64) : 0;
+}
+
+bool ggml_metal_qsa_scores_enabled(void) {
+    static const bool enabled = [] { const char * env = getenv("GGML_METAL_QSA_SCORES"); return env && atoi(env) > 0; }();
+
+    return enabled;
 }
 
 // GGML_METAL_MM_ID_MAP_CHUNKS=1: a threadgroup of ne02 threads takes the ids of ne02 tokens at a time (default: one threadgroup for all)
