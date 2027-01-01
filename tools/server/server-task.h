@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common.h"
@@ -210,6 +212,7 @@ struct server_task {
         int id_slot;
         std::string filename;
         std::string filepath;
+        int32_t ckpt_gap = 0; // SLOT_SAVE: see slot_checkpoints_to_save
     };
     slot_action slot_action;
 

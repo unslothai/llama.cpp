@@ -1374,6 +1374,8 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 
 `filename`: Name of the file to save the slot's prompt cache. The file will be saved in the directory specified by the `--slot-save-path` server parameter.
 
+`checkpoint_gap`: Makes the file smaller for models that need context checkpoints. A checkpoint is left out if it is at most this many tokens behind the last one that is kept, so going back to an earlier message after a restore reads at most this many tokens more. The last two checkpoints and the one at the last user message are always kept. Default: `0`, all checkpoints are saved.
+
 **Response format**
 
 ```json
