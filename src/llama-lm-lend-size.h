@@ -116,6 +116,64 @@ struct llama_lm_growth_learned {
     }
 };
 
+// growth per member of refused graphs, each from the position its group ended at on (the masks grow with the position). One value from the
+// lowest position on was wrong after a long chat: NemoChonk on an RTX 5080, a small refusal near 7K tokens and a large one near 200K gave
+// groups of 1 for every later prompt, a 16K prompt read 771 instead of 1130 tok/s (LLAMA_MOE_LAYER_MAJOR_LEARN_STEPS=0 restores it)
+struct llama_lm_refused_steps {
+    static const int N = 8;
+    int64_t pos[N] = {}; // both rise
+    size_t  pm [N] = {};
+    int     n      = 0;
+
+    size_t at(int64_t pos_end) const {
+        size_t r = 0;
+        for (int i = 0; i < n && pos[i] <= pos_end; ++i) {
+            r = pm[i];
+        }
+        return r;
+    }
+
+    void add(int64_t pos_end, size_t per_member) {
+        if (per_member <= at(pos_end)) {
+            return;
+        }
+        int64_t p[N + 1];
+        size_t  g[N + 1];
+        int     m = 0;
+        bool    in = false;
+        for (int i = 0; i <= n; ++i) {
+            if (!in && (i == n || pos[i] >= pos_end)) {
+                p[m] = pos_end;
+                g[m++] = per_member;
+                in = true;
+            }
+            if (i < n && (pos[i] < pos_end || pm[i] > per_member)) {
+                p[m] = pos[i];
+                g[m++] = pm[i];
+            }
+        }
+        if (m > N) {
+            // full: the two closest steps become one, the larger growth from the lower position on
+            int c = 0;
+            for (int i = 1; i + 1 < m; ++i) {
+                if (g[i + 1] - g[i] < g[c + 1] - g[c]) {
+                    c = i;
+                }
+            }
+            g[c] = g[c + 1];
+            for (int i = c + 1; i + 1 < m; ++i) {
+                p[i] = p[i + 1];
+                g[i] = g[i + 1];
+            }
+            m--;
+        }
+        for (n = 0; n < m; ++n) {
+            pos[n] = p[n];
+            pm [n] = g[n];
+        }
+    }
+};
+
 // what the groups of one kind of prompt learned: a prompt decoded in a window (llama_set_prompt_window) and a one-pass prompt keep their
 // own. On a 12 GB plan of Qwen4 the refused graph of 2 ubatches of a 2K prompt gave 777 MiB per member; the 6 members of an 8K prompt
 // need 894 MiB together, and the ask with the shared value was 4224 MiB: groups of 3 and no staging slots (1213 instead of 2018 tok/s)
@@ -125,6 +183,7 @@ struct llama_lm_learned {
     size_t  refused_min = SIZE_MAX; // smallest refused group and the position up to which it holds
     int64_t refused_pos = 0;
     llama_lm_growth_learned growth;
+    llama_lm_refused_steps  steps;
 };
 
 // the ubatches of the group of a prompt with in-call checkpoint cuts at `cuts`: it ends before a remainder too short to join. A remainder

@@ -6,6 +6,8 @@
 #include "../src/llama-lm-lend-size.h"
 
 #include <cstdio>
+#include <utility>
+#include <vector>
 
 static int fails  = 0;
 static int checks = 0;
@@ -85,6 +87,51 @@ int main() {
         }
         expect(g.n[1] == llama_lm_growth_learned::N, "bounded");
         expect(g.at(true, 1 << 30) == 219*MiB, "the largest stays when full");
+    }
+
+    // refused graphs: each growth from its own position on
+    {
+        llama_lm_refused_steps r;
+        expect(r.at(1 << 30) == 0, "refused: nothing learned");
+        r.add(7168, 90*MiB);
+        r.add(200704, 610*MiB); // a full context
+        expect(r.at(7167) == 0 && r.at(7168) == 90*MiB && r.at(16384) == 90*MiB, "refused: a 16K prompt after a full context keeps its own growth");
+        expect(r.at(200704) == 610*MiB && r.at(1 << 30) == 610*MiB, "refused: the large growth from its own position on");
+        r.add(250000, 300*MiB);
+        expect(r.n == 2, "refused: a smaller growth at a later position says nothing new");
+        r.add(4096, 700*MiB);
+        expect(r.n == 1 && r.at(4096) == 700*MiB && r.at(1 << 30) == 700*MiB, "refused: a larger growth at a lower position replaces the later ones");
+    }
+    // never below a growth that was measured at or before the position, never above the largest growth, both columns rise, at most N steps
+    for (uint32_t seed = 1; seed <= 2000; ++seed) {
+        llama_lm_refused_steps r;
+        std::vector<std::pair<int64_t, size_t>> all;
+        uint32_t x = seed*2654435761u;
+        for (int i = 0; i < 40; ++i) {
+            x = x*1664525u + 1013904223u;
+            const int64_t p = (x >> 8) % 300000;
+            x = x*1664525u + 1013904223u;
+            const size_t g = 1 + (x >> 8) % 1000;
+            r.add(p, g);
+            all.push_back({ p, g });
+        }
+        bool ok = r.n >= 1 && r.n <= llama_lm_refused_steps::N;
+        for (int i = 1; i < r.n; ++i) {
+            ok = ok && r.pos[i - 1] < r.pos[i] && r.pm[i - 1] < r.pm[i];
+        }
+        size_t  top = 0;
+        int64_t low = INT64_MAX;
+        for (const auto & e : all) {
+            ok  = ok && r.at(e.first) >= e.second;
+            top = std::max(top, e.second);
+            low = std::min(low, e.first);
+        }
+        ok = ok && r.at(300000) == top && r.at(low - 1) == 0;
+        checks++;
+        if (!ok) {
+            fprintf(stderr, "FAIL: refused steps, seed %u\n", seed);
+            fails++;
+        }
     }
 
     // sweep: the ask is 0 exactly when the graph and its staging fit beside the headroom; otherwise the free memory plus the ask
