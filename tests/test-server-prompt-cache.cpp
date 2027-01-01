@@ -533,6 +533,11 @@ static void test_env(testing & t) {
         t.assert_true("hybrid keep: both on", cache.ckpt_trim && cache.keep_next);
     }
     set_env("LLAMA_SERVER_CACHE_HYBRID_KEEP", nullptr);
+    for (const char * keep : { (const char *) nullptr, "", "0", "2" }) {
+        set_env("LLAMA_SERVER_CACHE_KEEP_CKPT", keep);
+        t.assert_equal("checkpoints go before a chat only if asked for", (size_t) (keep != nullptr && *keep == '2' ? 2 : 0), server_prompt_cache(1, 0).ckpt_keep);
+    }
+    set_env("LLAMA_SERVER_CACHE_KEEP_CKPT", nullptr);
 }
 
 int main(int argc, char ** argv) {

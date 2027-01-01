@@ -1061,7 +1061,7 @@ int server_prompt_cache::get_idle_save() {
 
 size_t server_prompt_cache::get_ckpt_keep() {
     const char * env = getenv("LLAMA_SERVER_CACHE_KEEP_CKPT");
-    return (size_t) std::max(0, env != nullptr && *env != '\0' ? atoi(env) : 2);
+    return (size_t) std::max(0, env != nullptr && *env != '\0' ? atoi(env) : 0);
 }
 
 size_t server_prompt_data::size_of(size_t size_main, size_t size_drft, size_t size_spec) {

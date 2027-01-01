@@ -1092,6 +1092,7 @@ static void test_server_slot_sched_save(testing & t) {
     t.assert_true("less than half is kept", is_saved(400, 900));
 
     // more than half goes on in the slot: the save does not take the place of another chat
+    cache.ckpt_keep = 2;
     auto only_free_room = [&](size_t n_same) {
         server_task task(SERVER_TASK_TYPE_COMPLETION);
         task.tokens = make_tokens(n_same, 900, 5000);

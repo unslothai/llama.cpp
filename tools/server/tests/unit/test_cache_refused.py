@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # A chat that the prompt cache does not take (no RAM, or larger than --cache-ram) stays in its slot, and gives its cells to a prompt that needs them.
+# LLAMA_SERVER_CACHE_KEEP_CKPT=2: a full cache gives up checkpoints before a chat (off by default).
 # LLAMA_SERVER_RAM_MARGIN_MIB makes the RAM short. LLAMA_TEST_SWA_MODEL / LLAMA_TEST_RS_MODEL: small GGUFs (test-llama-archs writes them)
 import os
 import random
@@ -9,7 +10,7 @@ import pytest
 from utils import *
 from concurrent.futures import ThreadPoolExecutor
 
-_ENV = ("LLAMA_ARG_PREEMPT_RAM", "LLAMA_SERVER_PREEMPT_EVERY", "LLAMA_SERVER_RAM_MARGIN_MIB", "LLAMA_SERVER_RAM_KEEP_CKPT", "LLAMA_ARG_OVERRIDE_KV")
+_ENV = ("LLAMA_ARG_PREEMPT_RAM", "LLAMA_SERVER_PREEMPT_EVERY", "LLAMA_SERVER_RAM_MARGIN_MIB", "LLAMA_SERVER_RAM_KEEP_CKPT", "LLAMA_SERVER_CACHE_KEEP_CKPT", "LLAMA_ARG_OVERRIDE_KV")
 MODELS = [("LLAMA_TEST_SWA_MODEL", "gemma4"), ("LLAMA_TEST_RS_MODEL", "qwen35")]
 
 
@@ -28,6 +29,7 @@ def create_server():
     server.seed = 42
     server.debug = True
     os.environ["LLAMA_SERVER_RAM_MARGIN_MIB"] = "1000000000"
+    os.environ["LLAMA_SERVER_CACHE_KEEP_CKPT"] = "2"
     fd, server.log_path = tempfile.mkstemp(suffix=".log")
     os.close(fd)
     yield
@@ -71,8 +73,10 @@ def test_chat_stays_after_a_short_request(var, arch):
 
 
 # the same with RAM, but a --cache-ram that is too small for the chat
+@pytest.mark.parametrize("keep", ["2", "0"])
 @pytest.mark.parametrize("var,arch", MODELS)
-def test_chat_larger_than_the_cache_stays(var, arch):
+def test_chat_larger_than_the_cache_stays(var, arch, keep):
+    os.environ["LLAMA_SERVER_CACHE_KEEP_CKPT"] = keep
     del os.environ["LLAMA_SERVER_RAM_MARGIN_MIB"]
     server.cache_ram = 1
     server.n_ctx = 16384
@@ -147,10 +151,11 @@ def test_two_replies_to_one_prompt(var, arch):
 
 
 # An edited last message keeps the start of the chat in its slot. The old version of it is saved to the cache, but not in the place of another chat.
-# LLAMA_SERVER_CACHE_KEEP_CKPT=0: the other chat goes for it, so that this tests something
-@pytest.mark.parametrize("keep", [None, "0"])
+# Without LLAMA_SERVER_CACHE_KEEP_CKPT the other chat goes for it, so that this tests something
+@pytest.mark.parametrize("keep", ["2", None])
 def test_edited_message_does_not_push_out_another_chat(keep):
     os.environ.pop("LLAMA_SERVER_RAM_MARGIN_MIB")
+    os.environ.pop("LLAMA_SERVER_CACHE_KEEP_CKPT")
     server.model_hf_repo = ServerPreset.tinyllama2().model_hf_repo
     server.offline = False
     server.override_kv = "llama.context_length=int:65536"
@@ -179,7 +184,7 @@ def test_edited_message_does_not_push_out_another_chat(keep):
         t = ask(edited)
         assert t["cache_n"] > t["prompt_n"] > 256, t
         t = ask(chats[0] + [{"role": "assistant", "content": "yes"}, {"role": "user", "content": "go on"}])
-        assert t["cache_n"] >= n_first - 16 if keep is None else t["cache_n"] < n_first // 2, (n_first, t)
+        assert t["cache_n"] >= n_first - 16 if keep == "2" else t["cache_n"] < n_first // 2, (n_first, t)
     finally:
         os.environ.pop("LLAMA_SERVER_CACHE_KEEP_CKPT", None)
 
@@ -204,7 +209,9 @@ def _slot_tokens():
 
 # New long prompts while --cache-ram is full: the oldest saved chat goes. A chat that the cache refused stayed in its slot, and every batch of the next
 # prompts went over its cells as well (0.5x the speed with 4 slots)
-def test_full_cache_leaves_new_prompts_their_speed():
+@pytest.mark.parametrize("keep", ["2", "0"])
+def test_full_cache_leaves_new_prompts_their_speed(keep):
+    os.environ["LLAMA_SERVER_CACHE_KEEP_CKPT"] = keep
     _start_full(cache_ram=3)  # MiB, three of the chats
     chats = [_tokens(seed, 1500) for seed in range(8)]
     for chat in chats:
