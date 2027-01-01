@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // single source of truth for the fusions supported by the Metal backend
 //
 // every fusable subgraph is declared exactly once as a ggml_metal_fusion entry in
@@ -54,6 +56,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_GDN_DELTA_STEP,    // ADD + UNARY (softplus) + MUL + UNARY (sigmoid) (gates) + GATED_DELTA_NET + CPY (state cache) + NORM_MUL_SIGMUL: linear-attention delta step, one token
     GGML_METAL_FUSION_QSA_TOPK,          // [[GET_ROWS +] FILL +] [LIGHTNING_INDEXER +] TOP_K + TOP_K_MASK: the QSA block selection
     GGML_METAL_FUSION_GDN_CONV_REPLAY,   // GET_ROWS + CONCAT + CPY (conv hist) + CONT + SSM_CONV + SILU + 2 x (RMS_NORM + SCALE): rs_replay conv step (1..8 tokens)
+    GGML_METAL_FUSION_SITU,              // the gated activation b*tanh(g/b)*sigmoid(g) * l*tanh(u/l): 5 x SCALE / MUL, 3 x UNARY and MUL of one gate_up tensor
     GGML_METAL_FUSION_GDN_DELTA_REPLAY,  // gates + GATED_DELTA_NET (replay) + CPY (state) + 4 x CPY (pending k/v/g/b) + NORM_MUL_SIGMUL: rs_replay delta step (1..8 tokens)
 } ggml_metal_fusion_id;
 

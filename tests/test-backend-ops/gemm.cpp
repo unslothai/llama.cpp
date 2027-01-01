@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -1256,6 +1258,52 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat   (type_a, GGML_TYPE_F32, m, 1, 512, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, m, 1, 512));
         }
+    }
+
+    // rows whose blocks do not fill the last round of 32 lanes (GGML_METAL_MV_LANES=1)
+    for (ggml_type type : {GGML_TYPE_NVFP4, GGML_TYPE_MXFP4, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_K, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS,
+                           GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
+        for (int64_t k : {768, 1152, 2304, 2560}) {
+            if (k % ggml_blck_size(type) != 0) {
+                continue;
+            }
+            for (int64_t m : {512, 1001}) {
+                test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 4, 2, false, m, 3, k));
+            }
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1001, 1, k, {1, 1}, {1, 1}));
+        }
+    }
+    // few src1 rows and few weight rows (GGML_METAL_MV_FEW_ROWS)
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (int64_t k : {640, 2304, 4608}) {
+            for (int64_t m : {24, 64, 127}) {
+                for (int64_t n : {2, 3, 5}) {
+                    test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+                }
+            }
+        }
+    }
+    // the same with skipped ids, several matrices and a few src1 rows
+    for (ggml_type type : {GGML_TYPE_NVFP4, GGML_TYPE_MXFP4, GGML_TYPE_Q4_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S}) {
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 8, 4, true, 1024, 3, 2304, 0, false, true));
+        test_cases.emplace_back(new test_mul_mat   (type, GGML_TYPE_F32, 513, 1, 2304, {2, 3}, {2, 1}));
+        for (int64_t n : {2, 3}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 1001, n, 2304, {1, 1}, {1, 1}));
+        }
+    }
+    // a few src1 rows times a matrix with few rows (GGML_METAL_MV_FEW_ROWS)
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        for (int64_t m : {1, 64, 256, 257}) {
+            for (int64_t n : {2, 4, 5, 6}) {
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, 768, {1, 1}, {1, 1}));
+            }
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, 3, 512, {2, 3}, {2, 1}));
+        }
+    }
+    // experts of NVFP4 and MXFP4 in long prompts (GGML_METAL_MM_ID_NAX=1 GGML_METAL_MM_ID_NAX_FP4=1)
+    for (ggml_type type : {GGML_TYPE_NVFP4, GGML_TYPE_MXFP4}) {
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, 2304, 512, 1152));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, true,   320, 300, 2304));
     }
 
     std::default_random_engine rng(0);
@@ -2767,6 +2815,16 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // weighted sums of the blocks of Inkling 2
+    for (int64_t k : {2, 5, 7}) {
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 2304, 1, k, {33, 1}, {1, 1}, true));
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 2304, 4, k, {33, 1}, {1, 1}, true));
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 8192, 3, k, {1, 1}, {4, 1}, false));
+    }
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 256, 3, 16, {2, 1}, {2, 1}, true));
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 256, 3, 17, {2, 1}, {2, 1}, true));
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 256, 3,  4, {2, 1}, {2, 1}, true, true));
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 254, 3,  4, {2, 1}, {2, 1}, true));
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 32, 13, 17, {2, 2}, {2, 1}, true, true));
     // a transposed b with one column (k = 1) or one row (n = 1) has equal strides
     test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 32, 13, 1, {2, 2}, {2, 1}, true));

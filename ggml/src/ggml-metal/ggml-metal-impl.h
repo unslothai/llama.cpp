@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #ifndef GGML_METAL_IMPL
 #define GGML_METAL_IMPL
 
@@ -110,6 +112,7 @@
 #define N_R0_ID_Q5_K   4
 #define N_R0_ID_Q6_K   4
 #define N_R0_ID_IQ4_XS 4
+#define N_R0_ID_NVFP4  4
 #define N_R0_ID_SHORT_MAX 1024
 
 #define N_R0_TQ2_0 4
@@ -1649,6 +1652,30 @@ typedef struct {
     int32_t ne00; // n_embd
     int32_t ne02; // n_tokens
 } ggml_metal_kargs_moe_reduce;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  r2; // rows of b for one of a in dim 2
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb10;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb1;
+    uint64_t nb2;
+} ggml_metal_kargs_out_prod;
+
+typedef struct {
+    int32_t  ne0;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb11;
+    uint64_t nb12;
+    uint64_t nb1;
+    uint64_t nb2;
+    float    s[4]; // scales: before and after the tanh of the gate, before and after the tanh of the other half
+} ggml_metal_kargs_situ;
 
 typedef struct {
     int32_t nrows;

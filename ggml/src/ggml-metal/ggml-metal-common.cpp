@@ -729,6 +729,7 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             case GGML_OP_RMS_NORM:
             case GGML_OP_GROUP_NORM:
             case GGML_OP_L2_NORM:
+            case GGML_OP_OUT_PROD:
             case GGML_OP_SUM_ROWS:
             case GGML_OP_SSM_CONV:
             case GGML_OP_SSM_SCAN:

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-fusion.h"
 
 #include "ggml-metal-common.h"
@@ -86,6 +88,15 @@ static bool ggml_metal_fusion_wide_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_METAL_FUSION_WIDE");
         return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
+// GGML_METAL_SITU=1: the whole activation in one kernel
+static bool ggml_metal_fusion_situ_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_METAL_SITU");
+        return e != nullptr && atoi(e) != 0;
     }();
     return on;
 }
@@ -425,6 +436,74 @@ static bool ggml_metal_fusion_is_sigmoid(const ggml_tensor * t) {
 static bool ggml_metal_fusion_is_silu(const ggml_tensor * t) {
     return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_SILU;
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+static bool ggml_metal_fusion_is_tanh(const ggml_tensor * t) {
+    return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_TANH;
+}
+
+// nodes = scale(g), tanh, scale, sigmoid(g), mul, scale(u), tanh, scale, mul
+static bool ggml_metal_fusion_check_situ(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    const ggml_tensor * g   = nodes[0]->src[0];
+    const ggml_tensor * u   = nodes[5]->src[0];
+    const ggml_tensor * dst = nodes[8];
+
+    if (!ggml_metal_fusion_is_tanh(nodes[1]) || !ggml_metal_fusion_is_sigmoid(nodes[3]) || !ggml_metal_fusion_is_tanh(nodes[6])) {
+        return false;
+    }
+
+    if (nodes[1]->src[0] != nodes[0] || nodes[2]->src[0] != nodes[1] || nodes[3]->src[0] != g ||
+        nodes[4]->src[0] != nodes[2] || nodes[4]->src[1] != nodes[3] ||
+        nodes[6]->src[0] != nodes[5] || nodes[7]->src[0] != nodes[6] ||
+        dst->src[0] != nodes[4] || dst->src[1] != nodes[7]) {
+        return false;
+    }
+
+    for (int j = 0; j < 8; ++j) {
+        if (!ggml_metal_fusion_is_private(nodes[j], gf, node_idxs[idx + j]) || !ggml_are_same_shape(nodes[j], dst)) {
+            return false;
+        }
+    }
+
+    for (const ggml_tensor * t : { g, u, dst }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || t->nb[1] % 16 != 0 || t->nb[2] % 16 != 0 ||
+            t->ne[0] % 4 != 0 || t->ne[3] != 1 || !ggml_are_same_shape(t, dst)) {
+            return false;
+        }
+    }
+
+    for (int j : { 0, 2, 5, 7 }) {
+        if (ggml_get_op_params_f32(nodes[j], 1) != 0.0f) {
+            return false;
+        }
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (!g->data || !u->data || !dst->data) {
+            return false;
+        }
+        if (((uintptr_t) g->data | (uintptr_t) u->data | (uintptr_t) dst->data) % 16 != 0) {
+            return false;
+        }
+        if (ggml_metal_fusion_overlap(dst, g) || ggml_metal_fusion_overlap(dst, u)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+// SPDX-SnippetEnd
 
 // nodes = sigmoid, scale (the hc_post weights from the inject rows), hc_post, rms_norm, mul
 static bool ggml_metal_fusion_check_hc_tail_attn(
@@ -2309,6 +2388,9 @@ static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGM
 
 static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
 
+static const std::vector<ggml_op> ops_situ = {
+    GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL,
+};
 static const std::vector<ggml_op> ops_moe_reduce_2 = {
     GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_ADD
 };
@@ -2441,6 +2523,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_7, {}, true, ggml_metal_fusion_check_moe_reduce },
     { GGML_METAL_FUSION_MOE_REDUCE, ops_moe_reduce_8, {}, true, ggml_metal_fusion_check_moe_reduce },
 
+    { GGML_METAL_FUSION_SITU, ops_situ, {}, true, ggml_metal_fusion_check_situ },
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
     { GGML_METAL_FUSION_GDN_CONV_REPLAY,  ops_gdn_conv_replay,     {2, 5, 7},       true, ggml_metal_fusion_check_gdn_conv_replay,  qwen4exp_only },
     { GGML_METAL_FUSION_GDN_DELTA_REPLAY, ops_gdn_delta_replay,    {5, 6, 7, 8, 9}, true, ggml_metal_fusion_check_gdn_delta_replay, qwen4exp_only },
@@ -2586,7 +2669,7 @@ void ggml_metal_fusion_add_alloc_deps(
         }
 
         for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
-            if ((fusion.qwen4exp && !qwen4exp) || (fusion.wide_only && !wide)) {
+            if ((fusion.qwen4exp && !qwen4exp) || (fusion.wide_only && !wide) || (fusion.id == GGML_METAL_FUSION_SITU && !ggml_metal_fusion_situ_enabled())) {
                 continue;
             }
             if ((int) fusion.ops_all.size() <= best_raw || fusion.id == GGML_METAL_FUSION_HC_BRANCH ||
@@ -2855,7 +2938,7 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
     const bool wide     = ggml_metal_fusion_wide_enabled();
 
     for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
-        if ((fusion.qwen4exp && !qwen4exp) || (fusion.wide_only && !wide)) {
+        if ((fusion.qwen4exp && !qwen4exp) || (fusion.wide_only && !wide) || (fusion.id == GGML_METAL_FUSION_SITU && !ggml_metal_fusion_situ_enabled())) {
             continue;
         }
 

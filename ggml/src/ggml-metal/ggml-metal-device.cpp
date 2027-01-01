@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-device.h"
 #include "ggml-metal-common.h"
 
@@ -1206,6 +1208,53 @@ static bool ggml_metal_mul_mv_need_bounds(ggml_type tsrc0, int64_t ne01, int nr0
     return ggml_metal_mul_mv_bounds_enabled() && ne01 % (row_group ? nr0 : nr0*nsg) != 0;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// lanes of a simdgroup that share a row in the mul_mv kernels, 32 = all. every round of the 32 lanes takes a fixed part of a row: when the
+// last round is not full, the idle lanes would only add zeros, so fewer lanes take the row in full rounds and the others take the next rows
+// GGML_METAL_MV_LANES=1 turns it on, 2: with 4 rows per lane for NVFP4 experts
+static int ggml_metal_mul_mv_lanes_mode() {
+    static const int mode = [] { const char * env = getenv("GGML_METAL_MV_LANES"); return env ? atoi(env) : 0; }();
+    return mode;
+}
+
+static int ggml_metal_mul_mv_lanes(ggml_type tsrc0, int64_t ne00, int64_t ne01, int nr0, int nsg, bool split) {
+    int64_t n = 0; // parts of a row
+    int     m = 0; // lanes of a part
+
+    switch (tsrc0) {
+        case GGML_TYPE_NVFP4:   n = ne00/64;  m = 2; break;
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_IQ4_NL:  n = ne00/32;  m = 2; break;
+        case GGML_TYPE_Q4_K:    n = ne00/256; m = 8; break;
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:   n = ne00/32;  m = 1; break;
+        default: break;
+    }
+
+    if (ggml_metal_mul_mv_lanes_mode() == 0 || split || n == 0) {
+        return 32;
+    }
+
+    int lanes = m; // the largest power of two that divides the row evenly
+    while (lanes < 32 && n % (2*lanes/m) == 0) {
+        lanes *= 2;
+    }
+
+    // short matrices: more rows per threadgroup would leave cores without work
+    const int64_t nrows = (int64_t) nr0*(32/lanes)*nsg;
+
+    return lanes >= 4 && ne01 >= 8*nrows && ne00 >= nrows ? lanes : 32;
+}
+// SPDX-SnippetEnd
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -1443,10 +1492,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     const int16_t r2 = (int16_t) (ne12 / ne02);
     const int16_t r3 = (int16_t) (ne13 / ne03);
 
+    const int lanes = ggml_metal_mul_mv_lanes(tsrc0, ne00, ne01, nr0, nsg, split);
+    nr0 *= 32/lanes;
+
     const bool mv_bounds = ggml_metal_mul_mv_need_bounds(tsrc0, ne01, nr0, nsg);
 
     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d_bc=%d", base, nsg, ne12, r2, r3, split, mv_bounds);
+    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d_bc=%d_l=%d", base, nsg, ne12, r2, r3, split, mv_bounds, lanes);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1458,6 +1510,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         ggml_metal_cv_set_int16(cv, r3,             FC_MUL_MV + 4);
         ggml_metal_cv_set_bool (cv, split,          FC_MUL_MV + 5);
         ggml_metal_cv_set_bool (cv, mv_bounds,      FC_MUL_MV + 6);
+        if (lanes != 32) {
+            ggml_metal_cv_set_int16(cv, lanes, FC_MUL_MV + 8);
+        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1884,6 +1939,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_NVFP4;
                 nr0 = N_R0_NVFP4;
+                if (ggml_metal_mul_mv_lanes_mode() == 2) {
+                    suffix = "_r4";
+                    nr0 = N_R0_ID_NVFP4;
+                }
             } break;
         case GGML_TYPE_F8_E4M3:
             {
@@ -2040,12 +2099,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             }
     };
 
+    const int lanes = ggml_metal_mul_mv_lanes(tsrc0, ne00, ne01, nr0, nsg, split);
+    nr0 *= 32/lanes;
+
     const bool mv_bounds = ggml_metal_mul_mv_need_bounds(tsrc0, ne01, nr0, nsg);
     // skipped expert (i02 == -1): one threadgroup clears the result, not all of them
     const bool mv_zero1  = ggml_metal_mul_mv_bounds_enabled();
 
     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    snprintf(name, 256, "%s_nsg=%d_split=%d_bc=%d_z1=%d", base, nsg, split, mv_bounds, mv_zero1);
+    snprintf(name, 256, "%s_nsg=%d_split=%d_bc=%d_z1=%d_l=%d", base, nsg, split, mv_bounds, mv_zero1, lanes);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2057,6 +2119,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         ggml_metal_cv_set_int16(cv, 1,   FC_MUL_MV + 4);
         ggml_metal_cv_set_bool (cv, split, FC_MUL_MV + 5);
         ggml_metal_cv_set_bool (cv, mv_bounds, FC_MUL_MV + 6);
+        if (lanes != 32) {
+            ggml_metal_cv_set_int16(cv, lanes, FC_MUL_MV + 8);
+        }
         ggml_metal_cv_set_bool (cv, mv_zero1,  FC_MUL_MV + 7);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
@@ -2285,6 +2350,24 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe(
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
         ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_out_prod(ggml_metal_library_t lib) {
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, "kernel_out_prod_f32");
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, "kernel_out_prod_f32", "kernel_out_prod_f32", nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ(ggml_metal_library_t lib) {
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, "kernel_situ_f32");
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, "kernel_situ_f32", "kernel_situ_f32", nullptr);
     }
 
     return res;

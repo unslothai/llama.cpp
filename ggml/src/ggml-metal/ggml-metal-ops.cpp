@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-ops.h"
 
 #include "ggml.h"
@@ -195,6 +197,8 @@ static int ggml_metal_op_gdn_delta_replay(ggml_metal_op_t ctx, int idx, int n_fu
 static void ggml_metal_op_concurrency_check_group(ggml_metal_op_t ctx, int idx, int n_fuse);
 static int  ggml_metal_op_qsa_topk(ggml_metal_op_t ctx, int idx, int n_fuse);
 
+static int ggml_metal_op_out_prod(ggml_metal_op_t ctx, int idx);
+
 static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     struct ggml_tensor * node = ctx->node(idx);
 
@@ -310,6 +314,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         case GGML_OP_DIV:
             {
                 n_fuse = ggml_metal_op_bin(ctx, idx);
+            } break;
+        case GGML_OP_OUT_PROD:
+            {
+                n_fuse = ggml_metal_op_out_prod(ctx, idx);
             } break;
         case GGML_OP_ADD_ID:
             {
@@ -848,8 +856,100 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+static int ggml_metal_op_out_prod(ggml_metal_op_t ctx, int idx) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * op = ctx->node(idx);
+    const ggml_tensor * a  = op->src[0];
+    const ggml_tensor * b  = op->src[1];
+
+    ggml_metal_kargs_out_prod args = {
+        /*.ne00 =*/ (int32_t) a->ne[0],
+        /*.ne01 =*/ (int32_t) a->ne[1],
+        /*.r2   =*/ (int32_t) (b->ne[2]/a->ne[2]),
+        /*.nb01 =*/ a->nb[1],
+        /*.nb02 =*/ a->nb[2],
+        /*.nb10 =*/ b->nb[0],
+        /*.nb11 =*/ b->nb[1],
+        /*.nb12 =*/ b->nb[2],
+        /*.nb1  =*/ op->nb[1],
+        /*.nb2  =*/ op->nb[2],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_out_prod(lib);
+
+    const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), std::max(1, args.ne00/4));
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(a),  1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(b),  2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (int) op->ne[1], (int) op->ne[2], 1, nth, 1, 1);
+
+    return 1;
+}
+
+static int ggml_metal_op_situ(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * g   = ctx->node(idx)->src[0];
+    const ggml_tensor * u   = ctx->node(idx + 5)->src[0];
+    const ggml_tensor * dst = ctx->node(idx + n_fuse - 1);
+
+    static std::atomic<bool> logged { false };
+    if (!logged.exchange(true)) {
+        GGML_LOG_INFO("%s: GGML_METAL_SITU engaged\n", __func__);
+    }
+
+    ggml_metal_kargs_situ args = {
+        /*.ne0  =*/ (int32_t) dst->ne[0],
+        /*.nb01 =*/ g->nb[1],
+        /*.nb02 =*/ g->nb[2],
+        /*.nb11 =*/ u->nb[1],
+        /*.nb12 =*/ u->nb[2],
+        /*.nb1  =*/ dst->nb[1],
+        /*.nb2  =*/ dst->nb[2],
+        /*.s    =*/ {
+            ggml_get_op_params_f32(ctx->node(idx + 0), 0), ggml_get_op_params_f32(ctx->node(idx + 2), 0),
+            ggml_get_op_params_f32(ctx->node(idx + 5), 0), ggml_get_op_params_f32(ctx->node(idx + 7), 0),
+        },
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_situ(lib);
+
+    const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), std::max(1, args.ne0/4));
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(g),   1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(u),   2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst), 3);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (int) dst->ne[1], (int) dst->ne[2], 1, nth, 1, 1);
+
+    return n_fuse;
+}
+// SPDX-SnippetEnd
+
 int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    if (op->op == GGML_OP_SCALE && ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SITU) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_situ(ctx, idx, n);
+        }
+    }
 
     if (op->op == GGML_OP_FILL && ctx->use_fusion()) {
         int n = 1;
@@ -4061,9 +4161,17 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     const int16_t r2 = ne12/ne02;
     const int16_t r3 = ne13/ne03;
 
+    // the small-batch kernels give a matrix with few rows only a few threadgroups, and each one walks the whole row length:
+    // (M5 Max, f32 4608x64: 4 us for one src1 row, 18 us for three)
+    // GGML_METAL_MV_FEW_ROWS=1: up to 5 rows go through the kernel for one row, 2: the row length is split over more threads
+    static const int few_rows = [] { const char * env = getenv("GGML_METAL_MV_FEW_ROWS"); return env ? atoi(env) : 0; }();
+
+    const bool is_few_rows = few_rows != 0 && ne01 <= 256 && ne11 >= 2 && ne11 <= 5 && op->src[1]->type == GGML_TYPE_F32 &&
+        (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16);
+
     // first try to use small-batch mat-mv kernels
     // these should be efficient for BS [2, ~8]
-    if (op->src[1]->type == GGML_TYPE_F32 && (ne00%128 == 0) &&
+    if (!(is_few_rows && few_rows == 1) && op->src[1]->type == GGML_TYPE_F32 && (ne00%128 == 0) &&
         (
          (
           (
@@ -4104,7 +4212,11 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
 
         // num threads along row per simdgroup
         int16_t nxpsg = 0;
-        if (ne00 % 256 == 0 && ne11 < 3) {
+        if (is_few_rows && ne00 % 512 == 0) {
+            nxpsg = 32;
+        } else if (is_few_rows && ne00 % 256 == 0) {
+            nxpsg = 16;
+        } else if (ne00 % 256 == 0 && ne11 < 3) {
             nxpsg = 16;
         } else if (ne00 % 128 == 0) {
             nxpsg = 8;

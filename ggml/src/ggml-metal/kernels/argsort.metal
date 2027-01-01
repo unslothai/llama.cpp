@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 constant bool FC_topk_moe_with_norm [[function_constant(FC_TOPK_MOE + 0)]];
@@ -641,6 +643,58 @@ kernel void kernel_topk_moe_f32(
         }
     }
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// dst[:, j, t] = sum over k of a[:, k, t]*b[j, k, t], for a few k. the host guarantees rows of 4n floats at 16 bytes
+kernel void kernel_out_prod_f32(
+        constant ggml_metal_kargs_out_prod & args,
+        device const char * a,
+        device const char * b,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    device const char   * pa = a + (tgpig.y/args.r2)*args.nb02;
+    device const char   * pb = b + tgpig.y*args.nb12 + tgpig.x*args.nb10;
+    device       float4 * d  = (device float4 *) (dst + tgpig.y*args.nb2 + tgpig.x*args.nb1);
+
+    float w[16];
+    for (int k = 0; k < args.ne01; ++k) {
+        w[k] = *(device const float *) (pb + k*args.nb11);
+    }
+
+    for (int i = tpitg.x; i < args.ne00/4; i += ntg.x) {
+        float4 sum = 0.0f;
+        for (int k = 0; k < args.ne01; ++k) {
+            sum += w[k]*((device const float4 *) (pa + k*args.nb01))[i];
+        }
+        d[i] = sum;
+    }
+}
+
+// the gated activation of the experts in one pass: s1*tanh(s0*g)*sigmoid(g) * s3*tanh(s2*u). the host guarantees rows of 4n floats at 16 bytes
+kernel void kernel_situ_f32(
+        constant ggml_metal_kargs_situ & args,
+        device const char * gate,
+        device const char * up,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    device const float4 * g = (device const float4 *) (gate + tgpig.y*args.nb02 + tgpig.x*args.nb01);
+    device const float4 * u = (device const float4 *) (up   + tgpig.y*args.nb12 + tgpig.x*args.nb11);
+    device       float4 * d = (device       float4 *) (dst  + tgpig.y*args.nb2  + tgpig.x*args.nb1);
+
+    for (int i = tpitg.x; i < args.ne0/4; i += ntg.x) {
+        const float4 x = g[i];
+
+        d[i] = (args.s[1]*precise::tanh(args.s[0]*x))*(1.0f/(1.0f + exp(-x)))*(args.s[3]*precise::tanh(args.s[2]*u[i]));
+    }
+}
+// SPDX-SnippetEnd
 
 // fused MoE expert weighting + reduction: weighted = sum(experts[e] * weights[e]).
 // The host guarantees all tensors are contiguous F32.

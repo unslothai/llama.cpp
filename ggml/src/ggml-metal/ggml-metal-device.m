@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #import "ggml-metal-device.h"
 #import "ggml-metal-fusion.h"
 
@@ -1949,6 +1951,22 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
         case GGML_OP_TRI:
             return ggml_is_contiguous_rows(op->src[0]);
+        case GGML_OP_OUT_PROD:
+            {
+                // GGML_METAL_OUT_PROD=1: weighted sums of a few rows (Inkling 2 mixes its blocks with them), without a transposed copy of the rows
+                static int on = -1;
+                if (on < 0) {
+                    const char * env = getenv("GGML_METAL_OUT_PROD");
+                    on = env != NULL && atoi(env) != 0;
+                }
+                const struct ggml_tensor * a = op->src[0];
+                const struct ggml_tensor * b = op->src[1];
+
+                return on && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                    a->ne[0] % 4 == 0 && a->ne[1] <= 16 && a->ne[3] == 1 && b->ne[3] == 1 && a->nb[0] == sizeof(float) &&
+                    a->nb[1] % 16 == 0 && a->nb[2] % 16 == 0 && op->nb[0] == sizeof(float) && op->nb[1] % 16 == 0 && op->nb[2] % 16 == 0 &&
+                    (a->view_src == NULL || a->view_offs % 16 == 0) && (op->view_src == NULL || op->view_offs % 16 == 0);
+            }
         case GGML_OP_SUM_ROWS:
         case GGML_OP_CUMSUM:
         case GGML_OP_MEAN:
