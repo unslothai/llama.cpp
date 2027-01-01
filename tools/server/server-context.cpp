@@ -3131,6 +3131,8 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache->only_ckpt = n_swa > 0 || ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+            prompt_cache->n_swa     = n_swa_reuse;
             if (prompt_cache->idle_save) {
                 SRV_INF("%s", "idle save: whole buffers count against --cache-ram, states that are split over devices are read in whole rows (LLAMA_SERVER_IDLE_SAVE)\n");
             }
@@ -3507,7 +3509,8 @@ private:
         if (slot.prompt_load_later && prompt_cache->has_better(slot.prompt, slot.task->tokens, slot.lora, slot.n_ctx)) {
             return 0;
         }
-        return slot.task->n_tokens() - std::max<int32_t>(slot.n_tokens_donor, slot.prompt.tokens.get_common_prefix(slot.task->tokens));
+        const int n_reused = prompt_cache->n_reused(slot.prompt, slot.task->tokens, (int) slot.prompt.tokens.get_common_prefix(slot.task->tokens));
+        return slot.task->n_tokens() - std::max<int32_t>(slot.n_tokens_donor, n_reused);
     }
 
     // whether the prompt cache takes the state of the slot without giving up another chat, and the RAM of the system has room for it

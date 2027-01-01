@@ -494,6 +494,13 @@ struct server_prompt_cache {
         return limit_size > 0 ? limit_size - std::min(limit_size, size() + staged.data.size()) : SIZE_MAX;
     }
 
+    // the memory of the model goes back only to a checkpoint (recurrent state, sliding window), and the window (0 with a recurrent state)
+    bool    only_ckpt = false;
+    int32_t n_swa     = 0;
+
+    // the tokens that do not have to be read again of the lcp ones that the prompt shares with a longer new one
+    int n_reused(const server_prompt & prompt, const server_tokens & tokens_new, int lcp) const;
+
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped

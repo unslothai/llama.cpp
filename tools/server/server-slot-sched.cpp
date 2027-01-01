@@ -1480,6 +1480,14 @@ void server_prompt_cache::pop_oldest() {
     states.pop_front();
 }
 
+int server_prompt_cache::n_reused(const server_prompt & prompt, const server_tokens & tokens_new, int lcp) const {
+    const bool has_new_tokens = lcp < (int) tokens_new.size();
+    if (!only_ckpt || lcp == 0 || prompt.n_tokens() <= n_swa || (lcp == prompt.n_tokens() && has_new_tokens)) {
+        return lcp;
+    }
+    return prompt.get_reuse(lcp, has_new_tokens, n_swa, INT32_MAX).n_past;
+}
+
 std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
@@ -1488,6 +1496,9 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
     f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size();
     float f_sim_best = float(lcp) / tokens_new.size();
+
+    // two chats can share as much with the new prompt while only one has a checkpoint there, such as one of two with the same system prompt
+    int n_best = is_empty ? 0 : n_reused(prompt, tokens_new, lcp);
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
@@ -1505,9 +1516,13 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
 
-        SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
+        const int n_cur = n_reused(it->prompt, tokens_new, lcp_cur);
 
-        if (is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best)) {
+        SRV_TRC("   - prompt with length %7zu, lcp = %7d, reused = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, n_cur, f_keep_cur, f_sim_cur);
+
+        // with the same number the longer start wins, also if nothing of it can be reused: the prompt leaves a checkpoint where the two part, for the next one
+        if (is_better_match(n_cur, f_keep_cur, n_best, f_keep_best) || (n_cur == n_best && is_better_match(lcp_cur, f_keep_cur, lcp, f_keep_best))) {
+            n_best      = n_cur;
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp         = lcp_cur;

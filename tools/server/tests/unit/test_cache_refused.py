@@ -281,3 +281,22 @@ def test_short_questions_keep_their_slot():
     start = _tokens(100, 8)
     slots = {_complete(start + _tokens(200 + i, 8), 200, full=True)["id_slot"] for i in range(6)}
     assert len(slots) == 1, slots
+
+
+# Three chats with the same system prompt, the first one goes on in between: the last one starts from the chat that has a checkpoint at the end of the
+# system prompt, not from the longer one in its slot without it
+@pytest.mark.parametrize("var,arch", MODELS)
+def test_new_chat_starts_from_a_checkpoint(var, arch):
+    del os.environ["LLAMA_SERVER_RAM_MARGIN_MIB"]
+    server.n_slots = 4
+    server.n_ctx = 16384
+    _start(var, arch)
+    system = _tokens(100, 3000)
+    chat = system + _tokens(200, 3500)  # more than the system prompt, so that it is saved without a last user message
+    for prompt in (chat, system + _tokens(300, 60), system + _tokens(301, 60)):
+        t = _complete(prompt)
+    assert t["cache_n"] >= 2900, t
+    chat += _tokens(201, 60)
+    assert _complete(chat)["cache_n"] >= 6400
+    t = _complete(system + _tokens(302, 60))
+    assert t["cache_n"] >= 2900, t

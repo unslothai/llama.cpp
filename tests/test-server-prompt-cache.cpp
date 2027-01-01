@@ -292,6 +292,40 @@ static void test_free_room(testing & t) {
     }
 }
 
+// two chats with the same system prompt: the one with a checkpoint at its end is the better start for a third one
+static void test_start_with_checkpoint(testing & t) {
+    const auto make = [](int n_tokens, int n_ckpt) {
+        auto tokens = make_prompt(1000, 1, {}).tokens.get_text_tokens();
+        for (int i = 1000; i < n_tokens; i++) {
+            tokens.push_back(100000*n_tokens + i);
+        }
+        auto prompt = make_prompt(1, 1, { 10 });
+        prompt.tokens = server_tokens(tokens, false);
+        auto ckpt = std::make_shared<common_prompt_checkpoint>(*prompt.checkpoints.front());
+        ckpt->n_tokens = n_ckpt;
+        ckpt->pos_min  = n_ckpt - 1;
+        ckpt->pos_max  = n_ckpt - 1;
+        prompt.checkpoints = { ckpt };
+        return prompt;
+    };
+    const auto chat  = make(1500, 1490);
+    const auto other = make(1100, 1000);
+    const auto next  = make(1200, 1190);
+    for (const bool only_ckpt : { false, true }) {
+        auto cache = make_cache(0, false, false);
+        cache.only_ckpt = only_ckpt;
+        cache.alloc(other, 100, 0);
+        t.assert_equal("the start with a checkpoint", only_ckpt, cache.has_better(chat, next.tokens, {}, 4096));
+        t.assert_equal("the whole chat", false, cache.has_better(chat, chat.tokens, {}, 4096));
+
+        auto cache_without = make_cache(0, false, false);
+        cache_without.only_ckpt = only_ckpt;
+        cache_without.alloc(make(1100, 1090), 100, 0);
+        t.assert_equal("an empty slot takes a chat without one there", true, cache_without.has_better(server_prompt(), next.tokens, {}, 4096));
+        t.assert_equal("a slot with the same start does not",         false, cache_without.has_better(chat, next.tokens, {}, 4096));
+    }
+}
+
 static void test_keep_next(testing & t) {
     // A: a long agent prompt (state 150), H: a short helper prompt (state 100), limit 200: only one fits
     const auto agent  = make_prompt(1000, 1, {});
@@ -416,6 +450,7 @@ int main(int argc, char ** argv) {
     t.test("slot of a short prompt", test_slot_of_short_prompt);
     t.test("free room", test_free_room);
     t.test("keep_next", test_keep_next);
+    t.test("start with a checkpoint", test_start_with_checkpoint);
     t.test("both",      test_both);
     t.test("env",       test_env);
 
