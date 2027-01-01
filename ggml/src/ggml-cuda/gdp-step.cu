@@ -32,8 +32,19 @@ static bool gdp_concat_enabled() {
     return enabled;
 }
 
+// Radeon, one token: today's MUL_MAT + ADD (ssm_alpha and its bias) is one mul_mat_vec_q launch. The product without the ADD takes the kernel of
+// GGML_HIP_MMVQ_WIDE, which adds in another order, so the ADD stays at its product and the joined kernel reads the sum.
+static bool gdp_bias_apart(const ggml_tensor * alpha) {
+#if defined(GGML_USE_HIP)
+    return alpha->ne[1] == 1;
+#else
+    GGML_UNUSED(alpha);
+    return false;
+#endif // defined(GGML_USE_HIP)
+}
+
 struct gdp_inputs_args {
-    const float * q, * k, * v, * alpha, * dt, * a, * beta; // sources
+    const float * q, * k, * v, * alpha, * dt, * a, * beta; // sources, dt is null if alpha has it already
     float * dq, * dk, * dv, * dg, * db;                    // results: [D, H, R, T], gate and beta [H, R, T]
     int64_t q1, q2, k1, k2, k3, v1, v2, v3;                // strides in floats: head, step and token of k and v, head and token of q
     int64_t alpha1, beta1;                                 // token strides
@@ -88,7 +99,7 @@ static __global__ void __launch_bounds__(GDP_LANES, 1) gdp_inputs_f32(const gdp_
         }
         if (lane == 0) {
             // as the separate ADD, SOFTPLUS and MUL
-            const float s  = p.alpha[t*p.alpha1 + h] + p.dt[h];
+            const float s  = p.dt != nullptr ? p.alpha[t*p.alpha1 + h] + p.dt[h] : p.alpha[t*p.alpha1 + h];
             const float sp = (s > 20.0f) ? s : log1pf(expf(s));
             p.dg[t*p.R*p.H + h] = sp * p.a[h];
         }
@@ -299,9 +310,14 @@ void ggml_cuda_gdp_reorder(ggml_cgraph * cgraph, ggml_backend_graph_optimize_par
             for (int s = 0; ok && s < 5; ++s) {
                 ok = node->src[s] != results[s]; // always one reshape in this model
             }
-            if (ok && gdp_gather(cgraph, { in.qn, in.qs, in.qp, in.kn, in.ks, in.vp, in.add, in.sp, in.mul, in.gr, in.gp, in.sg,
-                    node->src[0], node->src[1], node->src[2], node->src[3], node->src[4] }, i)) {
-                for (ggml_tensor * t : { in.qn->src[0], in.kn->src[0], in.vp->src[0], in.add->src[0], in.sg->src[0] }) {
+            const bool apart = gdp_bias_apart(in.add->src[0]);
+            ok = ok && (apart ?
+                gdp_gather(cgraph, { in.qn, in.qs, in.qp, in.kn, in.ks, in.vp, in.sp, in.mul, in.gr, in.gp, in.sg,
+                    node->src[0], node->src[1], node->src[2], node->src[3], node->src[4] }, i) :
+                gdp_gather(cgraph, { in.qn, in.qs, in.qp, in.kn, in.ks, in.vp, in.add, in.sp, in.mul, in.gr, in.gp, in.sg,
+                    node->src[0], node->src[1], node->src[2], node->src[3], node->src[4] }, i));
+            if (ok) {
+                for (ggml_tensor * t : { in.qn->src[0], in.kn->src[0], in.vp->src[0], apart ? in.add : in.add->src[0], in.sg->src[0] }) {
                     params->add_alloc_dep(params->user_data, t, node);
                 }
             }
@@ -371,21 +387,26 @@ static bool gdp_match_inputs(ggml_backend_cuda_context * cuda_ctx, const ggml_cg
         return false;
     }
     // the order of the model's graph
-    const ggml_tensor * nodes[] = { m.qn, m.qs, m.qp, m.kn, m.ks, m.vp, m.add, m.sp, m.mul, m.gr, m.gp, m.sg };
-    const ggml_op       ops[]   = { GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_PAD, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_PAD, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL,
+    const ggml_tensor * nodes[12] = { m.qn, m.qs, m.qp, m.kn, m.ks, m.vp, m.add, m.sp, m.mul, m.gr, m.gp, m.sg };
+    ggml_op             ops[12]   = { GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_PAD, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_PAD, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL,
         GGML_OP_RESHAPE, GGML_OP_PAD, GGML_OP_UNARY };
-    constexpr int n = 12;
-    int idx[n];
+    const bool apart = gdp_bias_apart(m.add->src[0]);
+    const int  n     = apart ? 11 : 12;
+    if (apart) { // without the ADD
+        std::copy(nodes + 7, nodes + 12, nodes + 6);
+        std::copy(ops + 7, ops + 12, ops + 6);
+    }
+    int idx[12];
     if (!gdp_run(cgraph, i, nodes, n, idx) || !gdp_usable(cuda_ctx, cgraph, idx, n)) {
         return false;
     }
-    const int outs[5] = { idx[2], idx[4], idx[5], idx[10], idx[11] };
+    const int outs[5] = { idx[2], idx[4], idx[5], idx[n - 2], idx[n - 1] };
     if (!ggml_can_fuse_subgraph_ext(cgraph, idx, n, ops, outs, 5)) {
         return false;
     }
 
     const ggml_tensor * q = m.qn->src[0], * k = m.kn->src[0], * v = m.vp->src[0];
-    const ggml_tensor * alpha = m.add->src[0], * dt = m.add->src[1], * a = m.mul->src[1], * beta = m.sg->src[0];
+    const ggml_tensor * alpha = apart ? m.add : m.add->src[0], * dt = m.add->src[1], * a = m.mul->src[1], * beta = m.sg->src[0];
     const int64_t D = k->ne[0], H = k->ne[1], R = k->ne[2], T = k->ne[3], V = v->ne[0];
     if (D < 4 || D > 4*GDP_LANES || D % 4 != 0 || V < 4 || V > D || V % 4 != 0 || R < 1 || H < 1 || H > 65535 || R > 64 || T < 1 || T > 65535) {
         return false;
@@ -432,7 +453,7 @@ static bool gdp_match_inputs(ggml_backend_cuda_context * cuda_ctx, const ggml_cg
     const auto f  = [](const ggml_tensor * t) { return (const float *) t->data; };
     const auto w  = [](ggml_tensor * t) { return (float *) t->data; };
     const auto st = [](const ggml_tensor * t, const int d) { return (int64_t) (t->nb[d]/sizeof(float)); };
-    p = { f(q), f(k), f(v), f(alpha), f(dt), f(a), f(beta), w(m.qp), w(m.ks), w(m.vp), w(m.gp), w(m.sg),
+    p = { f(q), f(k), f(v), f(alpha), apart ? nullptr : f(dt), f(a), f(beta), w(m.qp), w(m.ks), w(m.vp), w(m.gp), w(m.sg),
         st(q, 1), st(q, 3), st(k, 1), st(k, 2), st(k, 3), st(v, 1), st(v, 2), st(v, 3), st(alpha, 1), st(beta, 1),
         (int) D, (int) V, (int) H, (int) R, ggml_get_op_params_f32(m.qn, 0), ggml_get_op_params_f32(m.qs, 0) };
     n_tokens = T;
