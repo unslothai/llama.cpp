@@ -423,12 +423,15 @@ struct server_prompt_cache {
     static size_t get_ckpt_keep();
 
     // a prompt of n tokens is not worth much next to a chat of n_chat: reading it again costs little
+    static constexpr int n_short = 1024;
     static bool is_short(int n, int n_chat) {
-        return n <= 1024 && n < n_chat/8;
+        return n <= n_short && n < n_chat/8;
     }
 
-    // the prompt that alloc() gets can stay in its slot: no other chat goes for it, alloc() refuses it then (`refused`)
-    bool can_stay = false;
+    // the prompt that alloc() gets can stay in its slot: alloc() refuses it (`refused`) when the RAM is short, and when another chat would have to go for it
+    // and the cache holds at most n_stay others
+    bool   can_stay = false;
+    size_t n_stay   = SIZE_MAX;
 
     // env: LLAMA_SERVER_CACHE_HYBRID_KEEP=1 turns on both switches below; each one also has its own variable.
     // both are default off, and with both off the cache behaves exactly as before.
@@ -572,6 +575,9 @@ struct server_slot_sched {
 
     // a donor must give at least this many tokens more than the slot of the task already has
     int32_t n_donor_min = 256;
+
+    // a short request leaves a long chat in its slot if it reads at most this many shared tokens again in another one
+    static constexpr int32_t n_start_again = 64;
 
     // another conversation takes the slot: its state is saved only if at least this many tokens would be lost
     int32_t n_save_min = 256;

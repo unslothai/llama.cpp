@@ -1277,12 +1277,16 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     if (limit_size > 0) {
+        // with more chats in the cache the oldest one goes: it may never come back, and each chat that stays in a slot makes the prompts of others slower
+        const size_t n_chats = std::count_if(states.begin(), states.end(), [&](const auto & cur) {
+            return !is_short(cur.prompt.n_tokens(), prompt.n_tokens());
+        });
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size_before() + state_size_new > limit_size) {
             if (spare(states.front())) {
                 continue;
             }
-            if (can_stay && ckpt_keep > 0 && !is_short(states.front().prompt.n_tokens(), prompt.n_tokens())) {
+            if (can_stay && n_chats <= n_stay && ckpt_keep > 0 && !is_short(states.front().prompt.n_tokens(), prompt.n_tokens())) {
                 SRV_TRC(" - not caching a prompt with length %d in place of a chat with %d\n", prompt.n_tokens(), states.front().prompt.n_tokens());
                 refused = true;
                 return nullptr;
@@ -1753,8 +1757,9 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     bool only_free_room = false;
 
     // a free slot whose prompt is short next to the one of `chat`: empty, or a request such as the one for a title
+    // not for a chat that is short itself: it costs little to read again, and short questions in turn would change the slot each time
     const auto slot_of_short = [&](const server_slot_info & chat) -> const server_slot_info * {
-        if (prompt_cache != nullptr && prompt_cache->ckpt_keep > 0) {
+        if (prompt_cache != nullptr && prompt_cache->ckpt_keep > 0 && chat.prompt->n_tokens() > server_prompt_cache::n_short) {
             for (const auto * slot : get_free_slot_infos(slots, slots.size(), -1)) {
                 if (server_prompt_cache::is_short(slot->prompt->n_tokens(), chat.prompt->n_tokens())) {
                     return slot;
@@ -1838,9 +1843,11 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             }
         }
 
-        // a title request starts with the system prompt of a chat, but that is no reason to put the whole chat out of its slot
+        // a title request starts with the first tokens of a chat, but that is no reason to put the whole chat out of its slot
+        // with a longer start in common, such as the same system prompt, the request goes on from it, and the prompt cache takes the chat
         if (ret != nullptr && task.id_slot == -1 && server_prompt_cache::is_short(task.tokens.size(), ret->prompt->n_tokens())) {
-            if (const auto * slot = slot_of_short(*ret)) {
+            const auto * slot = slot_of_short(*ret);
+            if (slot != nullptr && n_keep - (int32_t) slot->prompt->tokens.get_common_prefix(task.tokens) <= n_start_again) {
                 SLT_TRC(*ret, "a chat with %d tokens stays, the request with %d takes slot %d\n", ret->prompt->n_tokens(), (int) task.tokens.size(), slot->id);
                 ret = slot;
                 n_keep     = (int32_t) ret->prompt->tokens.get_common_prefix(task.tokens);

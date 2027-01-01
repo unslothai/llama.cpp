@@ -182,3 +182,102 @@ def test_edited_message_does_not_push_out_another_chat(keep):
         assert t["cache_n"] >= n_first - 16 if keep is None else t["cache_n"] < n_first // 2, (n_first, t)
     finally:
         os.environ.pop("LLAMA_SERVER_CACHE_KEEP_CKPT", None)
+
+
+def _start_full(cache_ram: int, n_slots: int = 4, margin: str = None):
+    del os.environ["LLAMA_SERVER_RAM_MARGIN_MIB"]
+    if margin is not None:
+        os.environ["LLAMA_SERVER_RAM_MARGIN_MIB"] = margin
+    server.model_hf_repo = ServerPreset.tinyllama2().model_hf_repo
+    server.offline = False
+    server.override_kv = "llama.context_length=int:65536"
+    server.n_slots = n_slots
+    server.n_ctx = 16384
+    server.cache_ram = cache_ram
+    server.server_slots = True
+    server.start()
+
+
+def _slot_tokens():
+    return sorted(slot.get("n_prompt_tokens", 0) for slot in server.make_request("GET", "/slots").body)
+
+
+# New long prompts while --cache-ram is full: the oldest saved chat goes. A chat that the cache refused stayed in its slot, and every batch of the next
+# prompts went over its cells as well (0.5x the speed with 4 slots)
+def test_full_cache_leaves_new_prompts_their_speed():
+    _start_full(cache_ram=3)  # MiB, three of the chats
+    chats = [_tokens(seed, 1500) for seed in range(8)]
+    for chat in chats:
+        assert _complete(chat)["cache_n"] < 64
+        assert _slot_tokens()[:-1] == [0, 0, 0]
+    for chat in chats[-1:-3:-1]:
+        assert _complete(chat)["cache_n"] >= 1400  # the newest chats are the ones that the cache holds
+
+
+# two long chats in turn with a short request in between, and a cache for one of them: neither is read again
+def test_two_chats_in_turn_and_a_title():
+    _start_full(cache_ram=1)
+    chats = [_tokens(seed, 1200) for seed in (100, 200)]
+    for chat in chats:
+        _complete(chat)
+    for i in range(3):
+        for k, chat in enumerate(chats):
+            _complete(_tokens(500 + 10 * i + k, 60))
+            n_last = len(chat)
+            chat += _tokens(300 + 10 * i + k, 100)
+            t = _complete(chat)
+            assert t["cache_n"] >= n_last - 80, (i, k, t)
+
+
+# the same without RAM for a copy, with three chats: they all stay
+@pytest.mark.parametrize("n_chats", [2, 3])
+def test_chats_in_turn_while_the_ram_is_short(n_chats):
+    margin = os.environ["LLAMA_SERVER_RAM_MARGIN_MIB"]
+    _start_full(cache_ram=512, margin=margin)
+    chats = [_tokens(seed, 2500) for seed in range(100, 100 + n_chats)]
+    for chat in chats:
+        _complete(chat)
+    for i in range(2):
+        for k, chat in enumerate(chats):
+            n_last = len(chat)
+            chat += _tokens(300 + 10 * i + k, 60)
+            t = _complete(chat)
+            assert t["cache_n"] >= n_last - 80, (i, k, t)
+
+
+# two chats in turn that are both larger than the whole cache: each stays in its slot, neither is read again
+def test_chats_larger_than_the_cache_in_turn():
+    _start_full(cache_ram=1)
+    chats = [_tokens(seed, 3000) for seed in (100, 200)]
+    for chat in chats:
+        _complete(chat)
+    for i in range(3):
+        for k, chat in enumerate(chats):
+            n_last = len(chat)
+            chat += _tokens(300 + 10 * i + k, 100)
+            t = _complete(chat)
+            assert t["cache_n"] >= n_last - 80, (i, k, t)
+
+
+# New chats with the system prompt of a long chat do not read it again, whether the prompt cache has room for that chat or not
+@pytest.mark.parametrize("cache_ram", [64, 2, 1])
+@pytest.mark.parametrize("n_system", [600, 6000])
+def test_new_chats_with_the_same_system_prompt(n_system, cache_ram):
+    _start_full(cache_ram=cache_ram)
+    system = _tokens(100, n_system)
+    chat = system + _tokens(200, 8000 - n_system)
+    _complete(chat)
+    for i in range(3):
+        t = _complete(system + _tokens(300 + i, 60))
+        assert t["cache_n"] >= n_system - 2, (i, t)
+    if cache_ram == 64 and n_system == 600:  # a prompt that keeps most of a slot without a last user message counts as an edit: the rest is not saved
+        t = _complete(chat + _tokens(400, 50))
+        assert t["cache_n"] >= 7990, t
+
+
+# short questions one after the other stay in one slot: none of them is worth a slot of its own
+def test_short_questions_keep_their_slot():
+    _start_full(cache_ram=64)
+    start = _tokens(100, 8)
+    slots = {_complete(start + _tokens(200 + i, 8), 200, full=True)["id_slot"] for i in range(6)}
+    assert len(slots) == 1, slots

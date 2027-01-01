@@ -3463,30 +3463,51 @@ private:
     }
 
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
-    // need_cells = false: a chat that the cache does not take (--cache-ram or the RAM of the system is too small for it, or another chat would have to go) stays in its slot, its cells are taken when a prompt needs them (try_clear_idle_slots)
-    void cache_idle_slots(int32_t id_slot_keep = -1, bool need_cells = true) {
+    // need_cells = false: a chat that the cache does not take (--cache-ram or the RAM of the system is too small for it, or the only other chat would have to go) stays in its slot, its cells are taken when a prompt needs them (try_clear_idle_slots)
+    // next: the slot that has just got a request. Every batch of its prompt goes over the cells of the chats that stay, so with much to read the oldest chat
+    // goes from the cache instead. A chat that the cache cannot take at all stays also then: its next message would read all of it again
+    void cache_idle_slots(int32_t id_slot_keep = -1, bool need_cells = true, const server_slot * next = nullptr) {
         if (!params_base.cache_idle_slots) {
             return;
         }
+
+        const bool can_stay  = !need_cells && ckpt_ram_keep > 0;
+        const bool much_next = params_base.kv_unified && next != nullptr && n_tokens_to_read(*next) > server_prompt_cache::n_short;
 
         for (auto & slot : slots) {
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
                 prompt_cache->refused  = false;
-                prompt_cache->can_stay = !need_cells && ckpt_ram_keep > 0;
+                prompt_cache->can_stay = can_stay;
+                prompt_cache->n_stay   = much_next ? 0 : params_base.kv_unified ? 1 : SIZE_MAX;
                 if (save_prompt(slot)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
                 }
                 prompt_cache->can_stay = false;
 
-                if (params_base.kv_unified && (need_cells || ckpt_ram_keep == 0 || !prompt_cache->refused)) {
+                if (can_stay && prompt_cache->refused) {
+                    continue;
+                }
+
+                if (params_base.kv_unified) {
                     // [TAG_IDLE_SLOT_CLEAR]
                     slot.prompt_clear();
                 }
             }
         }
+    }
+
+    // the tokens of the request that are neither in the slot nor come from another one or from the prompt cache
+    int32_t n_tokens_to_read(const server_slot & slot) const {
+        if (!slot.task) {
+            return 0;
+        }
+        if (slot.prompt_load_later && prompt_cache->has_better(slot.prompt, slot.task->tokens, slot.lora, slot.n_ctx)) {
+            return 0;
+        }
+        return slot.task->n_tokens() - std::max<int32_t>(slot.n_tokens_donor, slot.prompt.tokens.get_common_prefix(slot.task->tokens));
     }
 
     // whether the prompt cache takes the state of the slot without giving up another chat, and the RAM of the system has room for it
@@ -5785,7 +5806,7 @@ private:
                         slot->state = SLOT_STATE_WAIT_OTHER;
                     }
 
-                    cache_idle_slots(-1, /*need_cells =*/ false);
+                    cache_idle_slots(-1, /*need_cells =*/ false, slot);
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {

@@ -152,6 +152,15 @@ static void test_ckpt_keep(testing & t) {
         other.alloc(title, 100, 0);
         other.can_stay = true;
         t.assert_true("in place of a title", other.alloc(b, 100, 0) != nullptr && find(other, 300000) == nullptr);
+        // two chats in a full cache: the oldest one goes for a third, that does not stay in its slot
+        auto full = make(600, 2);
+        full.alloc(a, 100, 0);
+        full.alloc(b, 100, 0);
+        const auto c = make_prompt(1000, 400000, {});
+        full.can_stay = true;
+        full.n_stay   = 1;
+        t.assert_true("the third chat is cached", full.alloc(c, 350, 0) != nullptr && !full.refused);
+        t.assert_true("the oldest one went", find(full, 100000) == nullptr && find(full, 400000) != nullptr);
     }
     {
         // the next task restores the chat in the cache: the prompt of its slot does not push it out
@@ -238,12 +247,32 @@ static void test_slot_of_short_prompt(testing & t) {
     t.assert_equal("0: the older one",       0, run(title, 0));
 
     // a title request that shares its first tokens with both chats, of which one is in the prompt cache
-    task.tokens = make_prompt(130, 100000, {}).tokens.clone();
+    const auto start = [&](int n) {
+        auto tokens = make_prompt(n, 100000, {}).tokens.get_text_tokens();
+        tokens.resize(130, 999999);
+        task.tokens = server_tokens(tokens, false);
+    };
+    start(60);
     const auto empty = make_prompt(0, 0, {});
     t.assert_equal("an empty slot, not the one of the chat", 1, run(empty, 2));
     t.assert_equal("a short prompt, not the chat",           1, run(title, 2));
     t.assert_equal("two chats: the one that it shares with", 0, run(other, 2));
     t.assert_equal("0: the one that it shares with",         0, run(empty, 0));
+
+    // a short request with the same system prompt goes on from it instead of reading it again
+    start(100);
+    t.assert_equal("the slot with the system prompt",        0, run(empty, 2));
+
+    // the same next to a chat that is short itself
+    {
+        const auto question = make_prompt(300, 100000, {});
+        auto cache = make_cache(0, false, false);
+        std::vector<server_slot_info> slots(2);
+        slots[0].id = 0; slots[0].prompt = &empty;    slots[0].t_last_used = 1; slots[0].n_ctx = 4096;
+        slots[1].id = 1; slots[1].prompt = &question; slots[1].t_last_used = 2; slots[1].n_ctx = 4096;
+        task.tokens = make_prompt(12, 100000, {}).tokens.clone();
+        t.assert_equal("short questions in turn keep their slot", 1, sched.select(slots, task, {}, &cache, 0, 4096).id_slot);
+    }
 
     // the next message of the chat still takes its slot
     task.tokens = make_prompt(2100, 100000, {}).tokens.clone();
