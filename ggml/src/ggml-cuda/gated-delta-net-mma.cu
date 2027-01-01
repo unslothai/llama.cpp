@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-reduce.cuh"
@@ -7,6 +9,7 @@
 #include "mma.cuh"
 
 #include <climits>
+#include <cstdlib>
 #include <mutex>
 
 namespace ggml_cuda_gated_delta_net_mma {
@@ -192,6 +195,28 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             state[j].x[i] = a.state[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)];
         }
     }
+#ifndef GGML_USE_HIP
+    if (v0 >= a.v_used) {
+        // Zero values on a zero state: every output and the new state are zero.
+        bool any = false;
+#pragma unroll
+        for (int j = 0; j < PER_WARP; ++j) {
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                any = any || state[j].x[i] != 0.f;
+            }
+        }
+        if (!__syncthreads_or(any)) {
+            for (int64_t i = tid; i < a.n_tokens * V; i += warps * warp_size) {
+                out[(i / V) * a.H * D + i % V] = 0.f;
+            }
+            for (int i = tid; i < D * V; i += warps * warp_size) {
+                a.state_out[soff + v0 * D + i] = 0.f;
+            }
+            return;
+        }
+    }
+#endif // GGML_USE_HIP
     auto read_qk = [&](int64_t t, float4 & q, float4 & k) {
         q = k = make_float4(0, 0, 0, 0);
         if (t < a.n_tokens) {
@@ -444,10 +469,22 @@ enum class gdn_path {
     whole_head
 };
 
+// 24 heads (NemoChonk): on for the two chips that were measured, RTX 30 and RTX 40.
+// GGML_CUDA_GDN_MMA_24=0 turns it off, =1 also turns it on for the other chips of this kernel.
+static bool gdn_mma_24_enabled(int cc) {
+    static const int env = [] {
+        const char * e = getenv("GGML_CUDA_GDN_MMA_24");
+        return e != nullptr ? (atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    return env >= 0 ? env == 1 : cc == GGML_CUDA_CC_AMPERE_GA10X || cc == GGML_CUDA_CC_ADA_LOVELACE;
+}
+
 template <typename T>
 static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> & a) {
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
-    if (!a.eligible || a.H_k != 16 || (a.H != 16 && a.H != 32 && a.H != 48 && a.H != 64) || a.n_tokens < 64 ||
+    const bool heads_16 = a.H_k == 16 && (a.H == 16 || a.H == 32 || a.H == 48 || a.H == 64);
+    const bool heads_24 = a.H_k == 24 && a.H == 24 && gdn_mma_24_enabled(ggml_cuda_info().devices[device].cc);
+    if (!a.eligible || (!heads_16 && !heads_24) || a.n_tokens < 64 ||
         a.n_tokens > INT64_MAX - 32 || a.rq3 <= 0 || a.n_seqs <= 0 || a.n_seqs > INT_MAX / (a.H * 4)) {
         return gdn_path::ar;
     }

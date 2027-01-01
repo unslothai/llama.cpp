@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "gated_delta_net.cuh"
 #include "gdn-rdna4.h"
 #include "gated-delta-net-mma.cuh"
@@ -497,6 +499,23 @@ static void launch_gated_delta_net(
     }
 }
 
+// the number of value columns before those that a ggml_pad fills with zeros
+static int64_t ggml_cuda_gdn_v_used(const ggml_tensor * v) {
+    const ggml_tensor * p = v;
+    while (p->op == GGML_OP_RESHAPE && p->src[0]->ne[0] == v->ne[0]) {
+        p = p->src[0];
+    }
+    if (p->op != GGML_OP_PAD || p->ne[0] != v->ne[0] || ggml_get_op_params_i32(p, 8) != 0) {
+        return v->ne[0];
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (i != 1 && ggml_get_op_params_i32(p, i) != 0) {
+            return v->ne[0];
+        }
+    }
+    return v->ne[0] - ggml_get_op_params_i32(p, 1);
+}
+
 template <typename T>
 static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_tensor * dst) {
     const ggml_tensor * q     = dst->src[0];
@@ -533,6 +552,7 @@ static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_t
         (int64_t) (beta->nb[3] / sizeof(float)),
         1.0f / sqrtf((float) S_v),
         g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) < v->ne[2] && S_v == 128 && q->ne[0] == 128,
+        ggml_cuda_gdn_v_used(v),
     };
 }
 
@@ -765,7 +785,8 @@ static void ggml_cuda_op_gated_delta_net_t(
     // layout and produce every output, even for non-padded inputs.
     if (H == 24 && neqk1 == 24 && n_tokens >= 192 && n_tokens <= INT_MAX/(24*128) &&
             S_v == 128 && neq0 == 128 && n_seqs == 1 && !kda && K == 1 && !rep.keep && !rep.st[0] &&
-            gdn_prefill_24_enabled() && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_BLACKWELL &&
+            gdn_prefill_24_enabled() && (ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_BLACKWELL ||
+                ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_ADA_LOVELACE) &&
             cp_async_available(ggml_cuda_info().devices[ctx.device].cc) &&
             src_q->type == GGML_TYPE_F32 && src_k->type == GGML_TYPE_F32 && src_v->type == GGML_TYPE_F32 &&
             ggml_are_same_shape(src_q, src_v) && ggml_are_same_shape(src_k, src_v) &&

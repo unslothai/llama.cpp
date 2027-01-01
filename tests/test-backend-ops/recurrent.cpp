@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -332,6 +334,74 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// The delta net of NemoChonk: three updates per token, 64 value columns padded to 128. The state behind the padding is zero in the model.
+// zero_state = false: it is not, so the padded columns still have outputs
+struct test_gated_delta_net_padded : public test_case {
+    const int64_t head_count;
+    const int64_t n_v;
+    const int64_t n_tokens;
+    const int64_t n_seqs;
+    const bool    zero_state;
+
+    std::string op_desc(ggml_tensor *) override { return "GATED_DELTA_NET"; }
+
+    std::string vars() override { return "padded," + VARS_TO_STR5(head_count, n_v, n_tokens, n_seqs, zero_state); }
+
+    test_gated_delta_net_padded(int64_t head_count, int64_t n_v, int64_t n_tokens, int64_t n_seqs, bool zero_state)
+        : head_count(head_count), n_v(n_v), n_tokens(n_tokens), n_seqs(n_seqs), zero_state(zero_state) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t d = 128, r = 3, n = n_tokens*n_seqs;
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d,   head_count, 1, n);
+        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d,   head_count, r, n);
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_v, head_count, r, n);
+        ggml_tensor * g     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_count, 1, n);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1,   head_count, r*n_tokens, n_seqs);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d,   d, head_count, n_seqs);
+        ggml_set_name(v,     "v");
+        ggml_set_name(g,     "g");
+        ggml_set_name(beta,  "beta");
+        ggml_set_name(state, "state");
+        q = ggml_pad_ext(ctx, ggml_l2_norm(ctx, q, 1e-6f), 0, 0, 0, 0, r - 1, 0, 0, 0);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+        g = ggml_pad(ctx, g, 0, r - 1, 0, 0);
+        v = ggml_pad(ctx, v, d - n_v, 0, 0, 0);
+        return ggml_gated_delta_net_ext(ctx,
+            ggml_reshape_4d(ctx, q, d, head_count, r*n_tokens, n_seqs),
+            ggml_reshape_4d(ctx, k, d, head_count, r*n_tokens, n_seqs),
+            ggml_reshape_4d(ctx, v, d, head_count, r*n_tokens, n_seqs),
+            ggml_reshape_4d(ctx, g, 1, head_count, r*n_tokens, n_seqs),
+            beta, state, nullptr, nullptr, nullptr, nullptr, false);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -0.5f, -1e-4f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (strcmp(t->name, "v") == 0) {
+                init_tensor_uniform(t, -0.3f, 5.0f);
+            } else {
+                init_tensor_uniform(t);
+                if (zero_state && strcmp(t->name, "state") == 0) {
+                    // [d, value columns, heads, seqs]: a column is contiguous
+                    std::vector<float> zeros(t->ne[0]*(t->ne[1] - n_v), 0.0f);
+                    for (int64_t i = 0; i < t->ne[2]*t->ne[3]; ++i) {
+                        ggml_backend_tensor_set(t, zeros.data(), i*t->nb[2] + n_v*t->nb[1], zeros.size()*sizeof(float));
+                    }
+                }
+            }
+        }
+    }
+};
+// SPDX-SnippetEnd
+
 // GGML_OP_GATED_DELTA_NET with a replay of pending tokens (ggml_gated_delta_net_replay)
 struct test_gated_delta_net_replay : public test_case {
     const int64_t head_count; // k heads
@@ -641,6 +711,14 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_gated_delta_net_replay(24, 128, n, 1, 1, false, 9, false));
     }
     test_cases.emplace_back(new test_gated_delta_net_replay(24, 128, 193, 2, 1, false, 9, false));
+    // 24 heads in the tensor core kernel (GGML_CUDA_GDN_MMA_24): from 64 updates on in chunks of 16, the padding is skipped where the state is zero
+    for (bool zero_state : { true, false }) {
+        for (int n : { 1, 3, 22, 64, 341, 1024 }) {
+            test_cases.emplace_back(new test_gated_delta_net_padded(24, 64, n, 1, zero_state));
+        }
+        test_cases.emplace_back(new test_gated_delta_net_padded(24, 64, 43, 3, zero_state));
+        test_cases.emplace_back(new test_gated_delta_net_padded(16, 72, 65, 1, zero_state));
+    }
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 24, 128, 194, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 24, 128, 195, 1, 1, true));
     // RDNA3 needs at least 4096 tokens for the chunked kernel.
@@ -781,6 +859,9 @@ void add_perf_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 256, 1)); // PP-256
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 512, 1)); // PP-512
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1024, 1)); // PP-1024
+    for (int n : { 1, 2, 3, 128, 512, 1024 }) {
+        test_cases.emplace_back(new test_gated_delta_net_padded(24, 64, n, 1, true)); // NemoChonk
+    }
     // MMA-eligible prefill sweep (16 heads, d=128, K=1): Vulkan cm2 vs CUDA MMA
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 64, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 128, 1));
