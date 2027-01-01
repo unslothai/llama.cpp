@@ -391,8 +391,14 @@ int ggml_metal_op_mul_mat_id_nax(const struct ggml_tensor * op) {
 
     const bool large = mode < 0 || op->src[2]->ne[0]*op->src[2]->ne[1] >= 16*op->src[0]->ne[2];
 
-    const bool ok = mode != 0 && large && op->src[1]->type == GGML_TYPE_F32 && prec != GGML_PREC_F32 && prec != GGML_PREC_BF16 &&
-        (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) && op->src[0]->ne[1] % 32 == 0;
+    // GGML_METAL_MM_ID_NAX_FP4=1: NVFP4 and MXFP4 too. their other grouped kernel rounds both operands to bfloat, this one to half
+    static const bool fp4 = [] { const char * env = getenv("GGML_METAL_MM_ID_NAX_FP4"); return env && atoi(env) != 0; }();
+
+    const bool type_k   = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K;
+    const bool type_fp4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && fp4;
+
+    const bool ok = mode != 0 && large && op->src[1]->type == GGML_TYPE_F32 && prec != GGML_PREC_F32 && prec != GGML_PREC_BF16 && (type_k || type_fp4) &&
+        op->src[0]->ne[1] % 32 == 0;
 
     return ok ? (abs(mode) == 2 ? 32 : 64) : 0;
 }
