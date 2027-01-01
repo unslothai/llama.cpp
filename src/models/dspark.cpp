@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 
 #include <cfloat>
@@ -203,6 +205,15 @@ static bool dspark_anchor_cont() {
     return v;
 }
 
+// LLAMA_DSPARK_P_CUM (see common/draft-chain-cut.h): greedy draft rows also carry the chance of the drafted token
+static bool dspark_greedy_probs() {
+    static const bool v = [] {
+        const char * env = getenv("LLAMA_DSPARK_P_CUM");
+        return env != nullptr && *env != '\0';
+    }();
+    return v;
+}
+
 ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context & g, const llama_model & model, ggml_tensor * inp_tokens) {
     ggml_context * ctx0 = g.ctx0;
 
@@ -374,7 +385,7 @@ public:
 //   anchor row: f_rnn, an extra rnn input; draft row i: [uniform | 1/temp | 0...] of its draw
 //   each step draws its token at 1/temp (0: argmax) and packs [token, k, ids, probs] into h_nextn
 // softcap_after_bias: softcap(base + bias) instead of leaving the logits uncapped
-// greedy: every draw is argmax, h_nextn packs only [token]
+// greedy: every draw is argmax, h_nextn packs only [token], with LLAMA_DSPARK_P_CUM [token, chance]
 static void build_dspark_markov_head(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden = nullptr,
         ggml_tensor * rnn_state = nullptr, bool softcap_after_bias = false, bool greedy = false) {
     ggml_context * ctx0 = g.ctx0;
@@ -581,7 +592,13 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             ggml_tensor * packed = nullptr;
             if (greedy) {
                 prev   = ggml_argmax(ctx0, col);
-                packed = ggml_pad(ctx0, ggml_reshape_2d(ctx0, ggml_cast(ctx0, prev, GGML_TYPE_F32), 1, n_blocks), n_embd - 1, 0, 0, 0);
+                packed = ggml_reshape_2d(ctx0, ggml_cast(ctx0, prev, GGML_TYPE_F32), 1, n_blocks);
+                if (dspark_greedy_probs()) {
+                    ggml_tensor * probs = ggml_reshape_3d(ctx0, ggml_soft_max(ctx0, col), 1, n_vocab, n_blocks);
+                    ggml_tensor * p_top = ggml_get_rows(ctx0, probs, ggml_reshape_2d(ctx0, prev, 1, n_blocks)); // [1, 1, n_blocks]
+                    packed = ggml_concat(ctx0, packed, ggml_reshape_2d(ctx0, p_top, 1, n_blocks), 0);
+                }
+                packed = ggml_pad(ctx0, packed, n_embd - packed->ne[0], 0, 0, 0);
             } else {
                 packed = draw(col, i, prev);
             }
