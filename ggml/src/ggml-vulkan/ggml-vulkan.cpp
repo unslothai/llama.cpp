@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-fa-hot.h"
 #include "ggml-vulkan-common.h"
 #include "ggml-vulkan-defaults.h"
@@ -12197,7 +12199,35 @@ static void ggml_vk_flash_attn_hot(ggml_backend_vk_context * ctx, vk_context & s
     }
 }
 
-void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
+// Room in rows for the K/V rows of one flash attention with row lists. The lists of all chats are padded to the longest
+// one, so a copy for all chats at once takes n_chats times the longest chat. The room is at most one cache (or 16384 rows)
+// instead, and the chats that do not fit next to each other go one group after the other.
+// GGML_VK_FA_ROWS_CAP=0: no limit. A value above 1 is the smallest room in rows (for tests)
+// GGML_VK_FA_ROWS_ROOM=N: room for N rows at most. Longer lists are not copied, the shader reads their rows in the cache,
+// which is slower
+static uint64_t ggml_vk_fa_rows_room_max() {
+    static const uint64_t n_max = [] {
+        const char * env = getenv("GGML_VK_FA_ROWS_ROOM");
+        const int64_t val = env ? atoll(env) : 0;
+        return val <= 0 ? UINT64_MAX : uint64_t(val);
+    }();
+    return n_max;
+}
+
+static uint64_t ggml_vk_fa_rows_room(uint64_t n_cells, uint64_t n_rows) {
+    static const uint64_t n_min = [] {
+        const char * env = getenv("GGML_VK_FA_ROWS_CAP");
+        const int64_t val = env ? atoll(env) : 1;
+        return val <= 0 ? UINT64_MAX : val == 1 ? uint64_t(16384) : uint64_t(val);
+    }();
+    return std::max(n_rows, std::min(std::max(n_cells, n_min), ggml_vk_fa_rows_room_max()));
+}
+
+static bool ggml_vk_flash_attn_groups(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, uint32_t n_group, uint64_t sz_all);
+
+// n_chats_all: chats of the whole operation if dst is a group of them, else 0. It keeps the split of the K/V rows over
+// workgroups, and with it every bit of the result, as it is without groups
+static void ggml_vk_flash_attn_impl(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst, uint32_t n_chats_all) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
     std::cerr << "), (" << v << ", name=" << v->name << ", type=" << v->type << ", ne0=" << v->ne[0] << ", ne1=" << v->ne[1] << ", ne2=" << v->ne[2] << ", ne3=" << v->ne[3] << ", nb0=" << v->nb[0] << ", nb1=" << v->nb[1] << ", nb2=" << v->nb[2] << ", nb3=" << v->nb[3];
@@ -12259,6 +12289,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     uint32_t workgroups_x = (uint32_t)neq1;
     uint32_t workgroups_y = (uint32_t)neq2;
     uint32_t workgroups_z = (uint32_t)neq3;
+    const uint32_t split_z = n_chats_all ? n_chats_all : workgroups_z;
 
     const bool f32acc = !ctx->device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)) || k->type == GGML_TYPE_BF16;
 
@@ -12355,7 +12386,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return;
     }
     const bool kv_f8 = k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3;
-    const bool use_dequant_kv = hot_dequant || ((fp8.mode == FA_FP8_NONE || kv_rows) &&
+    const bool rows_in_place = kv_rows && !k_quant && !v_quant && KV > ggml_vk_fa_rows_room_max();
+    const bool use_dequant_kv = hot_dequant || (!rows_in_place && (fp8.mode == FA_FP8_NONE || kv_rows) &&
                                 ((dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
@@ -12371,6 +12403,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 (dequant_cache || !ctx->device->coopmat2 || cm2_dequant_kv || rows_compact || kv_f8)));
     const bool use_kv_rows = kv_rows && (!use_dequant_kv || dequant_cache);
     const bool compact_kv = kv_rows && use_dequant_kv && !dequant_cache;
+    if (compact_kv && n_chats_all == 0) {
+        const uint64_t room = ggml_vk_fa_rows_room(nek1, KV);
+        if (room / KV < (uint64_t) neq3 && ggml_vk_flash_attn_groups(ctx, subctx, dst, (uint32_t)(room / KV), dequant_kv_sz)) {
+            return;
+        }
+    }
     // RDNA4 direct flip is slower on the head-major scratch
     const bool compact_cell_major = compact_kv && kv_raw_strided && ctx->device->architecture == vk_device_architecture::AMD_RDNA4;
     const ggml_type k_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : k->type;
@@ -12454,7 +12492,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             fold_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_ratio * neq1, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
             // scalar: fold if the unfolded dispatch gets no split_k (more tokens than rows), or if the fold adds no padded rows and each KV split keeps at least 16 blocks
             const uint32_t fold_tok = std::max(1u, fold_params.block_rows / gqa_ratio);
-            const uint32_t fold_wgs = CEIL_DIV(neq1, fold_tok) * workgroups_y * workgroups_z;
+            const uint32_t fold_wgs = CEIL_DIV(neq1, fold_tok) * workgroups_y * split_z;
             const uint32_t fold_split = std::max(1u, shader_core_count * 2 / fold_wgs);
             const uint32_t split_blocks = ROUNDUP_POW2(std::max(1u, KV / fold_split), fold_params.block_cols) / fold_params.block_cols;
             fold_pays = neq1 > tuning_params.block_rows ||
@@ -12733,9 +12771,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         split_k = CEIL_DIV(total_blocks, per_blocks);
     } else if (gqa_ratio > 1) {
         const uint32_t target_wgs = one_wave ? split_cores : split_cores * 2;
-        split_k = std::max(1u, target_wgs / (workgroups_x * workgroups_y * workgroups_z));
+        split_k = std::max(1u, target_wgs / (workgroups_x * workgroups_y * split_z));
     } else if (gqa_ratio <= 1) {
-        uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
+        uint32_t total_wgs_no_split = Tr * workgroups_y * split_z;
         if (total_wgs_no_split < split_cores * 2) {
             split_k = split_cores * 2 / total_wgs_no_split;
         }
@@ -13082,6 +13120,65 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ctx->prealloc_y_need_sync = true;
     }
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// Runs dst in groups of n_group chats that use the same scratch one after the other. false: nothing was recorded
+static bool ggml_vk_flash_attn_groups(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, uint32_t n_group, uint64_t sz_all) {
+    struct part { int src; int dim; int64_t per_chat; }; // src -1: dst
+    const int64_t n_chats = dst->src[0]->ne[3];
+    const int64_t n_q     = dst->src[0]->ne[1];
+
+    std::vector<part> parts = { { -1, 3, 1 }, { 0, 3, 1 }, { 5, 1, 1 } };
+    if (dst->src[3] && dst->src[3]->ne[3] != 1) {
+        parts.push_back({ 3, 3, 1 });
+    }
+    if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+        parts.push_back({ 6, 2, n_q });
+        parts.push_back({ 7, 1, n_q });
+    }
+    for (const part & p : parts) {
+        const ggml_tensor * t = p.src < 0 ? dst : dst->src[p.src];
+        if (t->ne[p.dim] != n_chats * p.per_chat ||
+            (t->nb[p.dim] * p.per_chat * n_group) % ctx->device->properties.limits.minStorageBufferOffsetAlignment != 0) {
+            return false;
+        }
+    }
+
+    if (ctx->n_fa_rows_groups++ == 0) {
+        GGML_LOG_INFO("ggml_vulkan: the cache rows of %d chats are copied in groups of %u, %.0f MiB of scratch instead of %.0f MiB (GGML_VK_FA_ROWS_CAP=0 turns this off)\n",
+                      (int) n_chats, n_group, sz_all / 1048576.0 * n_group / n_chats, sz_all / 1048576.0);
+    }
+
+    for (int64_t i = 0; i < n_chats; i += n_group) {
+        const int64_t n = std::min<int64_t>(n_group, n_chats - i);
+
+        ggml_tensor d = *dst;
+        std::array<ggml_tensor, GGML_MAX_SRC> src;
+        for (const part & p : parts) {
+            ggml_tensor & t = p.src < 0 ? d : src[p.src];
+            if (p.src >= 0) {
+                t = *dst->src[p.src];
+                d.src[p.src] = &t;
+            }
+            const size_t offs = t.nb[p.dim] * p.per_chat * i;
+            t.data      = (uint8_t *) t.data + offs;
+            t.ne[p.dim] = n * p.per_chat;
+            if (t.view_src) {
+                t.view_offs += offs;
+            }
+        }
+        ggml_vk_flash_attn_impl(ctx, subctx, d.src[0], d.src[1], d.src[2], d.src[3], d.src[4], &d, (uint32_t) n_chats);
+    }
+    return true;
+}
+
+void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
+    ggml_vk_flash_attn_impl(ctx, subctx, q, k, v, mask, sinks, dst, 0);
+}
+// SPDX-SnippetEnd
 
 static vk_conv_shapes ggml_vk_conv_base_shape(ggml_backend_vk_context * ctx, uint32_t K, uint32_t NPQ) {
     auto n_tiles = [&](vk_conv_shapes s) {
@@ -18270,6 +18367,11 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_synchronize(ctx);
 
     ggml_vk_graph_cleanup(ctx);
+
+    if (ctx->n_fa_rows_groups) {
+        GGML_LOG_INFO("ggml_vulkan: %llu attention operations copied the cache rows in groups of chats\n", (unsigned long long) ctx->n_fa_rows_groups);
+        ctx->n_fa_rows_groups = 0;
+    }
 
     ggml_vk_destroy_buffer(ctx->prealloc_x);
     ggml_vk_destroy_buffer(ctx->prealloc_y);
