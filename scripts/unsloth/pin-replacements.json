@@ -1585,12 +1585,6 @@
       "why": "the calls of the attention kernel get one more parameter for RDNA3 and RDNA4; NVIDIA keeps its code"
     },
     {
-      "pin": "unslothai#1155",
-      "replaces": "unslothai#1062",
-      "lines": 9,
-      "why": "a new rule for which checkpoint goes: the one whose neighbours are close enough without it, not always the oldest"
-    },
-    {
       "pin": "unslothai#1156",
       "replaces": "unslothai#1062",
       "lines": 1,
@@ -1795,18 +1789,6 @@
       "why": "the rule for slow huge pages stays and now also holds for a buffer that was begun while the server was idle; LLAMA_STATE_HUGE_STALL=0 = as before"
     },
     {
-      "pin": "unslothai#1143",
-      "replaces": "unslothai#1106",
-      "lines": 13,
-      "why": "the same pinned buffer also serves saved chats on NVIDIA cards, and the test has more cases; the repair of #1106 itself comes with it: the threads take the slots in turn, so a chat is still saved when the system refuses a thread"
-    },
-    {
-      "pin": "unslothai#1143",
-      "replaces": "unslothai#1134",
-      "lines": 4,
-      "why": "only the switch for tests: the test sets the time that a page counts for, so that a busy machine does not turn it red"
-    },
-    {
       "pin": "unslothai#1134",
       "replaces": "unslothai#976",
       "lines": 5,
@@ -1991,6 +1973,204 @@
       "replaces": "unslothai#1163",
       "lines": 1,
       "why": "the kernel's argument is written with a macro, because the compiler refuses __grid_constant__ in the package for cards before Volta"
+    },
+    {
+      "pin": "unslothai#1143",
+      "replaces": "unslothai#1106",
+      "lines": 13,
+      "why": "the same pinned buffer also serves saved chats on NVIDIA cards, and the test has more cases; the repair of #1106 itself comes with it: the threads take the slots in turn, so a chat is still saved when the system refuses a thread"
+    },
+    {
+      "pin": "unslothai#1143",
+      "replaces": "unslothai#1134",
+      "lines": 4,
+      "why": "only the switch for tests: the test sets the time that a page counts for, so that a busy machine does not turn it red"
+    },
+    {
+      "pin": "unslothai#1199",
+      "replaces": "unslothai#815",
+      "lines": 1,
+      "why": "the kernel for 24 heads runs on RTX 30 and RTX 40 too; the switch is read per card"
+    },
+    {
+      "pin": "unslothai#1200",
+      "replaces": "unslothai#240",
+      "lines": 1,
+      "why": "the drafter's output matrix may come from the model in another type, so its source is chosen first"
+    },
+    {
+      "pin": "unslothai#1200",
+      "replaces": "unslothai#538",
+      "lines": 2,
+      "why": "the short draft head can hold its rows in a smaller type; without the switch type and size are as before"
+    },
+    {
+      "pin": "unslothai#1200",
+      "replaces": "unslothai#676",
+      "lines": 1,
+      "why": "the function that builds the short head also gets the type"
+    },
+    {
+      "pin": "unslothai#1200",
+      "replaces": "unslothai#944",
+      "lines": 2,
+      "why": "the list of models with a short head also takes Qwen4 files without an output matrix (off by default)"
+    },
+    {
+      "pin": "unslothai#1200",
+      "replaces": "unslothai#971",
+      "lines": 4,
+      "why": "LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT has a second value; 0 and 1 as before"
+    },
+    {
+      "pin": "unslothai#1202",
+      "replaces": "unslothai#1062",
+      "lines": 3,
+      "why": "the count of saved checkpoints also leaves out the ones closer than checkpoint_gap; with 0 the same number as before"
+    },
+    {
+      "pin": "unslothai#1202",
+      "replaces": "unslothai#1172",
+      "lines": 1,
+      "why": "the function gets the gap as one more argument"
+    },
+    {
+      "pin": "unslothai#1203",
+      "replaces": "unslothai#560",
+      "lines": 4,
+      "why": "the search for the reader of a quantized input also returns where a joined kernel ends; without a join it finds the same node"
+    },
+    {
+      "pin": "unslothai#1203",
+      "replaces": "unslothai#982",
+      "lines": 4,
+      "why": "the function gets the name of the switch: NemoChonk has LLAMA_NEMOCHONK_PENDING_FIRST, the others keep LLAMA_RS_PENDING_FIRST"
+    },
+    {
+      "pin": "unslothai#1203",
+      "replaces": "unslothai#984",
+      "lines": 3,
+      "why": "the second stream for copied experts also accepts NemoChonk's squared ReLU; the other models as before"
+    },
+    {
+      "pin": "unslothai#1204",
+      "replaces": "unslothai#974",
+      "lines": 1,
+      "why": "LLAMA_KV_RANGE=1 also for a model with one indexer key per cell; off by default"
+    },
+    {
+      "pin": "unslothai#1205",
+      "replaces": "unslothai#386",
+      "lines": 1,
+      "why": "the one attention call also for Vulkan behind its own switch; ROCm as before"
+    },
+    {
+      "pin": "unslothai#1206",
+      "replaces": "unslothai#499",
+      "lines": 1,
+      "why": "the kernel's name also says whether the matrix units score the cells"
+    },
+    {
+      "pin": "unslothai#1207",
+      "replaces": "unslothai#1175",
+      "lines": 4,
+      "why": "the matrix-unit kernel can take float activations and round them itself (one more template type); the old calls give the same kernel"
+    },
+    {
+      "pin": "unslothai#1208",
+      "replaces": "unslothai#1179",
+      "lines": 2,
+      "why": "the grouped expert kernel starts at 512 tokens; a negative value of the switch keeps it for every prompt"
+    },
+    {
+      "pin": "unslothai#1209",
+      "replaces": "unslothai#1185",
+      "lines": 1,
+      "why": "one more kind of joined kernels is asked for in the same test"
+    },
+    {
+      "pin": "unslothai#1209",
+      "replaces": "unslothai#893",
+      "lines": 2,
+      "why": "the kernel names also carry the new switches; unset gives the same kernels"
+    },
+    {
+      "pin": "unslothai#1210",
+      "replaces": "unslothai#1179",
+      "lines": 5,
+      "why": "the grouped expert kernel also reads NVFP4 and MXFP4, so the loop over a block takes the block size of the type; Q4_K to Q6_K as before"
+    },
+    {
+      "pin": "unslothai#1211",
+      "replaces": "unslothai#1177",
+      "lines": 65,
+      "why": "the same switch with another rule for when the threads sleep; off by default"
+    },
+    {
+      "pin": "unslothai#1211",
+      "replaces": "unslothai#1182",
+      "lines": 2,
+      "why": "tests only: the test of the switch follows the new rule"
+    },
+    {
+      "pin": "unslothai#1213",
+      "replaces": "unslothai#887",
+      "lines": 1,
+      "why": "macOS reports the memory pressure warning as its own level; without the switch as before"
+    },
+    {
+      "pin": "unslothai#1215",
+      "replaces": "unslothai#676",
+      "lines": 1,
+      "why": "Vulkan is accepted for the short NemoChonk head; the other cards as before"
+    },
+    {
+      "pin": "unslothai#1215",
+      "replaces": "unslothai#780",
+      "lines": 6,
+      "why": "on Vulkan the short head is read in place, so a free extra slot is filled in another way; the same words are found"
+    },
+    {
+      "pin": "unslothai#1218",
+      "replaces": "unslothai#1155",
+      "lines": 3,
+      "why": "the checkpoints of the last message are left out of the choice which one goes"
+    },
+    {
+      "pin": "unslothai#1220",
+      "replaces": "unslothai#1062",
+      "lines": 2,
+      "why": "the checkpoints that came off a saved chat go back to the chat, which is no longer always the last in the list"
+    },
+    {
+      "pin": "unslothai#1220",
+      "replaces": "unslothai#1104",
+      "lines": 5,
+      "why": "the rule for a full cache moved into the prompt cache itself, so the call gets the slot of the next request instead; the tests run with the rule on and off"
+    },
+    {
+      "pin": "unslothai#1220",
+      "replaces": "unslothai#1118",
+      "lines": 4,
+      "why": "a full cache gives up checkpoints by the new rule, which keeps the one at the end of the system prompt, and the rule is off by default"
+    },
+    {
+      "pin": "unslothai#1220",
+      "replaces": "unslothai#1119",
+      "lines": 8,
+      "why": "the repair of this pull request: the oldest saved chat goes again when the cache is full"
+    },
+    {
+      "pin": "unslothai#1220",
+      "replaces": "unslothai#1145",
+      "lines": 2,
+      "why": "tests only: the rule is off by default, so the test turns it on by its switch"
+    },
+    {
+      "pin": "unslothai#1221",
+      "replaces": "unslothai#977",
+      "lines": 1,
+      "why": "GGML_VK_FA_ROWS_ROOM can leave out the copy of the cache rows; without it the same choice as before"
     }
   ]
 }
