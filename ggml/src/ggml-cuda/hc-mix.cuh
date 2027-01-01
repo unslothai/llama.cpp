@@ -38,7 +38,8 @@ struct ggml_cuda_hc_mix_args {
     float         post_in;
     float         post_out;
     float       * x_out;
-    ggml_type     up_type;   // Q8_0, Q6_K, Q5_K, Q4_K or IQ4_XS (one 256-wide super-block per up row)
+    ggml_type     up_type;   // Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS (one 256-wide super-block per up row), F16 or BF16
+    bool          up_f32;    // the activations of the up weight stay in F32 (always with F16 and BF16), else they are rounded to q8_1
     int           grid;
     int           da;
     int           db;

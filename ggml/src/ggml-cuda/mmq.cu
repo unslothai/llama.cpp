@@ -477,10 +477,25 @@ static ggml_prec ggml_cuda_mmq_get_prec_env() {
     return GGML_PREC_UNDEFINED;
 }
 
+bool ggml_cuda_src1_f16_enabled() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return false;
+#else
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_SRC1_F16");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    return enabled;
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+}
+
 // GGML_CUDA_MMQ_PREC if set, else the src1 precision requested by the graph
 static ggml_prec ggml_cuda_mmq_get_prec(const ggml_prec prec_requested) {
     static const ggml_prec prec_env = ggml_cuda_mmq_get_prec_env();
-    return prec_env != GGML_PREC_UNDEFINED ? prec_env : prec_requested;
+    if (prec_env != GGML_PREC_UNDEFINED) {
+        return prec_env;
+    }
+    return prec_requested == GGML_PREC_F16 && !ggml_cuda_src1_f16_enabled() ? GGML_PREC_UNDEFINED : prec_requested;
 }
 
 bool ggml_cuda_mmq_prec_src1_supported(const ggml_prec prec_requested) {

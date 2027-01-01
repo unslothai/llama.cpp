@@ -751,6 +751,14 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
+    // src1 must not be rounded to 8 bits: the weights are unpacked for a float product
+    if (ggml_is_quantized(src0->type) && ggml_prec_get_src(dst, 1) == GGML_PREC_F16 && !ggml_cuda_mmq_prec_src1_supported(GGML_PREC_F16)) {
+        if (ggml_cuda_should_use_mmvq_f32(src0, src1, dst, cc)) {
+            ggml_cuda_mul_mat_vec_q_f32(ctx, src0, src1, dst);
+            return false;
+        }
+        return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+    }
     // one column of Q8_0 against F32 activations, without quantizing src1 to q8_1
     if (!use_mmq_few && ggml_cuda_should_use_mmvq_f32(src0, src1, dst, cc)) {
         ggml_cuda_mul_mat_vec_q_f32(ctx, src0, src1, dst);

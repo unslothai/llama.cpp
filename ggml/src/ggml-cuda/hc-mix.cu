@@ -5,6 +5,8 @@
 #include "cp-async.cuh"
 #include "graph.cuh"
 #include "vecdotq.cuh"
+#include "hc-up-load.cuh"
+#include "mm.cuh"
 
 #include "ggml-cuda.h"
 
@@ -27,16 +29,16 @@ static constexpr int HCM_UB    = HCM_UKB*(int) sizeof(block_q8_0);
 static constexpr int HCM_DNW   = 4;
 static constexpr int HCM_DBPI  = 2*HCM_DNW*WARP_SIZE/8;
 static constexpr int HCM_NLO   = 256;
-static constexpr int HCM_UPKB  = HCM_NLO/QK8_1;
 static constexpr int HCM_EU    = HCM_NE/QK8_1;
 
-// the up weight (n_lo = 256 columns) may be Q8_0 or one 256-wide super-block per row (Q6_K, Q5_K, Q4_K, IQ4_XS: the UD quants)
+// the up weight (n_lo = 256 columns) may be Q8_0, one 256-wide super-block per row (Q6_K, Q5_K, Q4_K, IQ4_XS: the UD quants), F16 or BF16
 static constexpr __host__ __device__ int hcm_up_rb(const ggml_type t) {
     return t == GGML_TYPE_Q8_0   ? (HCM_NLO/QK8_0)*(int) sizeof(block_q8_0) :
            t == GGML_TYPE_Q6_K   ? (HCM_NLO/QK_K)*(int) sizeof(block_q6_K) :
            t == GGML_TYPE_Q5_K   ? (HCM_NLO/QK_K)*(int) sizeof(block_q5_K) :
            t == GGML_TYPE_Q4_K   ? (HCM_NLO/QK_K)*(int) sizeof(block_q4_K) :
-           t == GGML_TYPE_IQ4_XS ? (HCM_NLO/QK_K)*(int) sizeof(block_iq4_xs) : 0;
+           t == GGML_TYPE_IQ4_XS ? (HCM_NLO/QK_K)*(int) sizeof(block_iq4_xs) :
+           t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 ? HCM_NLO*2 : 0;
 }
 
 static constexpr __host__ __device__ int hcm_upb(const ggml_type t) {
@@ -50,6 +52,8 @@ static int hcm_up_index(const ggml_type t) {
         case GGML_TYPE_Q5_K:   return 2;
         case GGML_TYPE_Q4_K:   return 3;
         case GGML_TYPE_IQ4_XS: return 4;
+        case GGML_TYPE_F16:    return 5;
+        case GGML_TYPE_BF16:   return 6;
         default:               return -1;
     }
 }
@@ -66,7 +70,7 @@ static constexpr size_t hcm_align(size_t n) {
 }
 
 static constexpr size_t HCM_OFF_LOQ  = hcm_align(HCM_NKB*sizeof(block_q8_1));
-static constexpr size_t HCM_OFF_XOWN = HCM_OFF_LOQ  + hcm_align(HCM_UPKB*sizeof(block_q8_1));
+static constexpr size_t HCM_OFF_XOWN = HCM_OFF_LOQ  + hcm_align(HCM_NLO*sizeof(float)); // q8_1 blocks or floats
 static constexpr size_t HCM_OFF_GATE = HCM_OFF_XOWN + hcm_align(HCM_HC*QK8_1*sizeof(float));
 static constexpr size_t HCM_OFF_XP   = HCM_OFF_GATE + hcm_align(HCM_HC*QK8_1*sizeof(float));
 static constexpr size_t HCM_TOKB     = HCM_OFF_XP   + hcm_align(HCM_HC*QK8_1*sizeof(float));
@@ -96,7 +100,9 @@ static __device__ __forceinline__ float hcm_dot_q8_0(const block_q8_0 * bq, cons
 // super-block exactly as the batch-1 MMVQ threads do (iqs = vdr*lane, qi/vdr lanes), so each lane's partial is the same
 template <ggml_type TU>
 static __device__ __forceinline__ float hcm_dot_up(const char * wr, const block_q8_1 * loq, const int lane) {
-    if constexpr (TU == GGML_TYPE_Q8_0) {
+    if constexpr (TU == GGML_TYPE_F16 || TU == GGML_TYPE_BF16) {
+        return 0.0f; // these take hcm_dot_up_f32
+    } else if constexpr (TU == GGML_TYPE_Q8_0) {
         return hcm_dot_q8_0((const block_q8_0 *) wr + lane/4, loq + lane/4, 2*(lane % 4));
     } else {
         constexpr int qi  = ggml_cuda_type_traits<TU>::qi;
@@ -118,12 +124,38 @@ static __device__ __forceinline__ float hcm_dot_up(const char * wr, const block_
         }
     }
 }
+
+// the same row against F32 activations, each lane takes 2 x 4 columns
+template <ggml_type TU>
+static __device__ __forceinline__ float hcm_dot_up_f32(const char * wr, const float4 * lo, const int lane) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int    j = i*WARP_SIZE + lane;
+        const float4 v = lo[j];
+        if constexpr (TU == GGML_TYPE_F16 || TU == GGML_TYPE_BF16) {
+            sum += hc_mix2_dot4_float<TU>(((const uint2 *) wr)[j], v);
+        } else if constexpr (TU == GGML_TYPE_Q8_0) {
+            const block_q8_0 * b = (const block_q8_0 *) wr + j/8;
+            sum += __half2float(b->d)*hc_mix2_dot4(get_int_b2(b->qs, j % 8), v);
+        } else {
+            float d, m;
+            const int q = hc_mix2_up_load<TU>(wr, 4*j, d, m);
+            sum += d*hc_mix2_dot4(q, v);
+            if constexpr (TU == GGML_TYPE_Q4_K || TU == GGML_TYPE_Q5_K) {
+                sum += m*(v.x + v.y + v.z + v.w);
+            }
+        }
+    }
+    return sum;
+}
 #endif // defined(CP_ASYNC_AVAILABLE)
 
 template <int T, ggml_type TU>
 static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_hc_mix_args a) {
 #if defined(CP_ASYNC_AVAILABLE)
     namespace cg = cooperative_groups;
+    const bool up_f32 = TU == GGML_TYPE_F16 || TU == GGML_TYPE_BF16 || a.up_f32;
     extern __shared__ __align__(16) char hcm_smem[];
 
     const int g    = blockIdx.x;
@@ -339,6 +371,10 @@ static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_h
             float v = __ldcg(a.part + (int64_t) t*n_rows + r);
             v = a.lo_scale * v + a.lo_bias;
             v = v / (1.0f + expf(-v));
+            if (up_f32) {
+                ((float *) loq)[r] = v;
+                continue;
+            }
             const float amax = warp_reduce_max<QK8_1>(fabsf(v));
             float d;
             float sum;
@@ -361,7 +397,7 @@ static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_h
             for (int j = 0; j < HCM_HC*QK8_1/HCM_NW; ++j) {
                 const int rl = warp*(HCM_HC*QK8_1/HCM_NW) + j;
                 float tmp = 0.0f;
-                tmp += hcm_dot_up<TU>(s_up + rl*UPRB, loq, lane);
+                tmp += up_f32 ? hcm_dot_up_f32<TU>(s_up + rl*UPRB, (const float4 *) loq, lane) : hcm_dot_up<TU>(s_up + rl*UPRB, loq, lane);
                 v[j] = tmp;
             }
 #pragma unroll
@@ -420,6 +456,8 @@ static void * hcm_kernel_t(const int T, const ggml_type up_type) {
         case GGML_TYPE_Q5_K:   return hcm_kernel_t<GGML_TYPE_Q5_K>(T);
         case GGML_TYPE_Q4_K:   return hcm_kernel_t<GGML_TYPE_Q4_K>(T);
         case GGML_TYPE_IQ4_XS: return hcm_kernel_t<GGML_TYPE_IQ4_XS>(T);
+        case GGML_TYPE_F16:    return hcm_kernel_t<GGML_TYPE_F16>(T);
+        case GGML_TYPE_BF16:   return hcm_kernel_t<GGML_TYPE_BF16>(T);
         default:               return nullptr;
     }
 }
@@ -485,7 +523,7 @@ bool ggml_cuda_hc_mix_plan(const int device, const int64_t n_embd, const int64_t
     }
     // a cooperative launch needs one resident block per SM
     {
-        static int fits[GGML_CUDA_MAX_DEVICES][GGML_CUDA_HC_MIX_MAX_T + 1][5] = {};
+        static int fits[GGML_CUDA_MAX_DEVICES][GGML_CUDA_HC_MIX_MAX_T + 1][7] = {};
         int & f = fits[device][T][hcm_up_index(a.up_type)];
         if (f == 0) {
             void * kernel = hcm_kernel_t(T, a.up_type);
@@ -737,6 +775,7 @@ static int hcm_try_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_cuda_hc_mix_args a = {};
     a.up_type = w_up->type;
+    a.up_f32  = ggml_prec_get_src(up, 1) == GGML_PREC_F16 && ggml_cuda_src1_f16_enabled();
     if (!ggml_cuda_hc_mix_plan(cuda_ctx->device, n_embd, hc, n_lo, (int) hc, (int) nt, a)) {
         return 0;
     }
