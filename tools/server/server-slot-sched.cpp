@@ -150,6 +150,11 @@ void server_ckpt_forks::make_room(ckpt_list & checkpoints, int64_t n_new, int id
         drop_before(checkpoints, cur.n_tokens);
     };
 
+    // the last one of the prompt, before the answer
+    const auto is_prompt_end = [&](size_t i) {
+        return ckpts[i].n_tokens <= n_prompt_end && (i + 1 == ckpts.size() || ckpts[i + 1].n_tokens > n_prompt_end);
+    };
+
     // from the oldest one: one goes if its neighbours are close enough to each other without it, min_step tokens or a quarter of the way back to n_new.
     // (seen from the end, a checkpoint that leaves the last min_step tokens always had a newer one closer than min_step, and none of them stayed)
     int64_t prev = -1;
@@ -159,6 +164,7 @@ void server_ckpt_forks::make_room(ckpt_list & checkpoints, int64_t n_new, int id
         const int64_t next   = i + 1 < ckpts.size() ? ckpts[i + 1].n_tokens : n_new;
 
         const bool keep = prev < 0 || cur.id_task == id_task || cur.n_tokens == n_kept ||
+            (id_task < 0 && (cur.n_tokens == n_last_user || is_prompt_end(i))) ||
             n_back <= min_step || next - prev > (min_step > 0 ? std::max(min_step, n_back / 4) : 0);
 
         if (!keep) {
@@ -173,10 +179,10 @@ void server_ckpt_forks::make_room(ckpt_list & checkpoints, int64_t n_new, int id
 
     // full: the one goes that costs least to be without, the newest one stays (while the answer is written that is the one at n_new)
     while (!ckpts.empty() && (int64_t) ckpts.size() >= n_max) {
-        // checkpoints made while the answer is written must not push out these two: most prompts go back to one of them
+        // checkpoints made while the answer is written must not push out these two: most prompts go back to one of them. An idle chat (id_task < 0) gets no
+        // new one, so they are the two that it keeps when others need its room
         const auto is_last = [&](size_t i) {
-            const bool prompt_end = ckpts[i].n_tokens <= n_prompt_end && (i + 1 == ckpts.size() || ckpts[i + 1].n_tokens > n_prompt_end);
-            return (n_max > 2 && prompt_end) || (n_max > 3 && ckpts[i].n_tokens == n_last_user);
+            return (n_max > 2 && is_prompt_end(i)) || (n_max > (id_task < 0 ? 2 : 3) && ckpts[i].n_tokens == n_last_user);
         };
         // the tokens that a prompt that parts right behind it evaluates again without it, against how far back it is
         size_t i_drop = 0;

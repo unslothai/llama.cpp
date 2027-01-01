@@ -101,7 +101,7 @@ struct server_ckpt_forks {
     // before a checkpoint at n_new: the ones of the current task, of the last min_step tokens and the oldest one are kept, else as few as leave no gap wider
     // than min_step or, far back, a quarter of the way back to n_new. Then, until there is room for one more in n_max, the one goes that costs least to be
     // without. The newest one stays (in the answer: the one at n_new), with room for it also the last one of the prompt (n_max > 2) and the one at the last user
-    // message (n_max > 3)
+    // message (n_max > 3). id_task -1: an idle chat gives one up, then nothing is added and these two stay down to a list of 2
     void make_room(ckpt_list & checkpoints, int64_t n_new, int id_task, int64_t n_kept, int64_t min_step, int32_t n_max,
             const std::function<void(const before & cur, bool full)> & on_drop);
 

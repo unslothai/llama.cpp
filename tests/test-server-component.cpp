@@ -814,7 +814,7 @@ static void test_server_ckpt_spread(testing & t) {
         step = step && chat(20000, 1000, 0, 100).size() > 100;
     }
     // a long answer with a checkpoint every 1024 tokens: the last user message and the end of the prompt stay, but not at the cost of all older ones
-    bool last_user = true, prompt_end = true;
+    bool last_user = true, prompt_end = true, idle = true;
     int n_older = 0, n_chats = 0;
     for (int run = 0; run < 100; ++run) {
         const int32_t n_prompt = run % 2 ? 900 : 5000;
@@ -850,11 +850,18 @@ static void test_server_ckpt_spread(testing & t) {
                     n_older += std::any_of(ckpts.begin(), ckpts.end(), [&](const auto & c) { return c->n_tokens > 0 && c->n_tokens < forks.n_last_user; });
                 }
             }
+            // idle: others take its room one by one, the two of the last message are the ones that stay
+            for (size_t size = ckpts.size(); n_max > 3 && size > 2; ) {
+                forks.make_room(ckpts, n, -1, -1, 8192, (int32_t) size, [](const auto &, bool) {});
+                idle = idle && ckpts.size() < size && ckpts.size() >= 2 && has(forks.n_last_user) && has(forks.n_prompt_end - 4);
+                size = ckpts.size() < size ? ckpts.size() : 0;
+            }
         }
     }
     t.assert_true("full: with 4 an older one is left", n_older > n_chats * 9 / 10);
     t.assert_true("full: the one at the last user message stays", last_user);
     t.assert_true("full: the one at the end of the prompt stays", prompt_end);
+    t.assert_true("idle: the two of the last message stay", idle);
     t.assert_true("never more than the maximum", room);
     t.assert_true("one is near wherever a prompt parts", spread);
     t.assert_true("full: the last two stay", few_last);
