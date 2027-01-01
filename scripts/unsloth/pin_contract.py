@@ -62,6 +62,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import license_header  # noqa: E402
 from reconcile_op_count import (  # noqa: E402
     FAMILIES, HEADER, RPC_PARTS, SCAN_SUFFIXES, LayoutError, assert_re, blank_comments_and_strings, enum_count,
     rpc_version_matches,
@@ -548,7 +549,8 @@ def contains(sha: str, pinned: str, base: str, cwd: Path) -> bool:
 @functools.lru_cache(maxsize=1024)
 def changes(base: str, sha: str, path: str, cwd: Path) -> tuple[tuple[str, str, str], ...]:
     """(commit, text oid before, text oid after) for the ordinary (non-merge) commits of base..sha that change `path`."""
-    fields = git(["log", "--no-merges", "--format=%x01%H", "--raw", "--no-abbrev", "--no-renames", "-z",
+    # --full-history: the pin may be a merge of an older head with the same file, and git would follow that side only
+    fields = git(["log", "--full-history", "--no-merges", "--format=%x01%H", "--raw", "--no-abbrev", "--no-renames", "-z",
                   f"{base}..{sha}", "--", path], cwd).split("\0")
     out, commit = [], ""
     for i, f in enumerate(fields):
@@ -570,30 +572,59 @@ def removals(base: str, sha: str, path: str, line: str, cwd: Path) -> frozenset[
     return frozenset(c for c, old, new in changes(base, sha, path, cwd) if has(old) and not has(new))
 
 
+@functools.lru_cache(maxsize=None)
+def code_commit(sha: str, cwd: Path) -> str:
+    """The commit below `sha` if `sha` only adds license lines of ours to files, else `sha`: a later pin was made from the code.
+
+    A merge that has exactly the files of one of its parents adds nothing, so that parent counts."""
+    row = git(["rev-list", "--parents", "-n1", sha], cwd).split()
+    if len(row) > 2:
+        tree, *trees = git(["rev-parse", *(f"{c}^{{tree}}" for c in row)], cwd).split()
+        return code_commit(row[1 + trees.index(tree)], cwd) if tree in trees else sha
+    if len(row) != 2:
+        return sha
+    raw = git(["diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", row[1], sha], cwd).splitlines()
+    for ln in raw:
+        meta, path = ln.split("\t", 1)
+        old_mode, new_mode, old, new, status = meta[1:].split(" ")
+        if status != "M" or old_mode != new_mode:
+            return sha
+        try:
+            before, after = (license_header.code(path, text_of(o, cwd).encode()) for o in (old, new))
+        except ValueError:
+            return sha
+        if before != after:
+            return sha
+    return row[1] if raw else sha
+
+
 def replaced_by(pin: dict, path: str, line: str, later: list[dict], base: str, cwd: Path) -> str | None:
     """The later pin that removed `line` on purpose, if there is one.
 
     A pin may extend an earlier pin of the set and reword its lines. Three things
     must hold, or the line counts as lost by the merge:
-      * the later pin CONTAINS the exact commit pinned here (not an older head),
+      * the later pin CONTAINS the exact commit pinned here (not an older head; a last commit that only adds
+        license lines, or a merge with the files of one parent, does not count),
       * its own tree, before any merge of the set, no longer has the line,
       * an ordinary commit on top of that pinned commit removed the line. A removal by
         a merge commit does not count (that is how a bad resolution looks), nor one on a
         side branch that never held this pin.
     """
+    sha = code_commit(pin["sha"], cwd) if later else ""
     for other in later:
-        if (contains(other["sha"], pin["sha"], base, cwd)
+        if (contains(other["sha"], sha, base, cwd)
                 and line not in text_at(other["sha"], path, cwd)
-                and any(contains(c, pin["sha"], base, cwd) for c in removals(base, other["sha"], path, line, cwd))):
+                and any(contains(c, sha, base, cwd) for c in removals(base, other["sha"], path, line, cwd))):
             return f"{other['src']}#{other['num']}"
     return None
 
 
 def removed_file_by(pin: dict, path: str, later: list[dict], base: str, cwd: Path) -> str | None:
+    sha = code_commit(pin["sha"], cwd) if later else ""
     for other in later:
-        if (contains(other["sha"], pin["sha"], base, cwd)
+        if (contains(other["sha"], sha, base, cwd)
                 and blob(other["sha"], path, cwd) is None
-                and any(old and not new and contains(c, pin["sha"], base, cwd)
+                and any(old and not new and contains(c, sha, base, cwd)
                         for c, old, new in changes(base, other["sha"], path, cwd))):
             return f"{other['src']}#{other['num']}"
     return None

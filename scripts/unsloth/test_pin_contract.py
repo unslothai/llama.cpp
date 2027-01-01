@@ -13,6 +13,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import license_header  # noqa: E402
+
 SCRIPT = Path(__file__).resolve().parent / "pin_contract.py"
 FAILS = []
 
@@ -466,7 +469,7 @@ check("a PATCH bump only under #if 0 fails the pin", rc == 1 and "RPC_PROTO_PATC
 OLD, NEW = "void build_inkling_with_banded_bias() { do_the_banded_thing(); }", "void build_inkling_with_banded_bias() { do_the_banded_thing(2); }"
 
 
-def two_pins(first_sha=None, by_merge=False, keep=False, side_removes=False):
+def two_pins(first_sha=None, by_merge=False, keep=False, side_removes=False, old_head=False):
     """make_repo() plus pin 2 on top of pin 1; pin 2 rewords pin 1's line in a commit, or only in a merge."""
     d, ps, sha = make_repo()
     f = d / "src" / "inkling.cpp"
@@ -474,6 +477,20 @@ def two_pins(first_sha=None, by_merge=False, keep=False, side_removes=False):
     if first_sha == "newer":            # pin 2 holds an older head of pin 1 than the one in the set
         git(d, "checkout", "-q", "pin"); (d / "src" / "more.cpp").write_text("void more_of_inkling() {}\n")
         git(d, "add", "-A"); git(d, "commit", "-qm", "more"); sha = git(d, "rev-parse", "HEAD").stdout.strip()
+        git(d, "checkout", "-q", "pin2")
+    if first_sha in ("header", "header and code", "header, merge", "header, merge with code"):   # pin 1 got a last commit with our license header after pin 2 was made
+        git(d, "checkout", "-q", "pin"); a = d / "src" / "llama-arch.h"
+        t = license_header.put(a.read_bytes(), [(1, 2, "".join(f"// {x}\n" for x in license_header.MARK).encode(), f"// {license_header.END}\n".encode())])
+        a.write_bytes(license_header.add("a.h", t).replace(b"UNKNOWN", b"UNKNOWN /* */" if first_sha == "header and code" else b"UNKNOWN"))
+        git(d, "commit", "-qam", "header"); sha = git(d, "rev-parse", "HEAD").stdout.strip()
+        if "merge" in first_sha:           # the branch of pin 1 stands on the base; its pin is a merge of that head and the header commit
+            git(d, "checkout", "-qb", "head1", "b1"); (d / "src" / "head1.cpp").write_text("void head_one_function() {}\n")
+            git(d, "add", "-A"); git(d, "commit", "-qm", "head 1"); git(d, "merge", "-q", "--no-ff", "--no-commit", "pin")
+            git(d, "rm", "-qf", "src/head1.cpp")
+            if first_sha.endswith("code"):
+                a.write_bytes(a.read_bytes().replace(b"UNKNOWN", b"UNKNOWN /* */"))
+            git(d, "add", "-A"); git(d, "commit", "-qm", "merge"); sha = git(d, "rev-parse", "HEAD").stdout.strip()
+            git(d, "branch", "-qf", "pin", sha)
         git(d, "checkout", "-q", "pin2")
     if by_merge:
         git(d, "checkout", "-qb", "side", "b1" if side_removes else "pin2"); (d / "src" / "side.cpp").write_text("void side_of_pin_two() {}\n")
@@ -486,6 +503,9 @@ def two_pins(first_sha=None, by_merge=False, keep=False, side_removes=False):
         git(d, "add", "-A"); git(d, "commit", "-qm", "merge side")
     else:
         f.write_text((OLD if keep else NEW) + "\nvoid pin_two_function() {}\n"); git(d, "add", "-A"); git(d, "commit", "-qm", "pin 2")
+    if old_head:                       # the open branch of pin 2 never held pin 1 and has the same file already; the pin is a merge of both
+        text = f.read_text(); git(d, "checkout", "-qb", "old2", "b1"); f.write_text(text); git(d, "add", "-A"); git(d, "commit", "-qm", "old head of pin 2")
+        git(d, "merge", "-q", "--no-ff", "--no-commit", "pin2"); git(d, "checkout", "-q", "pin2", "--", "."); git(d, "commit", "-qm", "merge"); git(d, "branch", "-qf", "pin2", "HEAD")
     sha2 = git(d, "rev-parse", "HEAD").stdout.strip()
     git(d, "checkout", "-q", "main"); git(d, "merge", "-q", "--no-edit", "pin"); git(d, "merge", "-q", "--no-ff", "--no-edit", "pin2")
     f.write_text(f.read_text().replace(OLD, NEW))
@@ -524,6 +544,21 @@ check("a removal on a side branch that never held the earlier pin does not count
 d, ps = two_pins(first_sha="newer")
 rc, rep, err = run(d, ps, *declare(1))
 check("a later pin with an older head of this one explains nothing", rc == 1 and "FAIL unslothai#1" in err, err)
+d, ps = two_pins(first_sha="header")
+rc, rep, err = run(d, ps, *declare(1))
+check("a last commit with a header and marks only does not make the pinned head newer", rc == 0 and rep["pins"][0]["replaced"][0][1] == "unslothai#2", err)
+d, ps = two_pins(first_sha="header and code")
+rc, rep, err = run(d, ps, *declare(1))
+check("a header commit that also changes code does", rc == 1 and "FAIL unslothai#1" in err, err)
+d, ps = two_pins(first_sha="header, merge")
+rc, rep, err = run(d, ps, *declare(1))
+check("nor does a merge of another head with that commit, if it has the files of that commit", rc == 0 and rep["pins"][0]["replaced"][0][1] == "unslothai#2", err)
+d, ps = two_pins(first_sha="header, merge with code")
+rc, rep, err = run(d, ps, *declare(1))
+check("a merge with a change of its own does", rc == 1 and "FAIL unslothai#1" in err, err)
+d, ps = two_pins(old_head=True)
+rc, rep, err = run(d, ps, *declare(1))
+check("a later pin that is a merge with its older head, which has the same file, still explains the line", rc == 0 and rep["pins"][0]["replaced"][0][1] == "unslothai#2", err)
 d, ps = two_pins()
 rc, rep, err = run(d, ps, *declare(1, old="unslothai#9"))
 check("a pair with a pin outside the set does not cover for one inside it", rc == 1 and "does not say so" in err and "#9" not in err, err)

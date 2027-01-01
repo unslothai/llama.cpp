@@ -40,6 +40,9 @@ on:
       - scripts/unsloth/check_build_number.py
       - scripts/unsloth/check_license_headers.py
       - scripts/unsloth/license-headers.json
+      - scripts/unsloth/license_header.py
+      - scripts/unsloth/license_merge.sh
+      - scripts/unsloth/license.gitattributes
       - scripts/unsloth/ship_licenses.py
       - scripts/unsloth/add_license_files.py
       - scripts/unsloth/check_fork_delta.py
@@ -93,6 +96,9 @@ on:
       - scripts/unsloth/check_build_number.py
       - scripts/unsloth/check_license_headers.py
       - scripts/unsloth/license-headers.json
+      - scripts/unsloth/license_header.py
+      - scripts/unsloth/license_merge.sh
+      - scripts/unsloth/license.gitattributes
       - scripts/unsloth/ship_licenses.py
       - scripts/unsloth/add_license_files.py
       - scripts/unsloth/check_fork_delta.py

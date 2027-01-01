@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# The files that can have the marks of license_header.py: additive_merge.merge_args() sends them through license_merge.sh.
+*.c merge=license
+*.cc merge=license
+*.cpp merge=license
+*.h merge=license
+*.hpp merge=license
+*.cu merge=license
+*.cuh merge=license
+*.m merge=license
+*.mm merge=license
+*.metal merge=license
+*.comp merge=license
+*.glsl merge=license
+*.cl merge=license
+*.py merge=license
+*.cmake merge=license
+*.sh merge=license
+CMakeLists.txt merge=license

@@ -284,7 +284,7 @@ check("two entries for the same text are an error", "entries 1 and 2 answer the 
 check("no file, no answers", am.load_recorded(Path("/nonexistent/r.json")) == {} and am.stale("", Path("/nonexistent/r.json")) == [])
 check("the shipped file is valid", all(am.load_recorded().values()))
 
-own = Path(tempfile.mkdtemp(prefix="amo_")); (own / "additive_merge.py").write_text(SCRIPT.read_text())
+own = Path(tempfile.mkdtemp(prefix="amo_")); [(own / n).write_text((SCRIPT.parent / n).read_text()) for n in ("additive_merge.py", "license_header.py")]
 b, o, t = f"x\n{OLD}y\n", f"x\n{UP}y\n", f"x\n{OLD}{END}y\n"
 def whole(second=None):
     repo, f = make_conflict(b, o, t)
@@ -302,6 +302,97 @@ r = subprocess.run([sys.executable, str(own / "additive_merge.py"), "--stale", s
 check("an unused entry is a warning, not a failure", r.returncode == 0 and r.stdout.count("::warning::") == 1 and "entry 2" in r.stdout and "other.c" in r.stdout, r.stdout)
 repo, f, r = whole(second=True)
 check("half known across files: nothing is written, nothing is reported as used", r.returncode == 1 and "<<<<<<<" in f.read_text() and "used for" not in r.stdout, r.stdout + r.stderr)
+
+# --- our license header is no content (license_header.py) ------------------
+H = am.license_header.header("f.c").decode()
+INC, CODE = "#include <a>\n", "".join(f"int v{i};\n" for i in range(9))
+def head(base, ours, theirs):
+    repo, f = make_conflict(base, ours, theirs)
+    conflict = "<<<<<<<" in f.read_text()
+    rc, rep = run(repo)
+    return conflict, rc, f.read_text(), str(rep)
+PLAIN = INC + CODE
+c, rc, txt, rep = head(PLAIN, H + INC + CODE, "#include <b>\n" + PLAIN)
+check("a header against a new first include", c and rc == 0 and txt == H + "#include <b>\n" + PLAIN, txt + rep)
+c, rc, txt, rep = head(PLAIN, H + INC.replace("a", "o") + CODE, H + PLAIN.replace("v8", "w8"))
+check("the header on both sides, one with another first include", rc == 0 or not c, rep)
+c, rc, txt, rep = head(PLAIN, H + PLAIN, PLAIN.replace("<a>", "<b>"))
+check("a header against a changed first line", c and rc == 0 and txt == H + PLAIN.replace("<a>", "<b>"), txt + rep)
+c, rc, txt, rep = head(CODE, H + "#include <o>\n" + CODE, H + "#include <t>\n" + CODE)
+check("the header on both sides and different first includes: both kept, one header",
+      c and rc == 0 and txt == H + "#include <t>\n#include <o>\n" + CODE, txt + rep)
+c, rc, txt, rep = head(PLAIN, H + PLAIN, H.replace("2026", "2027") + PLAIN)
+check("two different header texts: refused", c and rc == 1 and "<<<<<<<" in txt and "two different license headers" in rep, txt + rep)
+c, rc, txt, rep = head(PLAIN, H.splitlines(True)[0] + PLAIN, H + "int n;\n" + PLAIN)
+check("half a header is not the header: refused", c and rc == 1 and "<<<<<<<" in txt, txt + rep)
+c, rc, txt, rep = head(PLAIN, H + INC.replace("a", "o") + CODE, H + INC.replace("a", "t") + CODE)
+check("a real conflict beside the header: refused", c and rc == 1 and "<<<<<<<" in txt and "not empty" in rep, txt + rep)
+c, rc, txt, rep = head(PLAIN, H + PLAIN.replace("v5", "o5"), "#include <b>\n" + PLAIN.replace("v5", "t5"))
+check("a header conflict and a real one in the same file: refused, nothing written", c and rc == 1 and "<<<<<<<" in txt, txt + rep)
+c, rc, txt, rep = head(PLAIN, H + "int o5;\n" + PLAIN, "// Copyright (c) 2025 Somebody\n" + PLAIN)
+check("a notice of somebody else stays", c and rc == 0 and txt.startswith(H) and "Copyright (c) 2025 Somebody\n" in txt and "int o5;" in txt, txt + rep)
+
+lh = am.license_header
+for path, first in (("a.comp", "#version 450\n"), ("a.py", "#!/usr/bin/env python3\n"), ("CMakeLists.txt", ""), ("x/a.metal", "")):
+    text = (first + "code\n").encode(); new = lh.add(path, text)
+    check(f"the header of {path} goes in and out", new.startswith(first.encode()) and new.count(b"\n") == text.count(b"\n") + 2 and lh.has(path, new)
+          and lh.add(path, new) == new and lh.strip(path, new) == text, new)
+check("no header for templates, tables, documents, vendor/",
+      not any(lh.header(p) for p in ("a.jinja", "a.json", "README.md", "docs/ops/CUDA.csv", "a.npy", "vendor/x/y.h")))
+
+# --- the marks around our blocks are no content either --------------------
+BLK = [f"int o{i};\n" for i in range(4)]
+beg, fin = "".join(f"// {t}\n" for t in lh.MARK), f"// {lh.END}\n"
+A0, Z0, NEW, MKD = "int a;\nint b;\n", "int y;\nint z;\n", "".join(BLK), beg + "".join(BLK) + fin
+FULL = A0 + NEW + Z0                               # the pin; its last commit only adds the marks, a later pin was made before that
+def both(name, base, ours, theirs, want, refused=False, conflicts=True):
+    c, rc, txt, rep = head(base, ours, theirs)
+    good = rc == 1 and "<<<<<<<" in txt and want in rep if refused else txt == want and (rc == 0 or not c)
+    check(name, good and c == conflicts, txt + rep)
+both("a marked block, a line of another pin right after it", A0 + Z0, H + A0 + MKD + Z0, A0 + "int n;\n" + Z0, H + A0 + "int n;\n" + MKD + Z0)
+both("a later pin adds a line inside the block: one pair of marks", FULL, H + A0 + MKD + Z0, FULL.replace("int o1;\n", "int o1;\nint n;\n"),
+     H + A0 + MKD.replace("int o1;\n", "int o1;\nint n;\n") + Z0, conflicts=False)
+both("a later pin changes the first line of the block", FULL, H + A0 + MKD + Z0, FULL.replace("int o0;", "long o0;"), H + A0 + MKD.replace("int o0;", "long o0;") + Z0)
+both("a later pin changes the last line of the block", FULL, H + A0 + MKD + Z0, FULL.replace("int o3;", "long o3;"), H + A0 + MKD.replace("int o3;", "long o3;") + Z0)
+both("a later pin adds a line right after the block", FULL, H + A0 + MKD + Z0, FULL.replace("int o3;\n", "int o3;\nint n;\n"), H + A0 + MKD + "int n;\n" + Z0)
+both("a later pin takes the whole block away: its marks go, too", FULL, H + A0 + MKD + Z0, A0 + Z0, H + A0 + Z0)
+both("two marked blocks at one place: both kept, two pairs", A0 + Z0, H + A0 + MKD + Z0, H + A0 + MKD.replace("int o", "int t") + Z0,
+     H + A0 + MKD.replace("int o", "int t") + MKD + Z0)
+both("the marks on both sides: one pair", FULL, H + A0 + MKD + Z0, H + A0 + MKD + Z0.replace("y", "n"), H + A0 + MKD + Z0.replace("y", "n"))
+both("a mark without an end: refused", FULL, H + A0 + MKD + Z0, A0.replace("b", "n") + beg + NEW + Z0, "a mark has no end", refused=True)
+both("a real conflict in a marked block: refused", FULL, H + A0 + MKD.replace("int o1", "long o1") + Z0, H + A0 + MKD.replace("int o1", "char o1") + Z0,
+     "not empty", refused=True)
+def by_git(base, ours, theirs, name="f.c", size=()):
+    """A merge as merge_pins.py runs it: (git's return code, text)."""
+    d = Path(tempfile.mkdtemp(prefix="amd_")); f = d / name
+    git(d, "init", "-q", "-b", "main"); git(d, "config", "user.email", "t@t"); git(d, "config", "user.name", "t")
+    f.write_text(base); git(d, "add", "-A"); git(d, "commit", "-qm", "base")
+    git(d, "checkout", "-qb", "side"); f.write_text(theirs); git(d, "commit", "-qam", "theirs")
+    git(d, "checkout", "-q", "main"); f.write_text(ours); git(d, "commit", "-qam", "ours")
+    r = subprocess.run(["git", *am.merge_args(), "merge", "-q", "-m", "m", "side"], cwd=d, capture_output=True, text=True)
+    return r.returncode, f.read_text(), r.stderr
+rc, txt, err = by_git(FULL, H + A0 + MKD + Z0, FULL.replace("int o3;\n", "int o3;\nint n;\n"))
+check("the merge driver: a line right after a marked block is no conflict", rc == 0 and txt == H + A0 + MKD + "int n;\n" + Z0, txt + err)
+rc, txt, err = by_git(A0 + Z0, H + A0 + MKD + Z0, A0 + NEW + Z0)
+check("the merge driver: the same block on the other side without marks is there once", rc == 0 and txt == H + A0 + MKD + Z0, txt + err)
+rc, txt, err = by_git(FULL, H + A0 + MKD.replace("int o1", "long o1") + Z0, FULL.replace("int o1", "char o1"))
+check("the merge driver: a real conflict stays one", rc == 1 and "<<<<<<< HEAD\n" in txt and "||||||| " in txt and ">>>>>>> side\n" in txt, txt + err)
+rc, txt, err = by_git(FULL, FULL.replace("int o1", "long o1"), FULL.replace("int y", "char y"), name="CMakeLists.txt")
+check("a file without marks merges as git does", rc == 0 and txt == FULL.replace("int o1", "long o1").replace("int y", "char y"), txt + err)
+attr = set((SCRIPT.parent / "license.gitattributes").read_text().splitlines()[2:])
+check("license.gitattributes names every kind of file that can have marks",
+      attr == {f"*{e} merge=license" for e in lh.SLASH + lh.HASH} | {"CMakeLists.txt merge=license"}, attr)
+
+for path, text in (("a.cpp", f"  int x;\n{A0}"), ("a.py", "def f():\n    pass\n"), ("CMakeLists.txt", "set(X 1)\nset(Y 1)"), ("a.c", "int a;\r\nint b;\r\n")):
+    c = lh.comment(path); t = text.encode(); m = "".join(f"  {c} {x}\n" for x in lh.MARK).encode(); new = lh.put(t, [(0, 1, m, f"  {c} {lh.END}\n".encode())])
+    check(f"the marks of {path} go in and out", new.count(b"\n") == t.count(b"\n") + 5 and lh.marks(path, new) == (t, [(0, 1, m, f"  {c} {lh.END}\n".encode())])
+          and lh.code(path, lh.add(path, new)) == t, new)
+for name, bad in (("nested", beg + beg + NEW + fin + fin), ("an end alone", NEW + fin), ("no end", beg + NEW)):
+    try:
+        lh.marks("a.c", bad.encode()); check(f"{name}: an error", False)
+    except ValueError:
+        check(f"{name}: an error", True)
+check("another text of a mark is content", lh.marks("a.c", MKD.replace("2026", "2027").replace(fin, "").encode())[1] == [])
 
 print()
 print(f"{len(FAILS)} failure(s)" + (": " + ", ".join(FAILS) if FAILS else ""))
