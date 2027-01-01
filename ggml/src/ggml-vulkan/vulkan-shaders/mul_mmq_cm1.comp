@@ -1,4 +1,6 @@
 #version 450
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
@@ -102,10 +104,17 @@ layout (constant_id = 12) const bool USE_MAGIC_BIAS = true;
 #define VK_ARCH_AMD_RDNA4 5u
 #define VK_ARCH_INTEL_XE2 7u
 
+// Variants, never used on Xe2:
+//   K_STEP2      2 k blocks per round, lets a large tile fit 32 KiB of shared memory
+//   A_PAIR_LOAD  Q4_K, Q5_K: one load for both nibbles of a word, the scales of a superblock are decoded once
+#if defined(K_STEP2) || defined(A_PAIR_LOAD)
+const bool XE2 = false;
+#else
 const bool XE2 = DEVICE_ARCH == VK_ARCH_INTEL_XE2;
+#endif
 
 #define BK 32
-#ifdef MUL_MAT_ID
+#if defined(MUL_MAT_ID) || defined(K_STEP2)
 const uint BK_STEP = 2;
 #else
 const uint BK_STEP = XE2 ? 2 : 4;
@@ -130,7 +139,11 @@ shared uint32_t buf_a_qs[BM * QSIZE];
 // Xe2 decodes the scales of all blocks of a superblock at once
 const uint SUPERBLOCK_STEP = 8;
 shared float buf_a_ds[XE2 ? BM * SUPERBLOCK_STEP : 1];
+#ifdef A_PAIR_LOAD
+shared vec2 buf_a_dm[BM * SUPERBLOCK_STEP];   // .x = d, .y = m
+#else
 shared vec2 buf_a_dm[XE2 ? 1 : BM * BK_STEP];   // .x = d, .y = m
+#endif
 #else
 shared vec2 buf_a_dm[BM * BK_STEP];   // .x = d, .y = m
 #endif
@@ -317,7 +330,11 @@ void main() {
     block_b_prefetch pre_b[B_LOADS * BK_STEP];
     f16vec2 pre_b_ds[B_LOADS * 2];
 #ifdef A_HEADER
+#ifdef A_PAIR_LOAD
+    block_a_pair pre_a_pair[A_LOADS * (BK_STEP / 2)];
+#else
     block_a_pair pre_a_pair[A_LOADS];
+#endif
     uvec4 pre_a_header[A_LOADS];
 #endif
 
@@ -438,7 +455,9 @@ void main() {
 #endif
                 [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
                     const uint row = a_row0 + r * TM + cm_elem_row(e);
-#if defined(A_HEADER)
+#if defined(A_PAIR_LOAD)
+                    const vec2 dm = buf_a_dm[((block / BK) % SUPERBLOCK_STEP + ks) * BM + row];
+#elif defined(A_HEADER)
                     const vec2 dm = XE2 ? vec2(buf_a_ds[((block / BK) % SUPERBLOCK_STEP + ks) * BM + row], 0.0) : buf_a_dm[ks * BM + row];
 #elif defined(HAS_MIN)
                     const vec2 dm = buf_a_dm[ks * BM + row];
