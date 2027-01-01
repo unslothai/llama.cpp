@@ -2032,6 +2032,14 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
         }
     }
 
+    // the gate projections of the hyper-connections read activations that lose too much when a backend rounds them to 8 bits
+    if (arch == LLM_ARCH_QWEN4EXP) {
+        for (const auto & layer : layers) {
+            prec_policy.set_src1(layer.hc_attn_up, GGML_PREC_F16);
+            prec_policy.set_src1(layer.hc_ffn_up,  GGML_PREC_F16);
+        }
+    }
+
     // per-tensor activation precision policy
     prec_policy.load(ml, *this);
 }
