@@ -523,6 +523,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
     k = ggml_reshape_3d(ctx0, k, dim, 1, n_tokens);
     ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k, attn->get_k_idxs(), il));
 
+    // the selected indices count from the first cell of the K/V views, see llama_kv_cache::get_kv_range
+    GGML_ASSERT(cache->get_kv_lo() == attn->mctx->get_kv_lo() && cache->get_n_kv() == attn->mctx->get_n_kv());
+
     if (cache->get_n_kv() <= hparams.indexer_top_k) {
         return nullptr;
     }
