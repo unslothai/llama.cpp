@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node = nullptr, ggml_tensor * silu_dst = nullptr);
@@ -21,6 +23,9 @@ struct ggml_cuda_ssm_conv_state {
     int64_t         store_sj;
     int64_t         store_ss;
     int64_t         n_dst;
+    // x as up to three parts of its channels that were not put together: [part_n[k], n_t*n_seqs] each. part[0] null: x
+    const T *       part[3];
+    int64_t         part_n[3];
 };
 
 template <typename T>

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common-context.cuh"
@@ -52,3 +54,7 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
 
 // move MUL_MATs on one src1 together for MMVQ groups, return whether groups exist (called from graph_optimize)
 bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph);
+
+// GGML_CUDA_SOFTCAP_RELU_SQR=1 (default off): SCALE + TANH + SCALE + RELU + SQR in one kernel, which also packs the result for the product that reads it
+bool ggml_cuda_softcap_relu_sqr_enabled();
+bool ggml_cuda_match_softcap_relu_sqr(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i);

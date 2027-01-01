@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common.cuh"
@@ -412,6 +414,20 @@ struct ggml_backend_cuda_context {
     ggml_cuda_src1_cache src1_cache;
     ggml_cuda_q8_1_once  q8_1_once;
 
+    int64_t n_miss_passes = 0; // GGML_CUDA_MOE_MISS_STREAM=1: second expert passes on their own stream, counted as below
+
+    // GGML_CUDA_SOFTCAP_RELU_SQR=1: chains in one kernel, of them those that packed their result, and chains that took the separate kernels
+    // (counted where the nodes are queued: a captured graph that is replayed counts once)
+    struct { int64_t joined = 0; int64_t packed = 0; int64_t separate = 0; } softcap_relu_sqr;
+
+    // GGML_CUDA_HC_STREAMS=1 or 2 (hc-streams.cuh), counted the same way
+    struct { int64_t joined = 0; int64_t reads = 0; int64_t separate = 0; int64_t reads_separate = 0; int64_t sums = 0; int64_t norms = 0; } hc_streams;
+
+    // GGML_CUDA_GDP_INPUTS=1, GGML_CUDA_GDP_OUTPUT=1 and GGML_CUDA_GDP_CONCAT=1 (gdp-step.cuh), counted the same way
+    struct { int64_t inputs = 0; int64_t inputs_separate = 0; int64_t output = 0; int64_t output_packed = 0; int64_t output_separate = 0; int64_t concats = 0; } gdp;
+
+    bool region_active = false; // the node being queued stands in a region of several streams
+
     ggml_cuda_experts_at experts_at;
     int                  mm_id_join   = 0; // "ggml_backend_mm_id_join": up to so many MUL_MAT_ID with the same experts, one after the other, run as one
     int64_t              mm_id_joined = 0; // the launches that did
@@ -493,11 +509,26 @@ static inline void * ggml_cuda_src1_cache_put(ggml_backend_cuda_context & ctx, c
     return c.ptr;
 }
 
+// The q8_1 (layout 0) copy of src1 if its producer or an earlier reader left it in the cache, for a reader that does not fill the cache itself
+static inline const void * ggml_cuda_src1_cache_peek(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    const ggml_cuda_src1_cache & c = ctx.src1_cache;
+    const bool hit = c.src1 == src1 && c.ptr != nullptr && c.data == src1->data && c.layout == 0 && c.pool == &ctx.pool() &&
+        memcmp(c.ne, src1->ne, sizeof(c.ne)) == 0 && memcmp(c.nb, src1->nb, sizeof(c.nb)) == 0;
+    return hit ? c.ptr : nullptr;
+}
+
 // GGML_CUDA_Q8_1_ONCE: the place for the q8_1 rows of out, whose kernel is about to be launched (nullptr: do not write them), and the rows
 // that the producer of src1 wrote (nullptr: none), see mmvq.cu
 bool         ggml_cuda_q8_1_once_enabled();
+// GGML_CUDA_JOIN_PROMPTS=1 (default off): GGML_CUDA_HC_STREAMS, GGML_CUDA_GDP_INPUTS and GGML_CUDA_GDP_OUTPUT also act in prompt batches, which need a
+// larger compute buffer then
+static inline bool ggml_cuda_join_prompts_enabled() {
+    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_JOIN_PROMPTS"); return env != nullptr && atoi(env) != 0; }();
+    return enabled;
+}
 void       * ggml_cuda_q8_1_once_put(ggml_backend_cuda_context & ctx, const ggml_tensor * out);
 const void * ggml_cuda_q8_1_once_get(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1);
 
-// The src1 whose q8_1 copy node i of cgraph writes into the src1 cache when it is a unary op read by a mat-vec, see mmvq.cu
-const ggml_tensor * ggml_cuda_q8_1_producer_reader(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i);
+// The src1 whose q8_1 copy node i of cgraph writes into the src1 cache when it is a unary op (or starts a chain
+// of GGML_CUDA_SOFTCAP_RELU_SQR) read by a mat-vec, see mmvq.cu
+const ggml_tensor * ggml_cuda_q8_1_producer_reader(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i);

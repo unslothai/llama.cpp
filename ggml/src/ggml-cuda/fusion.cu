@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "mmvq-wide.h"
 #include "u4.cuh"
 #include "common-arch.cuh"
@@ -17,8 +19,10 @@
 #include "hc-upmix.h"
 #include "hc-upmix-pipe.cuh"
 #include "gate-mul-add.cuh"
+#include "gdp-step.cuh"
 #include "gated_delta_net.cuh"
 #include "hc-mix.cuh"
+#include "hc-streams.cuh"
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmid.cuh"
@@ -1890,7 +1894,8 @@ static bool ggml_cuda_is_cast(const ggml_tensor * t) {
 
 // conv history of a recurrent layer (build_conv_state_replay):
 // GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
-static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+// parts (or null): the three tensors that x is the concat of. x itself was not computed then
+static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, const ggml_tensor * const * parts = nullptr) {
     static constexpr ggml_op ops[] = {
         GGML_OP_GET_ROWS, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_CPY,
         GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY,
@@ -1963,13 +1968,17 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
     if (hist->data != store->data || hist->nb[1] != store->nb[1] || hist->nb[2] != store->nb[2]) {
         return 0;
     }
-    for (const ggml_tensor * src : { hist, cols, x, w }) {
+    for (const ggml_tensor * src : { hist, cols, parts ? parts[0] : x, parts ? parts[1] : x, parts ? parts[2] : x, w }) {
         if (ggml_cuda_tensors_overlap(silu, src) || (src != hist && ggml_cuda_tensors_overlap(store, src))) {
             return 0;
         }
     }
 
     ggml_cuda_ssm_conv_state<float> args = {};
+    for (int k = 0; parts && k < 3; ++k) {
+        args.part[k]   = (const float *) parts[k]->data;
+        args.part_n[k] = parts[k]->ne[0];
+    }
     args.state    = (const float *) hist->data;
     args.state_sc = 1;
     args.state_sj = hist->nb[1]/sizeof(float);
@@ -1987,6 +1996,19 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
 
     ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
     return n - 1;
+}
+
+// GGML_CUDA_GDP_CONCAT=1: x is CONCAT(CONCAT(a, b), c), and the kernel reads a, b and c where they are
+static int ggml_cuda_try_fuse_ssm_conv_parts(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_cuda_gdp_concat m;
+    int idx[4];
+    if (!ggml_cuda_gdp_match_concat(cuda_ctx, cgraph, i, m, idx)) {
+        return 0;
+    }
+    const ggml_tensor * parts[3] = { m.first->src[0], m.first->src[1], m.second->src[1] };
+    const int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, idx[3], parts);
+    cuda_ctx->gdp.concats += n > 0;
+    return n > 0 ? idx[3] + n - i : 0;
 }
 
 // conv state of a recurrent layer without rollback (build_conv_state):
@@ -3864,6 +3886,57 @@ static int ggml_cuda_try_join_mul_mat_id(ggml_backend_cuda_context & cuda_ctx, g
     return last[n - 1] - i;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+bool ggml_cuda_softcap_relu_sqr_enabled() {
+    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_SOFTCAP_RELU_SQR"); return env != nullptr && atoi(env) != 0; }();
+    return enabled;
+}
+
+static bool ggml_cuda_is_softcap_relu_sqr(const ggml_cgraph * cgraph, const int i) {
+    static constexpr ggml_op ops[5] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
+    if (i + 5 > cgraph->n_nodes) {
+        return false;
+    }
+    for (int k = 0; k < 5; ++k) {
+        if (cgraph->nodes[i + k]->op != ops[k] || (k > 0 && cgraph->nodes[i + k]->src[0] != cgraph->nodes[i + k - 1])) {
+            return false;
+        }
+    }
+    return ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_TANH && ggml_get_unary_op(cgraph->nodes[i + 3]) == GGML_UNARY_OP_RELU;
+}
+
+// the capped squared ReLU of NemoChonk (feed-forward and experts), nodes [i, i + 5): only the last one is used outside
+bool ggml_cuda_match_softcap_relu_sqr(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
+    if (!ggml_cuda_softcap_relu_sqr_enabled() || !ggml_cuda_is_softcap_relu_sqr(cgraph, i)) {
+        return false;
+    }
+    const ggml_tensor * scale = cgraph->nodes[i];
+    const ggml_tensor * cap   = cgraph->nodes[i + 2];
+    const ggml_tensor * dst   = cgraph->nodes[i + 4];
+    const ggml_tensor * src   = scale->src[0];
+    if (src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) || !ggml_are_same_shape(src, dst) ||
+            ggml_get_op_params_f32(scale, 1) != 0.0f || ggml_get_op_params_f32(cap, 1) != 0.0f) {
+        return false;
+    }
+    for (int k = 0; k < 5; ++k) {
+        // a stream forks at a node of the range, or only a part of the range is computed
+        if ((k > 0 && cuda_ctx->stream_context().fork_at(cgraph->nodes[i + k]) != nullptr) || (cgraph->nodes[i + k]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return false;
+        }
+    }
+    // in place or apart: the kernel writes value i after it has read value i only
+    const char * s = (const char *) src->data;
+    const char * d = (const char *) dst->data;
+    if (s != d && s < d + ggml_nbytes(dst) && d < s + ggml_nbytes(src)) {
+        return false;
+    }
+    return ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }, { i + 4 });
+}
+// SPDX-SnippetEnd
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q4_U) { // no other fusion reads this layout
         return ggml_cuda_u4_try_fuse(*cuda_ctx, cgraph, i);
@@ -3894,6 +3967,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_hc_streams(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_gdp(cuda_ctx, cgraph, i)) {
         return n;
     }
 
@@ -3954,6 +4035,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (node->op == GGML_OP_CONCAT || ggml_cuda_is_cast(node)) {
+        if (int n = ggml_cuda_try_fuse_ssm_conv_parts(cuda_ctx, cgraph, i)) {
+            return n;
+        }
         if (int n = ggml_cuda_try_fuse_ssm_conv_state(cuda_ctx, cgraph, i)) {
             return n;
         }
@@ -4643,6 +4727,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+    if (node->op == GGML_OP_SCALE && ggml_cuda_softcap_relu_sqr_enabled() && ggml_cuda_is_softcap_relu_sqr(cgraph, i)) {
+        if (ggml_cuda_match_softcap_relu_sqr(cuda_ctx, cgraph, i)) {
+            const bool packed = ggml_cuda_op_softcap_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 2], cgraph->nodes[i + 4]);
+            cuda_ctx->softcap_relu_sqr.joined++;
+            cuda_ctx->softcap_relu_sqr.packed += packed;
+            return 4;
+        }
+        cuda_ctx->softcap_relu_sqr.separate++;
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
         return 2;
@@ -4770,6 +4864,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     };
 
+    ggml_cuda_hc_streams_reorder(cgraph, params);
+    ggml_cuda_gdp_reorder(cgraph, params);
     ggml_cuda_mmvq_multi_add_alloc_deps(cgraph, params);
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_gdn_conv_add_alloc_deps(cgraph, params);
@@ -4779,6 +4875,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
     }
+    ggml_cuda_gdp_reorder_concat(cgraph, params);
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
             continue;

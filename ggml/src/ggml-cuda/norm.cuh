@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common-context.cuh"
 #include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 
 // 4 consecutive values of x as float4, x + 4*i is aligned to 4 values
@@ -15,6 +18,30 @@ static __device__ __forceinline__ float4 rms_norm_load4(const T * x, const int i
         return make_float4(lo.x, lo.y, hi.x, hi.y);
     } else {
         return ((const float4 *) x)[i];
+    }
+}
+
+// the values v of lane i (4*i .. 4*i + 3 of a row) as part of a q8_1 row at q8, the bits of quantize_q8_1: one block = 8 lanes. A group agrees on `valid`
+static __device__ __forceinline__ void norm_store_q8_1(const float4 v, const bool valid, const int i, block_q8_1 * q8) {
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = warp_reduce_max<8>(amax);
+
+    const float  d  = amax / 127.0f;
+    const int8_t q0 = amax == 0.0f ? 0 : roundf(v.x / d);
+    const int8_t q1 = amax == 0.0f ? 0 : roundf(v.y / d);
+    const int8_t q2 = amax == 0.0f ? 0 : roundf(v.z / d);
+    const int8_t q3 = amax == 0.0f ? 0 : roundf(v.w / d);
+
+    const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
+
+    if (valid) {
+        block_q8_1 * b = q8 + i/8;
+        char4 qv;
+        qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+        ((char4 *) b->qs)[i % 8] = qv;
+        if (i % 8 == 0) {
+            b->ds = make_half2(d, d * sum);
+        }
     }
 }
 
