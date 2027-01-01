@@ -5,6 +5,7 @@
 #include "quantize.cuh"
 #include "mmid.cuh"
 #include "mmq-fill.cuh"
+#include "mmq-i8.h"
 
 #include <atomic>
 #include <climits>
@@ -689,6 +690,10 @@ void ggml_cuda_mul_mat_q_ext(
             ne03, ne13, s03, ne12*s12_q8, s3,
             (int) ((ne1 + J_best - 1) / J_best), J_best, fusion_device};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+        return;
+    }
+
+    if (!ids && ggml_cuda_mmq_i8_try(ctx, src0, src1, dst_d, dst->type, s1, fusion_device, prec_src1, stream)) {
         return;
     }
 
