@@ -167,7 +167,7 @@ static int check(ggml_backend_t backend, ggml_type type, int64_t n_embd, int64_t
 // LLAMA_MTP_DRAFT_HEAD_EXTRA: K extra rows (tokens outside the subset, free slots repeating the first subset row and id) scattered
 // before the subset, as build_draft_head_view does: every subset and extra token gets the full head's logit, the rest -inf
 static int check_extra(ggml_backend_t backend, ggml_type type, int64_t n_embd, int64_t n_vocab, int64_t n_sub, int64_t n_out,
-                       const std::vector<int64_t> & slots, std::mt19937 & rng) {
+                       const std::vector<int64_t> & slots, std::mt19937 & rng, bool prefix_pad = false) {
     const int64_t k = (int64_t) slots.size();
     ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(ip);
@@ -195,8 +195,9 @@ static int check_extra(ggml_backend_t backend, ggml_type type, int64_t n_embd, i
     std::vector<uint8_t> xq((size_t) k * rs);
     std::vector<int64_t> xids(k);
     for (int64_t s = 0; s < k; ++s) {
-        xids[s] = slots[s] >= 0 ? slots[s] : ids[0]; // a free slot: the first subset row and id
-        memcpy(xq.data() + s * rs, wq.data() + (size_t) xids[s] * rs, rs);
+        const int64_t row = slots[s] >= 0 ? slots[s] : ids[0];
+        xids[s] = prefix_pad && slots[s] < 0 ? s : row;
+        memcpy(xq.data() + s * rs, wq.data() + (size_t) row * rs, rs);
     }
     ggml_backend_tensor_set(xw, xq.data(), 0, xq.size());
     ggml_backend_tensor_set(xid, xids.data(), 0, xids.size() * sizeof(int64_t));
@@ -298,6 +299,13 @@ int main() {
             n_case += 3;
         }
     }
+    // Vulkan prefix: an unused slot reads row zero, but writes slot s. Check that the later prefix wins.
+    std::vector<int64_t> pad(512, -1);
+    n_fail += check_extra(backend, GGML_TYPE_Q8_0, 3072, n_vocab, 1536, 1, pad, rng, true);
+    pad[17] = 3500;
+    pad[511] = 1536;
+    n_fail += check_extra(backend, GGML_TYPE_Q8_0, 3072, n_vocab, 1536, 1, pad, rng, true);
+    n_case += 2;
     ggml_backend_free(backend);
     printf("%d of %d cases pass\n", n_case - n_fail, n_case);
     return n_fail == 0 ? 0 : 1;
