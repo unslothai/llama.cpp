@@ -75,7 +75,7 @@ struct llm_build_delta_net_base : public llm_graph_context {
     // the other. They depend only on the previous step, so a backend can copy them together. Call it right before the layer loop, cur
     // is the last tensor that the loop starts from. Without the switch, or with the layers on several devices, it adds nothing.
     // n_tokens_max: larger batches gather layer by layer (all rows at once need more compute buffer, and a prompt batch wins nothing)
-    void build_rs_pending_first(llm_graph_input_rs * inp, ggml_tensor * cur, int64_t n_tokens_max = INT64_MAX);
+    void build_rs_pending_first(llm_graph_input_rs * inp, ggml_tensor * cur, int64_t n_tokens_max = INT64_MAX, const char * name = "LLAMA_RS_PENDING_FIRST");
 
     // the rows gathered by build_rs_pending_first, by cache tensor
     std::unordered_map<const ggml_tensor *, ggml_tensor *> rs_pending_rows;

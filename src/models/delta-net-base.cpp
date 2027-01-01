@@ -251,8 +251,8 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     return conv_input;
 }
 
-void llm_build_delta_net_base::build_rs_pending_first(llm_graph_input_rs * inp, ggml_tensor * cur, const int64_t n_tokens_max) {
-    const char * env = std::getenv("LLAMA_RS_PENDING_FIRST");
+void llm_build_delta_net_base::build_rs_pending_first(llm_graph_input_rs * inp, ggml_tensor * cur, const int64_t n_tokens_max, const char * name) {
+    const char * env = std::getenv(name);
     if (env == nullptr || std::atoi(env) == 0 || inp == nullptr || !cparams.rs_replay || n_tokens > n_tokens_max) {
         return;
     }
