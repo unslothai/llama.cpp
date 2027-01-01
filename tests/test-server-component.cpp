@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "testing.h"
 
 #include "../tools/server/server-chat.h"
@@ -813,12 +815,125 @@ static void test_server_ckpt_spread(testing & t) {
         // no minimum: the last n_max of a short chat are all there
         step = step && chat(20000, 1000, 0, 100).size() > 100;
     }
+    // a long answer with a checkpoint every 1024 tokens: the last user message and the end of the prompt stay, but not at the cost of all older ones
+    bool last_user = true, prompt_end = true, idle = true;
+    int n_older = 0, n_chats = 0;
+    for (int run = 0; run < 100; ++run) {
+        const int32_t n_prompt = run % 2 ? 900 : 5000;
+        for (const int32_t n_max : { 3, 4, 5, 6, 7, 8, 9, 10, 32 }) {
+            server_ckpt_forks::ckpt_list ckpts;
+            server_ckpt_forks forks;
+            const auto add = [&](int64_t n, int task) {
+                forks.make_room(ckpts, n, task, -1, 8192, n_max, [](const auto &, bool) {});
+                auto c = std::make_shared<common_prompt_checkpoint>();
+                c->n_tokens = n;
+                c->id_task  = task;
+                ckpts.push_back(c);
+            };
+            const auto has = [&](int64_t n) {
+                return std::any_of(ckpts.begin(), ckpts.end(), [&](const auto & c) { return c->n_tokens == n; });
+            };
+            int64_t n = rnd(0, 2000);
+            for (int task = 0; task < 30; ++task) {
+                forks.n_last_user  = n;
+                forks.n_prompt_end = n + rnd(600, n_prompt);
+                for (const int64_t p : { n, forks.n_prompt_end - 516, forks.n_prompt_end - 4 }) {
+                    add(p, task);
+                }
+                n = forks.n_prompt_end + rnd(300, n_prompt * 3);
+                for (int64_t p = forks.n_prompt_end + 1024; p < n; p += 1024) {
+                    add(p, task);
+                }
+                last_user  = last_user  && (n_max < 4 || has(forks.n_last_user));
+                prompt_end = prompt_end && has(forks.n_prompt_end - 4);
+                room       = room && (int32_t) ckpts.size() <= n_max;
+                if (n_max == 4 && n_prompt == 900 && task > 3) {
+                    n_chats++;
+                    n_older += std::any_of(ckpts.begin(), ckpts.end(), [&](const auto & c) { return c->n_tokens > 0 && c->n_tokens < forks.n_last_user; });
+                }
+            }
+            // idle: others take its room one by one, the two of the last message are the ones that stay
+            for (size_t size = ckpts.size(); n_max > 3 && size > 2; ) {
+                forks.make_room(ckpts, n, -1, -1, 8192, (int32_t) size, [](const auto &, bool) {});
+                idle = idle && ckpts.size() < size && ckpts.size() >= 2 && has(forks.n_last_user) && has(forks.n_prompt_end - 4);
+                size = ckpts.size() < size ? ckpts.size() : 0;
+            }
+        }
+    }
+    t.assert_true("full: with 4 an older one is left", n_older > n_chats * 9 / 10);
+    t.assert_true("full: the one at the last user message stays", last_user);
+    t.assert_true("full: the one at the end of the prompt stays", prompt_end);
+    t.assert_true("idle: the two of the last message stay", idle);
     t.assert_true("never more than the maximum", room);
     t.assert_true("one is near wherever a prompt parts", spread);
     t.assert_true("full: the last two stay", few_last);
     t.assert_true("full: one is left between the start and the end", few);
     t.assert_true("no minimum spacing", step);
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// By default the list is the one of before the spread, whatever is written.
+static void test_server_ckpt_few(testing & t) {
+    using forks_t = server_ckpt_forks;
+    for (const char * env : { (const char *) nullptr, "" }) {
+        for (const int32_t n : { 1, 2, 3, 4, 5, 6, 32 }) {
+            t.assert_true("as before with " + std::to_string(n), !forks_t::use_spread(n, env));
+        }
+    }
+    t.assert_true("LLAMA_SERVER_CKPT_SPREAD=0: never",   !forks_t::use_spread(32, "0"));
+    t.assert_true("LLAMA_SERVER_CKPT_SPREAD=1: always",   forks_t::use_spread(2, "1"));
+    t.assert_true("LLAMA_SERVER_CKPT_SPREAD=3: from 3",  !forks_t::use_spread(2, "3") && forks_t::use_spread(3, "3"));
+
+    std::mt19937 rng(11);
+    const auto rnd = [&](int a, int b) { return (int64_t) std::uniform_int_distribution<int>(a, b)(rng); };
+    for (const int32_t n_max : { 2, 3, 4, 5 }) {
+        bool same = true, before_last = true;
+        for (int run = 0; run < 100; ++run) {
+            forks_t::ckpt_list ckpts;
+            forks_t forks;
+            forks.is_spread = forks_t::use_spread(n_max, nullptr);
+            std::vector<std::pair<int64_t, int>> want; // tokens and task, the rule of before written down once more
+            const auto add = [&](int64_t n, int task) {
+                forks.make_room(ckpts, n, task, -1, 8192, n_max, [](const auto &, bool) {});
+                auto c = std::make_shared<common_prompt_checkpoint>();
+                c->n_tokens = n;
+                c->id_task  = task;
+                ckpts.push_back(c);
+
+                int64_t next = n;
+                for (size_t i = want.size(); i-- > 0; ) {
+                    if (want[i].second != task && i > 0 && want[i].first + 8192 < n && want[i].first + 8192 > next) {
+                        want.erase(want.begin() + i);
+                    } else {
+                        next = want[i].first;
+                    }
+                }
+                while ((int32_t) want.size() >= n_max) {
+                    want.erase(want.begin());
+                }
+                want.push_back({ n, task });
+                same = same && std::equal(ckpts.begin(), ckpts.end(), want.begin(), want.end(), [](const auto & a, const auto & b) { return a->n_tokens == b.first; });
+            };
+            // short messages and answers after a long start: one checkpoint for each message
+            int64_t n = rnd(20000, 50000);
+            for (int task = 0; task < 12; ++task) {
+                const int64_t n_prev = n;
+                n += rnd(200, 600);
+                forks.n_last_user  = n;
+                forks.n_prompt_end = n + 30;
+                add(n, task);
+                // an edit of the message before the last one goes back to its start
+                before_last = before_last && (task == 0 || std::any_of(ckpts.begin(), ckpts.end(), [&](const auto & c) { return c->n_tokens == n_prev; }));
+            }
+        }
+        t.assert_equal("the rule of before, list of " + std::to_string(n_max), true, same);
+        t.assert_true("the message before the last one, list of " + std::to_string(n_max), before_last);
+    }
+}
+// SPDX-SnippetEnd
 
 static void test_server_slot_sched_donor(testing & t) {
     const int n_min = 64;
@@ -2379,6 +2494,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_ckpt_forks",               test_server_ckpt_forks);
     t.test("server_ckpt_spread",              test_server_ckpt_spread);
+    t.test("server_ckpt_few",                 test_server_ckpt_few);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
     t.test("server_pipe",                     test_server_pipe);

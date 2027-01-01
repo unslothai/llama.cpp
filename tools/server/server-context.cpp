@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -2161,6 +2163,9 @@ private:
     int ckpt_fork_min = 512;
     server_ckpt_budget ckpt_budget;
 
+    // see server_ckpt_forks::use_spread
+    bool ckpt_spread = true;
+
     // env: LLAMA_SERVER_CKPT_MIN_SPAN=END[,USER] (default 0 = off)
     // no cut of the prompt for a checkpoint that lies at most END (near the end of the prompt) or USER (at a user message) tokens
     // past the point a later request can restart from without it, see server_ckpt_span
@@ -2992,6 +2997,8 @@ private:
 
             const char * LLAMA_SERVER_CKPT_FORK_RAM_MIB = getenv("LLAMA_SERVER_CKPT_FORK_RAM_MIB");
             ckpt_budget.extra = LLAMA_SERVER_CKPT_FORK_RAM_MIB ? (size_t) std::max(0, atoi(LLAMA_SERVER_CKPT_FORK_RAM_MIB)) << 20 : 0;
+
+            ckpt_spread = server_ckpt_forks::use_spread(params_base.n_ctx_checkpoints, getenv("LLAMA_SERVER_CKPT_SPREAD"));
 
             ckpt_span = server_ckpt_span::parse(getenv("LLAMA_SERVER_CKPT_MIN_SPAN"));
             if (ckpt_span.enabled()) {
@@ -5331,6 +5338,11 @@ private:
         }
 
         if (!extra) {
+            // LLAMA_SERVER_CKPT_LAST=0: a full list does not keep the two of the last message
+            static const bool keep_last = [] { const char * e = getenv("LLAMA_SERVER_CKPT_LAST"); return e == nullptr || atoi(e) != 0; }();
+            forks.n_last_user  = keep_last ? slot.prompt.last_user_pos : -1;
+            forks.n_prompt_end = keep_last ? slot.task->n_tokens()     : -1;
+            forks.is_spread    = ckpt_spread;
             forks.make_room(slot.prompt.checkpoints, n_tokens_new, id_task, slot.n_ckpt_kept, params_base.checkpoint_min_step, ckpt_share(slot), [&](const server_ckpt_forks::before & cur, bool full) {
                 SLT_TRC(slot, "%s (n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         full ? "erasing old context checkpoint" : "erasing context checkpoint too close to a later one", cur.n_tokens, (float) cur.size / 1024 / 1024);

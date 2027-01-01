@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-slot-sched.h"
 
 #include "common.h"
@@ -150,6 +152,34 @@ void server_ckpt_forks::make_room(ckpt_list & checkpoints, int64_t n_new, int id
         drop_before(checkpoints, cur.n_tokens);
     };
 
+    if (!is_spread && id_task >= 0) {
+        int64_t next = n_new;
+        for (auto it = ckpts.end(); it != ckpts.begin(); ) {
+            --it;
+
+            const bool keep = it->id_task == id_task || it->n_tokens == n_kept || it == ckpts.begin() ||
+                it->n_tokens + min_step >= n_new || it->n_tokens + min_step <= next;
+
+            if (!keep) {
+                drop(*it, false);
+                it = ckpts.erase(it);
+                continue;
+            }
+
+            next = it->n_tokens;
+        }
+
+        for (size_t i = 0; i + n_max <= ckpts.size(); ++i) {
+            drop(ckpts[i], true);
+        }
+        return;
+    }
+
+    // the last one of the prompt, before the answer
+    const auto is_prompt_end = [&](size_t i) {
+        return ckpts[i].n_tokens <= n_prompt_end && (i + 1 == ckpts.size() || ckpts[i + 1].n_tokens > n_prompt_end);
+    };
+
     // from the oldest one: one goes if its neighbours are close enough to each other without it, min_step tokens or a quarter of the way back to n_new.
     // (seen from the end, a checkpoint that leaves the last min_step tokens always had a newer one closer than min_step, and none of them stayed)
     int64_t prev = -1;
@@ -159,6 +189,7 @@ void server_ckpt_forks::make_room(ckpt_list & checkpoints, int64_t n_new, int id
         const int64_t next   = i + 1 < ckpts.size() ? ckpts[i + 1].n_tokens : n_new;
 
         const bool keep = prev < 0 || cur.id_task == id_task || cur.n_tokens == n_kept ||
+            (id_task < 0 && (cur.n_tokens == n_last_user || is_prompt_end(i))) ||
             n_back <= min_step || next - prev > (min_step > 0 ? std::max(min_step, n_back / 4) : 0);
 
         if (!keep) {
@@ -171,15 +202,25 @@ void server_ckpt_forks::make_room(ckpt_list & checkpoints, int64_t n_new, int id
         ++i;
     }
 
-    // full: the one goes that costs least to be without, the newest one stays
+    // full: the one goes that costs least to be without, the newest one stays (while the answer is written that is the one at n_new)
     while (!ckpts.empty() && (int64_t) ckpts.size() >= n_max) {
+        // checkpoints made while the answer is written must not push out these two: most prompts go back to one of them. An idle chat (id_task < 0) gets no
+        // new one, so they are the two that it keeps when others need its room
+        const auto is_last = [&](size_t i) {
+            return (n_max > 2 && is_prompt_end(i)) || (n_max > (id_task < 0 ? 2 : 3) && ckpts[i].n_tokens == n_last_user);
+        };
         // the tokens that a prompt that parts right behind it evaluates again without it, against how far back it is
         size_t i_drop = 0;
-        double c_drop = 0;
-        for (size_t i = 0; i + 1 < ckpts.size(); ++i) {
+        double c_drop = -1;
+        // of the answer only the one at n_new has to stay: with a short list the one before it is often the least useful
+        const size_t n_cand = n_max > 2 && n_prompt_end >= 0 && ckpts.back().n_tokens > n_prompt_end ? ckpts.size() : ckpts.size() - 1;
+        for (size_t i = 0; i < n_cand; ++i) {
+            if (is_last(i)) {
+                continue;
+            }
             const double n_loss = double(ckpts[i].n_tokens - (i > 0 ? ckpts[i - 1].n_tokens : 0));
             const double cost   = n_loss / double(std::max<int64_t>(n_new - ckpts[i].n_tokens, 0) + 512);
-            if (i == 0 || cost < c_drop) {
+            if (c_drop < 0 || cost < c_drop) {
                 i_drop = i;
                 c_drop = cost;
             }
