@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 #include "../llama-memory-hybrid-iswa.h"
 
@@ -75,6 +77,14 @@ static int64_t inkling2_rocm_dense_n_min() {
 static bool inkling2_rocm_dense(ggml_backend_dev_t dev, int64_t n_tokens) {
     return dev && n_tokens >= inkling2_rocm_dense_n_min() &&
         strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0;
+}
+
+// Vulkan reads the relative bias through its indices too, so chunks only repeat the 8-bit K/V conversion
+// and add mask and distance slices. n_idx = distances of the full cache, one buffer of the call: at most 2 GiB.
+// LLAMA_INKLING_VULKAN_ONE_CALL=1 = one call, not set or 0 = chunks
+static bool inkling2_vulkan_one_call(ggml_backend_dev_t dev, int64_t n_idx) {
+    static const bool on = inkling2_env_i64("LLAMA_INKLING_VULKAN_ONE_CALL", 0) != 0;
+    return on && dev && n_idx <= n_kq_bias_max && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "Vulkan") == 0;
 }
 
 // ROCm on RDNA3 and RDNA4 with GGML_HIP_FA_128_BANDED=1: the banded attention has a matrix kernel for prompts with these heads and K/V types, so
@@ -811,8 +821,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             const int64_t n_rows_all = std::max({ int64_t(64), n_kq_bias_max/(n_kv_max*n_head)/64*64,
                     GGML_PAD((n_tokens + n_kq_chunk_max - 1)/n_kq_chunk_max, 64) });
             const int64_t n_rows_max = std::min(n_seq_tokens, (n_rows_all + n_stream - 1)/n_stream);
-            // a ROCm prompt ubatch with flash attention: one FA call, the chunks would only add compute buffer
-            if (cparams.flash_attn && inkling2_rocm_dense(model.dev_layer(il), n_tokens)) {
+            // a ROCm prompt ubatch or Vulkan with flash attention: one FA call, the chunks would only add compute buffer
+            if (cparams.flash_attn && (inkling2_rocm_dense(model.dev_layer(il), n_tokens) ||
+                    inkling2_vulkan_one_call(model.dev_layer(il), n_kv_max*n_tokens))) {
                 cur = build_attn(inp,
                         nullptr, nullptr,
                         Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
