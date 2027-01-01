@@ -103,6 +103,20 @@ static void test_older_prompt(testing & t) {
     }
 }
 
+// the checkpoints that a saved chat gives up in a full cache go back to the system: no new chat fits into their buffers
+static void test_ckpt_keep_frees(testing & t) {
+    const size_t mib = 1024*1024;
+    common_state_trim();
+    auto cache = make_cache(48*mib, false, false);
+    cache.ckpt_keep = 2;
+    cache.alloc(make_prompt(1000, 100000, { 8*mib, 8*mib, 8*mib, 8*mib }), 100, 0);
+    t.assert_equal("nothing is kept beside the chat", (size_t) 0, common_state_trim());
+    cache.alloc(make_prompt(1000, 200000, { 8*mib, 8*mib, 8*mib }), 100, 0);
+    const auto * first = find(cache, 100000);
+    t.assert_true("the first chat gave up checkpoints for the second", first != nullptr && first->prompt.checkpoints.size() < 4 && find(cache, 200000) != nullptr);
+    t.assert_equal("their buffers are not kept", (size_t) 0, common_state_trim());
+}
+
 // the checkpoint at the end of the system prompt is not one of the older ones: the next new chat with the same system prompt starts there
 static void test_ckpt_keep_system(testing & t) {
     const auto make = [](int first_token, int n_system, int last_user_pos) {
@@ -535,6 +549,7 @@ int main(int argc, char ** argv) {
 
     t.test("ckpt_trim", test_ckpt_trim);
     t.test("ckpt_keep", test_ckpt_keep);
+    t.test("ckpt_keep gives memory back", test_ckpt_keep_frees);
     t.test("older prompt", test_older_prompt);
     t.test("ckpt_keep of a system prompt", test_ckpt_keep_system);
     t.test("slot of a short prompt", test_slot_of_short_prompt);

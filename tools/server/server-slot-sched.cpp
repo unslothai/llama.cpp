@@ -1228,6 +1228,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             return false;
         }
         if (state.prompt.checkpoints.size() > ckpt_keep + state.prompt.has_system_ckpt()) {
+            // its buffers are too small for a chat: kept for reuse they would only lie beside the full cache, up to 1 GiB of them
+            const auto & ckpt = **state.prompt.first_ckpt_to_drop();
+            common_state_no_keep(ckpt.data_tgt.data());
+            common_state_no_keep(ckpt.data_dft.data());
             state.prompt.drop_old_ckpts(state.prompt.checkpoints.size() - 1, SIZE_MAX);
             return true;
         }
