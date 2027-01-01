@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common.cuh"
@@ -25,6 +27,10 @@ void quantize_mmq_q8_1_cuda(
         const void * x, ggml_type type_src1, const int32_t * ids, void * vy,
         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+
+static constexpr float MMQ_I8_EXACT_F = 16.0f; // see mmq-i8.cuh
+// activations for mmq-i8.cuh. K % 256 == 0, stride in values, ncols_y % 4 == 0, y holds mmqi8::y_bytes
+void quantize_mmq_i8_cuda(const void * x, ggml_type type_src1, char * y, int64_t K, int64_t stride, int64_t ncols, int64_t ncols_y, cudaStream_t stream);
 
 // src1 of the few-row MMQ in the layout of the MMA fragments. Per channel, 256 values and group of MMQ_FEW_NCOLS columns:
 //   qs: int4[4][32], [j][lane] holds the B fragments of sub-blocks 2j and 2j+1 of lane (g, t): the values [4t, 4t + 4) and [16 + 4t, 16 + 4t + 4) of column g.

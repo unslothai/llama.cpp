@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -753,6 +755,110 @@ static void quantize_mmq_q8_1_cuda(
             GGML_ABORT("fatal error");
     }
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Activations of mmq-i8.cuh, two kernels. First: the largest column of every 32, by the sum of squares of every step-th token -> pos[K/32], its place among them.
+// Grid (groups of 128 values), a thread takes 4.
+template <typename src_t>
+static __global__ void quantize_mmq_i8_pick(const src_t * __restrict__ x, uint8_t * __restrict__ pos, const int64_t stride, const int ncols, const int step) {
+    const int     lane = threadIdx.x;
+    const int64_t kt   = blockIdx.x;
+    float s[4] = {};
+    for (int j = 0; j < ncols; j += 32*step) {
+        float4 v[32]; // all in flight at once
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            v[i] = j + i*step < ncols ? quantize_load4(x, ((j + i*step)*stride + kt*128)/4 + lane) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            s[0] += v[i].x*v[i].x; s[1] += v[i].y*v[i].y; s[2] += v[i].z*v[i].z; s[3] += v[i].w*v[i].w;
+        }
+    }
+    float best = s[0];
+    int   at   = (lane & 7)*4;
+#pragma unroll
+    for (int i = 1; i < 4; ++i) {
+        if (s[i] > best) { best = s[i]; at = (lane & 7)*4 + i; }
+    }
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        const float b2 = ggml_cuda_shfl_xor(best, offset, 32);
+        const int   a2 = ggml_cuda_shfl_xor(at,   offset, 32);
+        if (b2 > best || (b2 == best && a2 < at)) { best = b2; at = a2; }
+    }
+    if ((lane & 7) == 0) {
+        pos[kt*4 + lane/8] = (uint8_t) at;
+    }
+}
+
+// Second: for every 128 values (stage) the int8 of all ncols_y tokens (128 bytes each), then 16 bytes for every token: the scales of its two halves and the
+// places of the four picked columns. The picked columns are 0 there. Then in fp16 for every 256 values 16 for every token: for each stage the values of the
+// picked columns and the sums of the 32 values, in the order in which the threads of mmq-i8.cuh read them.
+// Grid (tokens, groups of 512 values), a warp takes 128 values.
+template <typename src_t>
+static __global__ void quantize_mmq_i8(const src_t * __restrict__ x, char * __restrict__ y, const int64_t K, const int64_t stride, const int ncols_y) {
+    const int     lane = threadIdx.x % 32;
+    const int64_t kt   = (int64_t) blockIdx.y*(CUDA_QUANTIZE_BLOCK_SIZE_MMQ/32) + threadIdx.x/32;
+    if (kt*128 >= K) {
+        return;
+    }
+    char * ye = y + K/128*ncols_y*144;
+    const uint32_t places = *(const uint32_t *) (ye + K/256*ncols_y*32 + kt*4);
+    const int l = lane/8, at = (places >> (8*l)) & 31;
+    half * e = (half *) (ye + ((kt/2)*ncols_y + blockIdx.x)*32) + 4*(l/2) + 2*(kt & 1) + (l & 1);
+    const float4 v4 = quantize_load4(x, (blockIdx.x*stride + kt*128)/4 + lane);
+    float v[4] = {v4.x, v4.y, v4.z, v4.w};
+    if (at/4 == lane % 8) {
+        e[0] = __float2half(fminf(fmaxf(v[at % 4]/MMQ_I8_EXACT_F, -65504.0f), 65504.0f));
+        v[at % 4] = 0.0f;
+    }
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, 32));
+    }
+    const float d_inv = amax == 0.0f ? 0.0f : 127.0f/amax;
+    mmq_i8x4 q;
+    q.x = roundf(v[0]*d_inv);
+    q.y = roundf(v[1]*d_inv);
+    q.z = roundf(v[2]*d_inv);
+    q.w = roundf(v[3]*d_inv);
+    char * yg = y + kt*ncols_y*144;
+    ggml_cuda_memcpy_1<4>(yg + (int64_t) blockIdx.x*128 + lane*4, &q);
+    int sum = q.x + q.y + q.z + q.w;
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) {
+        sum += ggml_cuda_shfl_xor(sum, offset, 32);
+    }
+    const float d = amax/127.0f, d2 = ggml_cuda_shfl_xor(d, 16, 32);
+    if (lane % 8 == 0) {
+        e[8] = __float2half(fminf(fmaxf(d*sum/MMQ_I8_EXACT_F, -65504.0f), 65504.0f));
+    }
+    if (lane == 0) {
+        float * s = (float *) (yg + (int64_t) ncols_y*128 + (int64_t) blockIdx.x*16);
+        s[0] = d;
+        s[1] = d2;
+        ((uint32_t *) s)[2] = places;
+        s[3] = 0.0f;
+    }
+}
+
+void quantize_mmq_i8_cuda(const void * x, const ggml_type type_src1, char * y, const int64_t K, const int64_t stride, const int64_t ncols, const int64_t ncols_y, cudaStream_t stream) {
+    quantize_launch_typed(x, type_src1, [&](auto * x_t) {
+        uint8_t * pos = (uint8_t *) y + K/128*ncols_y*144 + K/256*ncols_y*32;
+        quantize_mmq_i8_pick<<<K/128, 32, 0, stream>>>(x_t, pos, stride, (int) ncols, std::max<int>(1, ncols/128));
+        const dim3 grid(ncols, (K + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1)/(4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ), 1);
+        quantize_mmq_i8<<<grid, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 0, stream>>>(x_t, y, K, stride, (int) ncols_y);
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// SPDX-SnippetEnd
 
 void quantize_mmq_q8_1_cuda(
         const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, const ggml_type type_src0,

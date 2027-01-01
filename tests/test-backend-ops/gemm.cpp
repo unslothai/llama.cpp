@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -238,6 +240,63 @@ struct test_mul_mat : public test_case {
         return ggml_op_name(GGML_OP_MUL_MAT);
     }
 };
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// weights that are almost constant within blocks of 32, but differ between the blocks: the steps of the quantized blocks are tiny against their range
+struct test_mul_mat_flat_blocks : public test_mul_mat {
+    test_mul_mat_flat_blocks(ggml_type type_a, int64_t m, int64_t n, int64_t k) : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+
+    std::string vars() override { return test_mul_mat::vars() + ",flat_blocks=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (!ggml_is_quantized(t->type)) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            std::vector<float> w(t->ne[0]*t->ne[1]);
+            for (int64_t r = 0; r < t->ne[1]; ++r) {
+                for (int64_t i = 0; i < t->ne[0]; ++i) {
+                    w[r*t->ne[0] + i] = -0.01f - 0.3f*((r + i/32) % 4) - 1e-3f*((r + 7*i) % 13)/13;
+                }
+            }
+            std::vector<uint8_t> q(ggml_nbytes(t));
+            ggml_quantize_chunk(t->type, w.data(), q.data(), 0, t->ne[1], t->ne[0], nullptr);
+            ggml_backend_tensor_set(t, q.data(), 0, q.size());
+        }
+    }
+};
+
+// activations with a few columns that are far larger than all others, as in the hidden states of LLMs, here larger than the range of fp16. Two of them with
+// opposite signs in the same 32 values: the 8-bit product keeps the sum of 32 values in fp16, so a sum out of this range is inf there
+struct test_mul_mat_large_columns : public test_mul_mat {
+    test_mul_mat_large_columns(ggml_type type_a, int64_t m, int64_t n, int64_t k) : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+
+    std::string vars() override { return test_mul_mat::vars() + ",large_columns=1"; }
+
+    // other backends (Vulkan) multiply in fp16 and cannot hold these values
+    bool runs_on(ggml_backend_t backend) override { return strncmp(ggml_backend_name(backend), "CUDA", 4) == 0; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_F32 || t->op != GGML_OP_NONE) {
+                continue;
+            }
+            std::vector<float> x(ggml_nelements(t));
+            for (size_t i = 0; i < x.size(); ++i) {
+                const int64_t c = i % t->ne[0], r = i/t->ne[0];
+                const float   v = r % 2 ? 200000.0f : -200000.0f;
+                x[i] = c % 192 == 77 ? v : c % 192 == 84 ? -v : ((c*31 + r*17) % 101)/50.0f - 1.0f;
+            }
+            ggml_backend_tensor_set(t, x.data(), 0, ggml_nbytes(t));
+        }
+    }
+};
+// SPDX-SnippetEnd
 
 // GGML_OP_MUL_MAT with a contiguous a and a b that is a view of longer rows
 struct test_mul_mat_view_b : public test_case {
@@ -1768,6 +1827,17 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K,  GGML_TYPE_F32, 63,  5, 2304, {3, 2}, {2, 2}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q3_K,  GGML_TYPE_F32, 64, 13, 4608, {2, 3}, {1, 1}, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 63,  5, 4608, {3, 2}, {2, 2}));
+    // GGML_CUDA_MMQ_I8: prompt-sized products of Q4_K and Q5_K weights. One block, an odd number of blocks, rows and columns that do not fill the
+    // last tile, tiles that are split over blocks (fewer tiles than SMs, more tiles than SMs), one tile per block.
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+        for (const auto & [m, n, k] : std::vector<std::array<int64_t, 3>>{
+                {128, 128, 256}, {256, 512, 768}, {256, 512, 6656}, {128, 100, 1280}, {1024, 499, 4096}, {4096, 512, 6656}, {6656, 130, 2304}, {6650, 510, 4096}, {19968, 512, 1024}}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+        }
+        // large enough for the kernel on cards with up to 256 SMs
+        test_cases.emplace_back(new test_mul_mat_flat_blocks(type, 2048, 256, 2048));
+        test_cases.emplace_back(new test_mul_mat_large_columns(type, 2048, 256, 2048));
+    }
     // partial column group, broadcast, padded rows, src1 in [0, 1], src0 in a weights buffer
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 1000,  5, 4608, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,   64, 13, 4608, {3, 2}, {2, 2}));

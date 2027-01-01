@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -1214,6 +1216,9 @@ test_status_t test_case::eval(ggml_backend_t backend1,
 
     if (!matches_filter(out, op_names_filter)) {
         //printf("  %s: skipping\n", op_desc(out).c_str());
+        return test_status_t::SKIPPED;
+    }
+    if (!runs_on(backend1)) {
         return test_status_t::SKIPPED;
     }
 
