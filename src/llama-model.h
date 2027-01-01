@@ -874,7 +874,8 @@ struct llama_model {
         // ids (llama_draft_head_extra keeps which slot holds which token; free slots repeat the row of the first subset token)
         ggml_tensor * extra_w   = nullptr;
         ggml_tensor * extra_ids = nullptr;
-        int64_t       d2t_first = 0; // the first subset token: the id and row of every free extra slot
+        int64_t       d2t_first = 0; // the first subset token
+        bool          prefix_pad = false; // Vulkan: give unused slots distinct destinations inside the prefix
         llama_draft_head_extra extra;
     };
     mutable llama_draft_head draft_head;

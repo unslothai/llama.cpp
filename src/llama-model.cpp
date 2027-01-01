@@ -2960,10 +2960,19 @@ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_ba
         }
     }
     const int32_t n_vocab = (int32_t) vocab.n_tokens();
+    bool vk_prefix = false;
     if (buft != ggml_backend_cpu_buffer_type()) {
-        // CUDA / ROCm / MUSA kernels read quantized rows at any row offset; Vulkan binds views at an aligned offset, keep the copy
+        // Vulkan requires aligned bindings. Only allow the measured sidecar shape and prove zero offset below.
         const std::string reg = dev != nullptr ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
-        if (reg != "CUDA" && reg != "ROCm" && reg != "MUSA") {
+        if (reg == "Vulkan" && arch == LLM_ARCH_NEMOCHONK) {
+            static const bool enabled = [] {
+                const char * e = getenv("LLAMA_MTP_DRAFT_HEAD_VK_PREFIX"); // on by default, 0: the full head
+                return e == nullptr || strcmp(e, "0") != 0;
+            }();
+            vk_prefix = enabled && src->type == GGML_TYPE_Q8_0 && src->ne[0] == 3072 &&
+                        src->view_src == nullptr && n_vocab == 262144 && n_max == 98304;
+        }
+        if (!vk_prefix && reg != "CUDA" && reg != "ROCm" && reg != "MUSA") {
             // Metal kernels read any row too
             if (!llama_draft_head_is_metal(dev)) {
                 return false;
@@ -3009,6 +3018,9 @@ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_ba
     }
 
     const int32_t n_extra = llama_draft_head_extra_rows();
+    if (vk_prefix && (runs.size() != 1 || runs[0].first != 0 || n_sub != n_max || n_extra > n_sub)) {
+        return false;
+    }
     ggml_init_params ip = {
         /*.mem_size   =*/ ggml_tensor_overhead(),
         /*.mem_buffer =*/ NULL,
@@ -3050,8 +3062,8 @@ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_ba
         const std::vector<int64_t> map(ids.begin(), ids.end());
         ggml_backend_tensor_set(d2t, map.data(), 0, map.size() * sizeof(int64_t));
         if (extra_w != nullptr) {
-            // free slots hold the row of the first subset token and point at it: the subset's own scatter comes after the
-            // extra one in the draft graph and writes that logit again, so free slots never change a logit
+            // Free slots hold the first subset row. The subset's own scatter comes after the extra one and
+            // writes all subset logits again, so free slots never change a logit.
             const size_t rs = src->nb[1];
             std::vector<uint8_t> row(rs);
             ggml_backend_tensor_get(src, row.data(), (size_t) ids[0] * rs, rs);
@@ -3060,7 +3072,13 @@ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_ba
                 memcpy(rows.data() + (size_t) s * rs, row.data(), rs);
             }
             ggml_backend_tensor_set(extra_w, rows.data(), 0, rows.size());
-            const std::vector<int64_t> pad(n_extra, (int64_t) ids[0]);
+            // The prefix scatter overwrites these positions. Keep writes within the Vulkan extra scatter disjoint.
+            std::vector<int64_t> pad(n_extra, (int64_t) ids[0]);
+            if (vk_prefix) {
+                for (int32_t s = 0; s < n_extra; ++s) {
+                    pad[s] = s;
+                }
+            }
             ggml_backend_tensor_set(extra_ids, pad.data(), 0, pad.size() * sizeof(int64_t));
         }
     }
@@ -3078,6 +3096,7 @@ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_ba
     draft_head.extra_w   = extra_w;
     draft_head.extra_ids = extra_ids;
     draft_head.d2t_first = ids[0];
+    draft_head.prefix_pad = vk_prefix;
     draft_head.extra.init(extra_w != nullptr ? n_extra : 0);
     if (extra_w != nullptr) {
         LLAMA_LOG_INFO("%s: MTP draft head: %d extra rows for the tokens outside the subset that requests use, %.2f MiB "
@@ -3141,7 +3160,7 @@ int32_t llama_model::draft_head_add(const llama_token * tokens, int32_t n_tokens
                 std::vector<int64_t> ids_host(dh->extra.size());
                 for (int32_t s = 0; s < dh->extra.size(); ++s) {
                     const int32_t t = dh->extra.slot_tok[s];
-                    ids_host[s] = t >= 0 ? (int64_t) t : dh->d2t_first;
+                    ids_host[s] = t >= 0 ? (int64_t) t : (dh->prefix_pad ? s : dh->d2t_first);
                 }
                 ggml_backend_tensor_set(dh->extra_ids, ids_host.data(), 0, ids_host.size() * sizeof(int64_t));
             }
