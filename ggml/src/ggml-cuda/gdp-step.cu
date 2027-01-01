@@ -249,6 +249,9 @@ static bool gdp_gather(ggml_cgraph * cgraph, const std::initializer_list<const g
     for (int j = std::max(0, end - back); j < end; ++j) {
         ggml_tensor * t = cgraph->nodes[j];
         if (is_moved(t)) {
+            if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 && t != *(nodes.end() - 1)) {
+                return false; // the kernel would not write t: keep the order of the separate nodes, other fusions need it
+            }
             start = start < 0 ? j : start;
             run.push_back(t);
             continue;
