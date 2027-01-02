@@ -426,25 +426,25 @@ static __global__ void hc_up_f32_few(const char * w_up, const int64_t nb_up, con
 
 template <ggml_type type>
 static void launch_few(const ggml_tensor * w, const ggml_tensor * z, const ggml_tensor * x, const ggml_tensor * w_norm, const float * inv_rms,
-        ggml_tensor * dst, cudaStream_t stream) {
+        const ggml_tensor * dst, float * out, cudaStream_t stream) {
     const int nt = x->ne[2], n_embd = x->ne[0];
     const ggml_cuda_kernel_launch_params lp(dim3(n_embd/FE, 1, 1), dim3(FW*WARP_SIZE, 1, 1), 0, stream);
     auto kernel = nt == 1 ? hc_up_f32_few<1, type> : nt == 2 ? hc_up_f32_few<2, type> : nt <= 4 ? hc_up_f32_few<4, type> : hc_up_f32_few<8, type>;
     ggml_cuda_kernel_launch(kernel, lp, (const char *) w->data, (int64_t) w->nb[1], (const float *) z->data, (const float *) x->data,
         w_norm != nullptr ? (const float *) w_norm->data : nullptr, w_norm != nullptr && w_norm->ne[1] == HC ? n_embd : 0, inv_rms,
-        (float *) dst->data, n_embd, nt, ggml_get_op_params_f32(dst, 0));
+        out, n_embd, nt, ggml_get_op_params_f32(dst, 0));
 }
 
 static bool try_few(const ggml_tensor * w, const ggml_tensor * z, const ggml_tensor * x, const ggml_tensor * w_norm, const float * inv_rms,
-        ggml_tensor * dst, cudaStream_t stream) {
+        const ggml_tensor * dst, float * out, cudaStream_t stream) {
     switch (w->type) {
-        case GGML_TYPE_Q8_0:   launch_few<GGML_TYPE_Q8_0>  (w, z, x, w_norm, inv_rms, dst, stream); return true;
-        case GGML_TYPE_Q6_K:   launch_few<GGML_TYPE_Q6_K>  (w, z, x, w_norm, inv_rms, dst, stream); return true;
-        case GGML_TYPE_Q5_K:   launch_few<GGML_TYPE_Q5_K>  (w, z, x, w_norm, inv_rms, dst, stream); return true;
-        case GGML_TYPE_Q4_K:   launch_few<GGML_TYPE_Q4_K>  (w, z, x, w_norm, inv_rms, dst, stream); return true;
-        case GGML_TYPE_IQ4_XS: launch_few<GGML_TYPE_IQ4_XS>(w, z, x, w_norm, inv_rms, dst, stream); return true;
-        case GGML_TYPE_F16:    launch_few<GGML_TYPE_F16>   (w, z, x, w_norm, inv_rms, dst, stream); return true;
-        case GGML_TYPE_BF16:   launch_few<GGML_TYPE_BF16>  (w, z, x, w_norm, inv_rms, dst, stream); return true;
+        case GGML_TYPE_Q8_0:   launch_few<GGML_TYPE_Q8_0>  (w, z, x, w_norm, inv_rms, dst, out, stream); return true;
+        case GGML_TYPE_Q6_K:   launch_few<GGML_TYPE_Q6_K>  (w, z, x, w_norm, inv_rms, dst, out, stream); return true;
+        case GGML_TYPE_Q5_K:   launch_few<GGML_TYPE_Q5_K>  (w, z, x, w_norm, inv_rms, dst, out, stream); return true;
+        case GGML_TYPE_Q4_K:   launch_few<GGML_TYPE_Q4_K>  (w, z, x, w_norm, inv_rms, dst, out, stream); return true;
+        case GGML_TYPE_IQ4_XS: launch_few<GGML_TYPE_IQ4_XS>(w, z, x, w_norm, inv_rms, dst, out, stream); return true;
+        case GGML_TYPE_F16:    launch_few<GGML_TYPE_F16>   (w, z, x, w_norm, inv_rms, dst, out, stream); return true;
+        case GGML_TYPE_BF16:   launch_few<GGML_TYPE_BF16>  (w, z, x, w_norm, inv_rms, dst, out, stream); return true;
         default:               return false;
     }
 }
@@ -517,14 +517,28 @@ bool ggml_cuda_hc_up_f16_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
     if (x->ne[1] != HC || x->ne[3] != 1 || n_embd % cfg_64::BV != 0 || w->ne[0] != K || w->ne[1] != HC*n_embd || !ggml_is_matrix(w) ||
             !ggml_is_contiguous(w) || z->type != GGML_TYPE_F32 || z->ne[0] != K || z->ne[1] != nt || !ggml_is_matrix(z) || !ggml_is_contiguous(z) ||
             x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || (uintptr_t) x->data % 16 != 0 || dst->type != GGML_TYPE_F32 ||
-            !ggml_is_contiguous(dst) || overlap(x, dst) || (w_norm != nullptr && overlap(w_norm, dst))) {
+            !ggml_is_contiguous(dst) || (uintptr_t) z->data % 16 != 0) {
         return false;
     }
 
-    // these read z while they write dst
-    const bool direct = !overlap(z, dst) && (uintptr_t) z->data % 16 == 0;
-    if (nt <= FEW_MAX && direct && try_few(w, z, x, w_norm, inv_rms, dst, ctx.stream())) {
+    // The kernels for up to 64 tokens read their inputs while they write dst. The kernels round differently, so the place of the tensors in
+    // memory must not choose between them: where dst lies over an input, the result goes to a buffer of its own first
+    const bool over_xw = overlap(x, dst) || (w_norm != nullptr && overlap(w_norm, dst));
+    const bool small   = nt <= TILE_MAX;
+    const bool aside   = small && (over_xw || overlap(z, dst));
+    if (over_xw && !small) {
+        return false;
+    }
+    ggml_cuda_pool_alloc<float> tmp(ctx.pool()); // the pool is a stack: before w16 and z16
+    float * out = aside ? tmp.alloc((size_t) ggml_nelements(dst)) : (float *) dst->data;
+    const auto finish = [&]() {
+        if (aside) {
+            CUDA_CHECK(cudaMemcpyAsync(dst->data, out, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, ctx.stream()));
+        }
         return true;
+    };
+    if (nt <= FEW_MAX && try_few(w, z, x, w_norm, inv_rms, dst, out, ctx.stream())) {
+        return finish();
     }
 
     args a = {};
@@ -534,15 +548,15 @@ bool ggml_cuda_hc_up_f16_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
     a.x             = (const float *) x->data;
     a.w_norm        = w_norm != nullptr ? (const float *) w_norm->data : nullptr;
     a.inv_rms       = inv_rms;
-    a.dst           = (float *) dst->data;
+    a.dst           = out;
     a.n_embd        = (int) n_embd;
     a.nt            = (int) nt;
     a.w_norm_stride = w_norm != nullptr && w_norm->ne[1] == HC ? (int) n_embd : 0;
     a.scale         = ggml_get_op_params_f32(dst, 0);
 
     const int arch = std::min(info.cc, ggml_cuda_highest_compiled_arch(info.cc));
-    if (nt <= TILE_MAX && direct && arch >= GGML_CUDA_CC_TURING && info.smpbo >= (size_t) (HC*TV + 32)*TR && try_tile(a, w->type, id, ctx.stream())) {
-        return true;
+    if (small && arch >= GGML_CUDA_CC_TURING && info.smpbo >= (size_t) (HC*TV + 32)*TR && try_tile(a, w->type, id, ctx.stream())) {
+        return finish();
     }
     if (arch < GGML_CUDA_CC_AMPERE || info.smpbo < (size_t) cfg_64::SMEM) {
         return false; // cp.async, fp16 tensor cores with k = 16, shared memory
@@ -569,7 +583,7 @@ bool ggml_cuda_hc_up_f16_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
         GGML_LOG_INFO("%s: gate projection (%s) and read of the hyper-connections in one launch, activations in F16 (GGML_CUDA_SRC1_F16)\n",
             __func__, ggml_type_name(w->type));
     }
-    return true;
+    return finish();
 }
 
 int ggml_cuda_try_fuse_hc_up_f16(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
