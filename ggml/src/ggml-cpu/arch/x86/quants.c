@@ -5279,4 +5279,230 @@ ggml_vec_dot_multi_t ggml_cpu_vec_dot_multi(enum ggml_type type) {
         default:               return NULL;
     }
 }
+
+// One q8_K column times many weight rows (one token): the column is arranged once, 32 bytes of weights hold the 64 values of two
+// 32-value halves, and each lane adds up the same products as in ggml_vec_dot_X_q8_K, so every result is bit-identical to it.
+#define GGML_VDR_MAX_NB 32 // blocks per row (the arranged column is on the stack)
+
+#define GGML_VDR_IQ4    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+#define GGML_VDR_IQ4_N  127, 104, 83, 65, 49, 35, 22, 10, -1, -13, -25, -38, -53, -69, -89, -113
+#define GGML_VDR_8X(a)  a, a + 1, a, a + 1, a, a + 1, a, a + 1, a, a + 1, a, a + 1, a, a + 1, a, a + 1
+#define GGML_VDR_SCALES(a, b) _mm256_setr_epi8(GGML_VDR_8X(a), GGML_VDR_8X(b)) // shuffle: scale a/2 in the low lane, b/2 in the high lane
+
+// acc + madd(a, b)
+GGML_VDM_INLINE __m256i ggml_vdr_madd(const __m256i acc, const __m256i a, const __m256i b) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    return _mm256_dpwssd_epi32(acc, a, b);
+#elif defined(__AVXVNNI__)
+    return _mm256_dpwssd_avx_epi32(acc, a, b);
+#else
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(a, b));
+#endif
+}
+
+// the 8 scales of an IQ4_XS block: 4 low bits from scales_l, 2 high bits from scales_h, minus 32
+GGML_VDM_INLINE __m128i ggml_vdr_scales_iq4_xs(const block_iq4_xs * x) {
+    int32_t l;
+    memcpy(&l, x->scales_l, sizeof(l));
+    const __m128i b  = _mm_cvtsi32_si128(l);
+    const __m128i lo = _mm_cvtepu8_epi16(_mm_and_si128(_mm_unpacklo_epi8(b, _mm_srli_epi16(b, 4)), _mm_set1_epi8(15)));
+    const __m128i up = _mm_mullo_epi16(_mm_set1_epi16((short) x->scales_h), _mm_setr_epi16(1 << 14, 1 << 12, 1 << 10, 1 << 8, 1 << 6, 1 << 4, 1 << 2, 1));
+    const __m128i hi = _mm_and_si128(_mm_srli_epi16(up, 10), _mm_set1_epi16(0x30));
+    return _mm_sub_epi16(_mm_or_si128(lo, hi), _mm_set1_epi16(32));
+}
+
+// 8 scales, then 8 mins, of 6 bits each (Q4_K, Q5_K); reads the 12 bytes of p and the 4 bytes behind them (the quants)
+GGML_VDM_INLINE __m128i ggml_vdr_scales_mins(const uint8_t * p) {
+    const __m128i v = _mm_loadu_si128((const __m128i *) p);
+    const __m128i a = _mm_srlv_epi32(_mm_shuffle_epi32(v, _MM_SHUFFLE(2, 1, 2, 0)), _mm_setr_epi32(0, 0, 0, 4));
+    const __m128i h = _mm_srli_epi32(_mm_shuffle_epi32(v, _MM_SHUFFLE(1, 1, 0, 0)), 2);
+    return _mm_or_si128(_mm_and_si128(a, _mm_setr_epi32(0x3f3f3f3f, 0x0f0f0f0f, 0x3f3f3f3f, 0x0f0f0f0f)),
+                        _mm_and_si128(h, _mm_setr_epi32(0, 0x30303030, 0, 0x30303030)));
+}
+
+#if defined(__AVX512BW__) && defined(__AVX512VBMI__) && defined(__AVX512VNNI__)
+// 512 bit: the sign of the activation is bit 4 of the table index, so the lookup gives the signed value
+static void ggml_vec_dot_iq4_xs_q8_K_rows(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, int nr) {
+    const int nb = n / QK_K;
+    const block_q8_K * GGML_RESTRICT y = vy;
+
+    const __m512i m4 = _mm512_set1_epi8(15);
+    const __m256i t0 = _mm256_setr_epi8(GGML_VDR_IQ4, GGML_VDR_IQ4_N);
+    const __m512i table = _mm512_inserti64x4(_mm512_castsi256_si512(t0), t0, 1);
+    const __m512i shuf[2] = {
+        _mm512_inserti64x4(_mm512_castsi256_si512(GGML_VDR_SCALES(0,  2)), GGML_VDR_SCALES( 4,  6), 1),
+        _mm512_inserti64x4(_mm512_castsi256_si512(GGML_VDR_SCALES(8, 10)), GGML_VDR_SCALES(12, 14), 1),
+    };
+
+    __m512i abs[GGML_VDR_MAX_NB][4], neg[GGML_VDR_MAX_NB][4];
+    for (int i = 0; i < nb; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            const __m512i q0 = _mm512_loadu_si512(y[i].qs + 128*j);
+            const __m512i q1 = _mm512_loadu_si512(y[i].qs + 128*j + 64);
+            const __m512i lo = _mm512_shuffle_i64x2(q0, q1, 0x88); // values of the low  nibbles
+            const __m512i hi = _mm512_shuffle_i64x2(q0, q1, 0xdd); // values of the high nibbles
+            abs[i][2*j]     = _mm512_abs_epi8(lo);
+            abs[i][2*j + 1] = _mm512_abs_epi8(hi);
+            neg[i][2*j]     = _mm512_maskz_set1_epi8(_mm512_movepi8_mask(lo), 16);
+            neg[i][2*j + 1] = _mm512_maskz_set1_epi8(_mm512_movepi8_mask(hi), 16);
+        }
+    }
+
+    for (int r = 0; r < nr; ++r) {
+        const block_iq4_xs * GGML_RESTRICT x = (const block_iq4_xs *) ((const char *) vx + r*bx);
+        __m256 acc = _mm256_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            const __m512i scales = _mm512_broadcast_i32x4(ggml_vdr_scales_iq4_xs(x + i));
+            __m512i suml = _mm512_setzero_si512();
+            __m512i sumh = _mm512_setzero_si512();
+            for (int j = 0; j < 2; ++j) {
+                const __m512i w  = _mm512_loadu_si512(x[i].qs + 64*j);
+                const __m512i k  = _mm512_shuffle_epi8(scales, shuf[j]);
+                // (w & 15) | neg
+                const __m512i vl = _mm512_permutexvar_epi8(_mm512_ternarylogic_epi64(w, m4, neg[i][2*j], 0xe2), table);
+                const __m512i vh = _mm512_permutexvar_epi8(_mm512_ternarylogic_epi64(_mm512_srli_epi16(w, 4), m4, neg[i][2*j + 1], 0xe2), table);
+                suml = _mm512_dpwssd_epi32(suml, _mm512_maddubs_epi16(abs[i][2*j],     vl), k);
+                sumh = _mm512_dpwssd_epi32(sumh, _mm512_maddubs_epi16(abs[i][2*j + 1], vh), k);
+            }
+            // suml: lanes 0..3 of the 256-bit sum in each quarter, sumh: lanes 4..7
+            const __m512i t  = _mm512_add_epi32(_mm512_shuffle_i64x2(suml, sumh, 0x88), _mm512_shuffle_i64x2(suml, sumh, 0xdd));
+            const __m256i tl = _mm512_castsi512_si256(t);
+            const __m256i th = _mm512_extracti64x4_epi64(t, 1);
+            const __m256i sum = _mm256_add_epi32(_mm256_permute2x128_si256(tl, th, 0x20), _mm256_permute2x128_si256(tl, th, 0x31));
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].d)*y[i].d), _mm256_cvtepi32_ps(sum), acc);
+        }
+        s[r] = hsum_float_8(acc);
+    }
+}
+#else
+static void ggml_vec_dot_iq4_xs_q8_K_rows(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, int nr) {
+    const int nb = n / QK_K;
+    const block_q8_K * GGML_RESTRICT y = vy;
+
+    const __m256i m4 = _mm256_set1_epi8(15);
+    const __m256i table = _mm256_setr_epi8(GGML_VDR_IQ4, GGML_VDR_IQ4);
+    const __m256i shuf[4] = { GGML_VDR_SCALES(0, 2), GGML_VDR_SCALES(4, 6), GGML_VDR_SCALES(8, 10), GGML_VDR_SCALES(12, 14) };
+
+    // the weight bytes of values 0..15 | 32..47 hold 16..31 | 48..63 in the high nibbles
+    __m256i val[GGML_VDR_MAX_NB][8], abs[GGML_VDR_MAX_NB][8];
+    for (int i = 0; i < nb; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            const __m256i q0 = _mm256_loadu_si256((const __m256i *) (y[i].qs + 64*j));
+            const __m256i q1 = _mm256_loadu_si256((const __m256i *) (y[i].qs + 64*j + 32));
+            val[i][2*j]     = _mm256_permute2x128_si256(q0, q1, 0x20);
+            val[i][2*j + 1] = _mm256_permute2x128_si256(q0, q1, 0x31);
+            abs[i][2*j]     = _mm256_abs_epi8(val[i][2*j]);
+            abs[i][2*j + 1] = _mm256_abs_epi8(val[i][2*j + 1]);
+        }
+    }
+
+    for (int r = 0; r < nr; ++r) {
+        const block_iq4_xs * GGML_RESTRICT x = (const block_iq4_xs *) ((const char *) vx + r*bx);
+        __m256 acc = _mm256_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            const __m256i scales = _mm256_broadcastsi128_si256(ggml_vdr_scales_iq4_xs(x + i));
+            __m256i suml = _mm256_setzero_si256();
+            __m256i sumh = _mm256_setzero_si256();
+            for (int j = 0; j < 4; ++j) {
+                const __m256i w  = _mm256_loadu_si256((const __m256i *) (x[i].qs + 32*j));
+                const __m256i k  = _mm256_shuffle_epi8(scales, shuf[j]);
+                const __m256i vl = _mm256_shuffle_epi8(table, _mm256_and_si256(w, m4));
+                const __m256i vh = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16(w, 4), m4));
+                suml = ggml_vdr_madd(suml, _mm256_maddubs_epi16(abs[i][2*j],     _mm256_sign_epi8(vl, val[i][2*j])),     k);
+                sumh = ggml_vdr_madd(sumh, _mm256_maddubs_epi16(abs[i][2*j + 1], _mm256_sign_epi8(vh, val[i][2*j + 1])), k);
+            }
+            const __m256i sum = _mm256_add_epi32(_mm256_permute2x128_si256(suml, sumh, 0x20), _mm256_permute2x128_si256(suml, sumh, 0x31));
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].d)*y[i].d), _mm256_cvtepi32_ps(sum), acc);
+        }
+        s[r] = hsum_float_8(acc);
+    }
+}
+#endif
+
+// Q4_K, and Q5_K with the fifth bits
+GGML_VDM_INLINE void ggml_vdr_qk_rows(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, int nr, const bool q5) {
+    const int nb = n / QK_K;
+    const block_q8_K * GGML_RESTRICT y = vy;
+
+    const __m256i m4  = _mm256_set1_epi8(15);
+    const __m256i m16 = _mm256_set1_epi8(16);
+    const __m256i shuf[8] = { GGML_VDR_SCALES(0, 0), GGML_VDR_SCALES( 2,  2), GGML_VDR_SCALES( 4,  4), GGML_VDR_SCALES( 6,  6),
+                              GGML_VDR_SCALES(8, 8), GGML_VDR_SCALES(10, 10), GGML_VDR_SCALES(12, 12), GGML_VDR_SCALES(14, 14) };
+
+    __m128i q8sums[GGML_VDR_MAX_NB]; // of 32 activations
+    for (int i = 0; i < nb; ++i) {
+        const __m256i b = _mm256_loadu_si256((const __m256i *) y[i].bsums);
+        q8sums[i] = _mm_hadd_epi16(_mm256_castsi256_si128(b), _mm256_extracti128_si256(b, 1));
+    }
+
+    for (int r = 0; r < nr; ++r) {
+        const block_q4_K * GGML_RESTRICT x4 = (const block_q4_K *) ((const char *) vx + r*bx);
+        const block_q5_K * GGML_RESTRICT x5 = (const block_q5_K *) ((const char *) vx + r*bx);
+        __m256 acc   = _mm256_setzero_ps();
+        __m128 acc_m = _mm_setzero_ps();
+        float  summs = 0.0f;
+        for (int i = 0; i < nb; ++i) {
+            const uint8_t * GGML_RESTRICT qs = q5 ? x5[i].qs : x4[i].qs;
+            const float d    =  y[i].d * GGML_CPU_FP16_TO_FP32(q5 ? x5[i].d    : x4[i].d);
+            const float dmin = -y[i].d * GGML_CPU_FP16_TO_FP32(q5 ? x5[i].dmin : x4[i].dmin);
+
+            const __m128i sm   = ggml_vdr_scales_mins(q5 ? x5[i].scales : x4[i].scales);
+            const __m128i prod = _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_unpackhi_epi64(sm, sm)), q8sums[i]);
+            if (q5) { // as in the dot products, Q5_K adds up the mins as integers, Q4_K as floats
+                const __m128i t = _mm_add_epi32(prod, _mm_unpackhi_epi64(prod, prod));
+                summs += dmin * _mm_cvtsi128_si32(_mm_add_epi32(t, _mm_shuffle_epi32(t, 1)));
+            } else {
+                acc_m = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m);
+            }
+
+            const __m256i scales = _mm256_broadcastsi128_si256(_mm_cvtepu8_epi16(sm));
+            const __m256i hbits  = q5 ? _mm256_loadu_si256((const __m256i *) x5[i].qh) : m4;
+            __m256i suml = _mm256_setzero_si256();
+            __m256i sumh = _mm256_setzero_si256();
+            for (int j = 0; j < 4; ++j) {
+                const __m256i w = _mm256_loadu_si256((const __m256i *) (qs + 32*j));
+                __m256i vl = _mm256_and_si256(w, m4);
+                __m256i vh = _mm256_and_si256(_mm256_srli_epi16(w, 4), m4);
+                if (q5) { // bits 2*j and 2*j + 1 of hbits to bit 4
+                    const __m256i bl = j < 2 ? _mm256_slli_epi16(hbits, 4 - 2*j) : _mm256_srli_epi16(hbits, 2*j - 4);
+                    const __m256i bh = j < 2 ? _mm256_slli_epi16(hbits, 3 - 2*j) : _mm256_srli_epi16(hbits, 2*j - 3);
+                    vl = _mm256_or_si256(vl, _mm256_and_si256(bl, m16));
+                    vh = _mm256_or_si256(vh, _mm256_and_si256(bh, m16));
+                }
+                const __m256i q0 = _mm256_loadu_si256((const __m256i *) (y[i].qs + 64*j));
+                const __m256i q1 = _mm256_loadu_si256((const __m256i *) (y[i].qs + 64*j + 32));
+                suml = ggml_vdr_madd(suml, _mm256_maddubs_epi16(vl, q0), _mm256_shuffle_epi8(scales, shuf[2*j]));
+                sumh = ggml_vdr_madd(sumh, _mm256_maddubs_epi16(vh, q1), _mm256_shuffle_epi8(scales, shuf[2*j + 1]));
+            }
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(suml, sumh)), acc);
+        }
+        if (q5) {
+            s[r] = hsum_float_8(acc) + summs;
+        } else {
+            acc_m = _mm_add_ps(acc_m, _mm_movehl_ps(acc_m, acc_m));
+            acc_m = _mm_add_ss(acc_m, _mm_movehdup_ps(acc_m));
+            s[r] = hsum_float_8(acc) + _mm_cvtss_f32(acc_m);
+        }
+    }
+}
+
+static void ggml_vec_dot_q4_K_q8_K_rows(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, int nr) {
+    ggml_vdr_qk_rows(n, s, vx, bx, vy, nr, false);
+}
+
+static void ggml_vec_dot_q5_K_q8_K_rows(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, int nr) {
+    ggml_vdr_qk_rows(n, s, vx, bx, vy, nr, true);
+}
+
+ggml_vec_dot_rows_t ggml_cpu_vec_dot_rows(enum ggml_type type, int64_t n) {
+    if (n > GGML_VDR_MAX_NB*QK_K) {
+        return NULL;
+    }
+    switch (type) {
+        case GGML_TYPE_IQ4_XS: return ggml_vec_dot_iq4_xs_q8_K_rows;
+        case GGML_TYPE_Q4_K:   return ggml_vec_dot_q4_K_q8_K_rows;
+        case GGML_TYPE_Q5_K:   return ggml_vec_dot_q5_K_q8_K_rows;
+        default:               return NULL;
+    }
+}
 #endif

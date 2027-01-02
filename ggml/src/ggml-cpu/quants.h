@@ -77,6 +77,12 @@ typedef void (*ggml_vec_dot_multi_t)(int n, float * GGML_RESTRICT s, const void 
 ggml_vec_dot_multi_t ggml_cpu_vec_dot_multi(enum ggml_type type);
 #endif
 
+// nr weight rows (bx bytes apart) of one column, each bit-identical to the single-row vec_dot (NULL: none for the type or for this n)
+typedef void (*ggml_vec_dot_rows_t)(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, int nr);
+#if defined(__AVX2__)
+ggml_vec_dot_rows_t ggml_cpu_vec_dot_rows(enum ggml_type type, int64_t n);
+#endif
+
 void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_ptq1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 void ggml_vec_dot_tq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);

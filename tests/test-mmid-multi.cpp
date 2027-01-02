@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-// CPU MUL_MAT_ID must match one ggml_vec_dot per (weight row, routed row) bitwise. The tiled kernels reorder sums, so the test
+// CPU MUL_MAT_ID and MUL_MAT must match one ggml_vec_dot per (weight row, routed row or column) bitwise. The tiled kernels reorder sums, so the test
 // turns them off unless GGML_CPU_TILED_MM is set; with them on, experts of 8+ rows get a relative bound instead.
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -135,6 +135,47 @@ static bool run_case(ggml_type type, int64_t K, int64_t M, int n_expert, int n_u
     return bad == 0;
 }
 
+// MUL_MAT with few columns against one ggml_vec_dot per (weight row, column), bit for bit
+static bool run_mat(ggml_type type, int64_t K, int64_t M, int n_cols, int n_batch, int n_threads, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    ggml_init_params ip = { /*.mem_size =*/ 64*1024*1024, /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ false };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * a = ggml_new_tensor_3d(ctx, type, K, M, n_batch);
+    ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, K, n_cols, n_batch, 2); // a is broadcast over the last dimension
+    std::vector<float> w((size_t) K*M*n_batch), imatrix(K, 1.0f);
+    for (float & v : w) {
+        v = nd(rng);
+    }
+    ggml_quantize_init(type);
+    ggml_quantize_chunk(type, w.data(), a->data, 0, M*n_batch, K, ggml_quantize_requires_imatrix(type) ? imatrix.data() : nullptr);
+    for (int64_t i = 0; i < ggml_nelements(b); ++i) {
+        ((float *) b->data)[i] = nd(rng)*(1.0f + 3.0f*(i % 97 == 0));
+    }
+    ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    ggml_graph_compute_with_ctx(ctx, gf, n_threads);
+
+    const ggml_type_traits_cpu * tr  = ggml_get_type_traits_cpu(type);
+    const ggml_type_traits_cpu * trv = ggml_get_type_traits_cpu(tr->vec_dot_type);
+    std::vector<uint8_t> q(ggml_row_size(tr->vec_dot_type, K));
+    int64_t bad = 0;
+    for (int64_t j = 0; j < ggml_nrows(b); ++j) {
+        trv->from_float((const float *) ((const char *) b->data + j*b->nb[1]), q.data(), K);
+        for (int64_t r = 0; r < M; ++r) {
+            float ref = 0.0f;
+            tr->vec_dot((int) K, &ref, 0, (const char *) a->data + (j/n_cols % n_batch)*a->nb[2] + r*a->nb[1], 0, q.data(), 0, 1);
+            bad += memcmp(&ref, (const char *) out->data + j*out->nb[1] + r*out->nb[0], sizeof(float)) != 0;
+        }
+    }
+    printf("%-8s K %5" PRId64 " M %4" PRId64 " MUL_MAT columns %d batch %d threads %d: %" PRId64 " differ %s\n",
+           ggml_type_name(type), K, M, n_cols, n_batch, n_threads, bad, bad == 0 ? "OK" : "FAIL");
+    ggml_free(ctx);
+    return bad == 0;
+}
+
 int main() {
     // read once per process, so set before the first graph
     const char * tiled_env = getenv("GGML_CPU_TILED_MM");
@@ -157,6 +198,18 @@ int main() {
             ok = run_case(t, K, 24, 64, 8, 3, false, 3, seed++) && ok;
             ok = run_case(t, K, 16, 4, 2, 9, true, 2, seed++) && ok;
             ok = run_case(t, K, 16, 6, 4, 5, false, 2, seed++, GGML_TYPE_BF16) && ok;
+        }
+    }
+    for (ggml_type t : { GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+        for (int64_t K : { 256, 2816, 8192, 8448 }) { // the kernels for many rows stop at 8192
+            ok = run_case(t, K, 21, 8, 8, 1, true, 3, seed++) && ok;
+            for (int n_cols : { 1, 2, 5, 18 }) {
+                if (g_tiled && n_cols >= 8) {
+                    continue;
+                }
+                ok = run_mat(t, K, 37, n_cols, 1, 1, seed++) && ok;
+                ok = run_mat(t, K, 133, n_cols, 2, 3, seed++) && ok;
+            }
         }
     }
     printf("%s\n", ok ? "test-mmid-multi: OK" : "test-mmid-multi: FAIL");
