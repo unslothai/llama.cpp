@@ -2116,7 +2116,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
 #if defined(__AVX2__)
     // decode each weight row once for up to 8 rows of this expert, bit-identical to the loop below; use_ref takes the loop
-    const ggml_vec_dot_multi_t vdm = ggml_cpu_mmid_multi && !use_ref && ir1_end - ir1_start >= 2 ? ggml_cpu_vec_dot_multi(type) : NULL;
+    const ggml_vec_dot_multi_t vdm = ggml_cpu_mmid_multi && !use_ref && dst->type == GGML_TYPE_F32 && ir1_end - ir1_start >= 2 ? ggml_cpu_vec_dot_multi(type) : NULL;
     if (vdm != NULL) {
         for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += 8) {
             const int nc = (int) MIN(8, ir1_end - iir1);

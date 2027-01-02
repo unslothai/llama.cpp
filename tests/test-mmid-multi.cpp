@@ -21,7 +21,7 @@ static int setenv(const char * name, const char * value, int /*overwrite*/) { re
 
 static bool g_tiled = false;
 
-static bool run_case(ggml_type type, int64_t K, int64_t M, int n_expert, int n_used, int n_tokens, bool shared_src1, int n_threads, uint32_t seed) {
+static bool run_case(ggml_type type, int64_t K, int64_t M, int n_expert, int n_used, int n_tokens, bool shared_src1, int n_threads, uint32_t seed, ggml_type type_dst = GGML_TYPE_F32) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
@@ -57,6 +57,7 @@ static bool run_case(ggml_type type, int64_t K, int64_t M, int n_expert, int n_u
         }
     }
 
+    ggml_set_compute_type(ctx, type_dst);
     ggml_tensor * out = ggml_mul_mat_id(ctx, as, b, ids);
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, out);
@@ -82,6 +83,9 @@ static bool run_case(ggml_type type, int64_t K, int64_t M, int n_expert, int n_u
             for (int64_t r = 0; r < M; ++r) {
                 float ref = 0.0f;
                 tr->vec_dot((int) K, &ref, 0, (const char *) as->data + e*as->nb[2] + r*as->nb[1], 0, q.data(), 0, 1);
+                if (type_dst == GGML_TYPE_BF16) {
+                    ref = ggml_bf16_to_fp32(ggml_fp32_to_bf16(ref));
+                }
                 refs[((size_t) t*n_used + u)*M + r] = ref;
                 ref_max = std::max(ref_max, std::fabs(ref));
             }
@@ -95,7 +99,8 @@ static bool run_case(ggml_type type, int64_t K, int64_t M, int n_expert, int n_u
             const bool tol = g_tiled && cnt[e] >= 8;
             for (int64_t r = 0; r < M; ++r) {
                 const float ref = refs[((size_t) t*n_used + u)*M + r];
-                const float got = *(const float *) ((const char *) out->data + r*out->nb[0] + u*out->nb[1] + t*out->nb[2]);
+                const char * p = (const char *) out->data + r*out->nb[0] + u*out->nb[1] + t*out->nb[2];
+                const float got = type_dst == GGML_TYPE_BF16 ? ggml_bf16_to_fp32(*(const ggml_bf16_t *) p) : *(const float *) p;
                 bool ok;
                 if (tol) {
                     const float rel = std::fabs(got - ref) / std::max(ref_max, 1e-30f);
@@ -119,8 +124,8 @@ static bool run_case(ggml_type type, int64_t K, int64_t M, int n_expert, int n_u
     for (int c : cnt) {
         rows_per_expert_max = std::max(rows_per_expert_max, c);
     }
-    printf("%-8s K %5" PRId64 " M %4" PRId64 " experts %d used %d tokens %3d%s threads %d: %" PRId64 " / %" PRId64 " bitwise (max rows per expert %d) %s",
-           ggml_type_name(type), K, M, n_expert, n_used, n_tokens, shared_src1 ? " shared-src1" : "", n_threads, n - bad, n, rows_per_expert_max,
+    printf("%-8s K %5" PRId64 " M %4" PRId64 " experts %d used %d tokens %3d%s%s threads %d: %" PRId64 " / %" PRId64 " bitwise (max rows per expert %d) %s",
+           ggml_type_name(type), K, M, n_expert, n_used, n_tokens, shared_src1 ? " shared-src1" : "", type_dst == GGML_TYPE_BF16 ? " to bf16" : "", n_threads, n - bad, n, rows_per_expert_max,
            bad == 0 ? "OK" : "FAIL");
     if (n_tol > 0) {
         printf(" (%" PRId64 " in tiled experts against the bound, max |got - ref| / max |ref| %.3g)", n_tol, rel_max);
@@ -151,6 +156,7 @@ int main() {
             ok = run_case(t, K, 40, 6, 4, 37, false, 4, seed++) && ok;
             ok = run_case(t, K, 24, 64, 8, 3, false, 3, seed++) && ok;
             ok = run_case(t, K, 16, 4, 2, 9, true, 2, seed++) && ok;
+            ok = run_case(t, K, 16, 6, 4, 5, false, 2, seed++, GGML_TYPE_BF16) && ok;
         }
     }
     printf("%s\n", ok ? "test-mmid-multi: OK" : "test-mmid-multi: FAIL");
