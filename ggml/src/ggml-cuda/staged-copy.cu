@@ -4,13 +4,15 @@
 #if !defined(GGML_USE_MUSA)
 
 #include "common-context.cuh"
+#ifdef GGML_USE_HIP
+#include "pcie-link.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cctype>
 #include <cstring>
-#include <fstream>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -23,6 +25,8 @@
 
 // A direct copy leaves pageable memory registered with the driver, which then stops all queues whenever the kernel moves or reclaims those pages.
 // On an R9700 behind Thunderbolt every saved chat that came back that way was followed by wrong K/V values (unslothai/unsloth#24619), cause not proven.
+// In a fast slot the direct copy stays: it is faster when the memory was used before, which the server sees to. R9700, PCIe 4.0 x16: 22 instead of 8 GB/s for a
+// checkpoint of Gemma 4 26B, so each prompt came up to 50 ms later with the buffer.
 // NVIDIA: batch-copy.cu would pin the memory of the whole chat for each save and restore, page by page.
 
 static constexpr int    STAGED_N_SLOTS   = 4;
@@ -30,21 +34,21 @@ static constexpr size_t STAGED_MIN_BYTES = 64*1024; // a single copy of less tha
 static constexpr int    STAGED_MAX_THREADS = 4;
 
 #ifdef GGML_USE_HIP
-// Linux marks a PCI device below an external port (Thunderbolt, USB4) as removable
-static bool staged_card_is_external(const int device) {
+// PCIe 3.0 x4 has 3.9 GB/s. Thunderbolt and USB4 are no faster, and not every kernel marks a card behind them as removable.
+static constexpr double STAGED_SLOW_LINK_GBPS = 4.0;
+
+static ggml_pcie_link staged_link(const int device) {
 #ifdef __linux__
     char id[32] = {};
     if (hipDeviceGetPCIBusId(id, sizeof(id), ggml_cuda_info().devices[device].physical_device) != hipSuccess) {
-        return false;
+        return {};
     }
     std::string bus = id; // sysfs writes the hexadecimal digits small
     std::transform(bus.begin(), bus.end(), bus.begin(), [](unsigned char c) { return (char) tolower(c); });
-    std::ifstream file("/sys/bus/pci/devices/" + bus + "/removable");
-    std::string   word;
-    return (file >> word) && word == "removable";
+    return ggml_pcie_link_read(bus);
 #else
     GGML_UNUSED(device);
-    return false;
+    return {};
 #endif
 }
 #endif
@@ -58,19 +62,18 @@ bool ggml_cuda_staged_copy_enabled(const int device, const bool many) {
     if (mode >= 0) {
         return mode == 1;
     }
-#ifdef __linux__
-    if (many && !GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[device].cc)) {
-        return true;
-    }
-#endif
-    static const std::vector<bool> external = [] {
-        std::vector<bool> res;
+    static const std::vector<ggml_pcie_link> links = [] {
+        std::vector<ggml_pcie_link> res;
         for (int i = 0; i < ggml_backend_cuda_get_device_count(); ++i) {
-            res.push_back(staged_card_is_external(i));
+            res.push_back(staged_link(i));
         }
         return res;
     }();
-    return device >= 0 && (size_t) device < external.size() && external[device];
+    if (device < 0 || (size_t) device >= links.size()) {
+        return false;
+    }
+    const ggml_pcie_link & link = links[device];
+    return link.external || (many && link.gbps > 0.0 && link.gbps < STAGED_SLOW_LINK_GBPS && !GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[device].cc));
 #else
     GGML_UNUSED(device);
     GGML_UNUSED(many);

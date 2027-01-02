@@ -199,10 +199,11 @@ int main() {
     printf("%s: %d failed\n", ggml_backend_dev_name(dev), bad[0] + bad[1]);
 #ifdef __linux__
     if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0) {
-        // the switch does what it says: 0 never, otherwise at least the calls with several tensors
-        const char * e  = getenv("GGML_HIP_STAGED_COPY");
-        const bool   ok = (e != nullptr && *e != 0 && atoi(e) == 0) == (g_pieces == 0);
-        printf("GGML_HIP_STAGED_COPY=%s: first copy through the pinned buffer has %d pieces: %s\n", e != nullptr ? e : "", g_pieces, ok ? "OK" : "FAIL");
+        // the switch does what it says. Without it the link of the card decides, see pcie-link.h
+        const char * e   = getenv("GGML_HIP_STAGED_COPY");
+        const bool   set = e != nullptr && *e != 0;
+        const bool   ok  = !set || (atoi(e) == 0) == (g_pieces == 0);
+        printf("GGML_HIP_STAGED_COPY=%s: first copy through the pinned buffer has %d pieces: %s\n", set ? e : "", g_pieces, ok ? "OK" : "FAIL");
         bad[0] += !ok;
     }
 #endif

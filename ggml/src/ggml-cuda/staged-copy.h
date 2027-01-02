@@ -10,8 +10,8 @@ struct ggml_cuda_staged_seg {
 };
 
 // HIP: copies between a card and pageable host memory go through one pinned buffer (GGML_HIP_STAGED_COPY_MIB, default 8), see staged-copy.cu
-// By default on Linux: saved chats and checkpoints (`many`: several tensors in one call) on every card but RDNA2, and single tensors too on a card behind
-// Thunderbolt / USB4. GGML_HIP_STAGED_COPY=1 / 0: every copy / none
+// By default only on Linux and where the link is slow: every copy on a card behind Thunderbolt / USB4, saved chats and checkpoints (`many`: several tensors in
+// one call) also on a card with PCIe 3.0 x4 or less (not RDNA2). GGML_HIP_STAGED_COPY=1 / 0: every copy / none
 // false: nothing was copied, the caller copies directly
 bool ggml_cuda_staged_copy(int device, bool to_host, const ggml_cuda_staged_seg * segs, size_t n_segs, bool many);
 bool ggml_cuda_staged_copy_enabled(int device, bool many);
