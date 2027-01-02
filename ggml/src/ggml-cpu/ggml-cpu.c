@@ -2116,7 +2116,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
 #if defined(__AVX2__)
     // decode each weight row once for up to 8 rows of this expert, bit-identical to the loop below; use_ref takes the loop
-    const ggml_vec_dot_multi_t vdm = ggml_cpu_mmid_multi && !use_ref && ir1_end - ir1_start >= 2 ? ggml_cpu_vec_dot_multi(type) : NULL;
+    const ggml_vec_dot_multi_t vdm = ggml_cpu_mmid_multi && !use_ref && dst->type == GGML_TYPE_F32 && ir1_end - ir1_start >= 2 ? ggml_cpu_vec_dot_multi(type) : NULL;
     if (vdm != NULL) {
         for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += 8) {
             const int nc = (int) MIN(8, ir1_end - iir1);
@@ -2331,7 +2331,7 @@ static bool ggml_cpu_mmid_try_local(
     const bool broadcast = k == 2048 && rows == 512 && x->ne[1] == 1 &&
         (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K);
     if ((!down && !broadcast) || params->use_ref || nth < 2 || ggml_is_numa() ||
-            dst->src[3] || dst->src[4] || x->type != GGML_TYPE_F32 ||
+            dst->src[3] || dst->src[4] || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
             ids->ne[0] != 8 || ids->ne[1] != 1 ||
             type_traits_cpu[w->type].vec_dot_type != GGML_TYPE_Q8_K) {
         return false;
