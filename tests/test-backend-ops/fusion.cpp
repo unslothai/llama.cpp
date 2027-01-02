@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -1381,6 +1383,7 @@ struct test_hc_mix2 : public test_case {
     const int64_t n_lo;
     const int64_t n_tokens;
     const ggml_type type_up;
+    const bool      up_f16; // the up product asks for activations in F16
 
     ggml_tensor * lo_inject = nullptr;
     ggml_tensor * mixed     = nullptr;
@@ -1397,11 +1400,12 @@ struct test_hc_mix2 : public test_case {
     double max_nmse_err() override { return 2e-3; }
 
     std::string vars() override {
-        return VARS_TO_STR5(n_embd, hc, n_lo, n_tokens, type_up);
+        return VARS_TO_STR6(n_embd, hc, n_lo, n_tokens, type_up, up_f16);
     }
 
-    test_hc_mix2(int64_t n_embd = 2048, int64_t hc = 4, int64_t n_lo = 256, int64_t n_tokens = 5, ggml_type type_up = GGML_TYPE_Q8_0)
-        : n_embd(n_embd), hc(hc), n_lo(n_lo), n_tokens(n_tokens), type_up(type_up) {}
+    test_hc_mix2(int64_t n_embd = 2048, int64_t hc = 4, int64_t n_lo = 256, int64_t n_tokens = 5, ggml_type type_up = GGML_TYPE_Q8_0,
+            bool up_f16 = false)
+        : n_embd(n_embd), hc(hc), n_lo(n_lo), n_tokens(n_tokens), type_up(type_up), up_f16(up_f16) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
@@ -1420,6 +1424,9 @@ struct test_hc_mix2 : public test_case {
         ggml_set_name(lo_inject, "lo_inject");
         ggml_tensor * lo = ggml_silu(ctx, ggml_view_2d(ctx, lo_inject, n_lo, n_tokens, lo_inject->nb[1], 0));
         ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+        if (up_f16) {
+            ggml_prec_set_src(gate, GGML_PREC_F16, 1);
+        }
 
         mixed = ggml_dsv4_hc_pre_gated(ctx,
                 ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
@@ -1428,6 +1435,55 @@ struct test_hc_mix2 : public test_case {
         return mixed;
     }
 };
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2027 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// the gate projection of a hyper-connection read with activations in F16 (ggml_prec_set_src), alone or with the gated read: 8-bit activations
+// land two orders of magnitude above the tolerance of CUDA
+struct test_hc_up_f16 : public test_case {
+    const ggml_type type_up;
+    const int64_t   n_tokens;
+    const bool      read;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_UP_F16";
+    }
+
+    bool run_whole_graph() override { return true; }
+    // the other backends, and the CPU with more than 8 columns, may still round the activations to 8 bits
+    double max_nmse_err(ggml_backend_t backend) override {
+        ggml_backend_dev_t dev    = ggml_backend_get_device(backend);
+        const bool         strict = (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && n_tokens <= 8) ||
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
+        return !strict ? 2e-3 : type_up == GGML_TYPE_BF16 ? 1e-5 : 1e-6;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(type_up, n_tokens, read);
+    }
+
+    test_hc_up_f16(ggml_type type_up, int64_t n_tokens, bool read) : type_up(type_up), n_tokens(n_tokens), read(read) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, n_tokens);
+        ggml_set_name(lo, "lo");
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, type_up, 256, 4*2048);
+        ggml_set_name(w_up, "w_up");
+
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
+        ggml_prec_set_src(gate, GGML_PREC_F16, 1);
+        if (!read) {
+            return gate;
+        }
+        return ggml_dsv4_hc_pre_gated(ctx, ggml_scale(ctx, x, 0.5f), ggml_reshape_3d(ctx, gate, 2048, 4, n_tokens), 0.25f);
+    }
+};
+// SPDX-SnippetEnd
 
 // SNAKE activation fusion: y = x + sin(a*x)^2 * inv_b
 // CUDA backend matches the naive 5-op chain (mul, sin, sqr, mul, add)
@@ -2355,6 +2411,7 @@ struct test_hc_mix_fused : public test_case {
     const int64_t n_tokens;
     const bool    post;
     const ggml_type type_up;
+    const bool    up_f16; // the up product asks for activations in F16
 
     ggml_tensor * xpost = nullptr;
     ggml_tensor * xn    = nullptr;
@@ -2363,7 +2420,7 @@ struct test_hc_mix_fused : public test_case {
     ggml_tensor * mm    = nullptr;
 
     std::string vars() override {
-        return VARS_TO_STR6(n_embd, hc, lr, n_tokens, post, type_up);
+        return VARS_TO_STR7(n_embd, hc, lr, n_tokens, post, type_up, up_f16);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -2385,8 +2442,8 @@ struct test_hc_mix_fused : public test_case {
     double max_nmse_err() override { return type_up == GGML_TYPE_Q8_0 ? 5e-4 : 2e-3; }
 
     test_hc_mix_fused(int64_t n_embd = 2048, int64_t hc = 4, int64_t lr = 256, int64_t n_tokens = 1, bool post = false,
-            ggml_type type_up = GGML_TYPE_Q8_0)
-        : n_embd(n_embd), hc(hc), lr(lr), n_tokens(n_tokens), post(post), type_up(type_up) {}
+            ggml_type type_up = GGML_TYPE_Q8_0, bool up_f16 = false)
+        : n_embd(n_embd), hc(hc), lr(lr), n_tokens(n_tokens), post(post), type_up(type_up), up_f16(up_f16) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hc_dim = n_embd*hc;
@@ -2414,6 +2471,9 @@ struct test_hc_mix_fused : public test_case {
         ggml_tensor * lo     = ggml_silu(ctx, ggml_view_2d(ctx, m, lr, n_tokens, m->nb[1], 0));
         ggml_tensor * inject = ggml_view_2d(ctx, m, hc, n_tokens, m->nb[1], ggml_row_size(m->type, lr));
         ggml_tensor * gate   = ggml_mul_mat(ctx, w_up, lo);
+        if (up_f16) {
+            ggml_prec_set_src(gate, GGML_PREC_F16, 1);
+        }
         mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
             ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f / (float) hc);
         ggml_set_name(mixed, "mixed");
@@ -8642,6 +8702,28 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (ggml_type type_up : {GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
         for (int64_t n_tokens : { 5, 6, 7, 8, 9 }) {
             test_cases.emplace_back(new test_hc_mix2(2048, 4, 256, n_tokens, type_up));
+        }
+    }
+
+    for (ggml_type type_up : {GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int64_t n_tokens : { 1, 2, 3, 8, 9, 16, 65, 200 }) {
+            for (bool read : { false, true }) {
+                test_cases.emplace_back(new test_hc_up_f16(type_up, n_tokens, read));
+            }
+        }
+    }
+    for (ggml_type type_up : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int64_t n_tokens : { 1, 2, 5, 8 }) {
+            test_cases.emplace_back(new test_hc_mix2(2048, 4, 256, n_tokens, type_up));
+        }
+        for (bool post : {false, true}) {
+            test_cases.emplace_back(new test_hc_mix_fused(2048, 4, 256, 1, post, type_up));
+        }
+    }
+    for (ggml_type type_up : {GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
+        for (int64_t n_tokens : { 1, 3, 70 }) {
+            test_cases.emplace_back(new test_hc_mix2(2048, 4, 256, n_tokens, type_up, true));
+            test_cases.emplace_back(new test_hc_mix_fused(2048, 4, 256, n_tokens, true, type_up, true));
         }
     }
 

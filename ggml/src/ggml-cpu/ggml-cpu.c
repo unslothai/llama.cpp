@@ -3003,10 +3003,120 @@ static void ggml_compute_forward_mul_mat_id(
 
 /////////////////////////////////
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2027 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// A MUL_MAT of quantized weights that asks for src1 in F16 (ggml_prec_set_src): every src1 column becomes two, its 8-bit form and what that form
+// leaves out, which goes through the same 8-bit kernels with a scale of its own. The sum of the two products has the error of about 15 bits, in
+// every weight layout (repack, AMX, KleidiAI). It is on for up to 8 columns: with the long batches of prompts it takes about 5 % more time.
+// GGML_CPU_SRC1_F16=1: for every batch, 0: off, read once in ggml_cpu_init().
+#define GGML_CPU_SRC1_F16_COLS  32
+#define GGML_CPU_SRC1_F16_MAX_K 1024
+static int64_t ggml_cpu_src1_f16_max_ncols = 8;
+
+static bool ggml_cpu_src1_f16(const struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    if (dst->op != GGML_OP_MUL_MAT || ggml_prec_get_src(dst, 1) != GGML_PREC_F16 || ggml_cpu_src1_f16_max_ncols == 0) {
+        return false;
+    }
+    if (!ggml_is_quantized(src0->type) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || dst->src[2] != NULL || dst->src[3] != NULL ||
+        ggml_get_op_params_i32(dst, 1) != GGML_HINT_NONE || !ggml_is_matrix(src0) || !ggml_is_matrix(src1) || src1->nb[0] != sizeof(float) ||
+        dst->nb[0] != sizeof(float) || src0->ne[0] > GGML_CPU_SRC1_F16_MAX_K) {
+        return false;
+    }
+    const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
+    return vec_dot_type == GGML_TYPE_Q8_0 || vec_dot_type == GGML_TYPE_Q8_K;
+}
+
+// the product over the columns of both forms, src1 and dst in the work buffer
+static void ggml_cpu_src1_f16_inner(const struct ggml_tensor * dst, const int64_t ncols, void * wdata, struct ggml_tensor * src1_2, struct ggml_tensor * dst_2) {
+    *src1_2 = *dst->src[1];
+    *dst_2  = *dst;
+    src1_2->data  = wdata;
+    dst_2->data   = (char *) wdata + GGML_PAD(2*GGML_CPU_SRC1_F16_COLS*src1_2->ne[0]*sizeof(float), 64);
+    dst_2->src[1] = src1_2;
+    ggml_prec_set_src(dst_2, GGML_PREC_UNDEFINED, 1);
+    struct ggml_tensor * ts[2] = { src1_2, dst_2 };
+    for (int i = 0; i < 2; ++i) {
+        ts[i]->ne[1]     = 2*ncols;
+        ts[i]->nb[1]     = ts[i]->ne[0]*sizeof(float);
+        ts[i]->nb[2]     = ts[i]->nb[1]*ts[i]->ne[1];
+        ts[i]->nb[3]     = ts[i]->nb[2];
+        ts[i]->view_src  = NULL;
+        ts[i]->view_offs = 0;
+    }
+}
+
+static size_t ggml_cpu_src1_f16_wsize(const struct ggml_tensor * dst) {
+    return GGML_PAD(2*GGML_CPU_SRC1_F16_COLS*dst->src[1]->ne[0]*sizeof(float), 64) + GGML_PAD(2*GGML_CPU_SRC1_F16_COLS*dst->ne[0]*sizeof(float), 64);
+}
+
+static void ggml_compute_forward_mul_mat_src1_f16(struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src1 = dst->src[1];
+    const int64_t K = src1->ne[0], M = dst->ne[0], N = dst->ne[1];
+    const int ith = params->ith, nth = params->nth;
+
+    const enum ggml_type    vec_dot_type = type_traits_cpu[dst->src[0]->type].vec_dot_type;
+    ggml_from_float_t const from_float   = type_traits_cpu[vec_dot_type].from_float;
+
+    struct ggml_compute_params inner = *params;
+    inner.wdata = (char *) params->wdata + ggml_cpu_src1_f16_wsize(dst);
+    inner.wsize = params->wsize - ggml_cpu_src1_f16_wsize(dst);
+
+    for (int64_t j0 = 0; j0 < N; j0 += GGML_CPU_SRC1_F16_COLS) {
+        const int64_t nc = MIN(GGML_CPU_SRC1_F16_COLS, N - j0);
+        struct ggml_tensor src1_2, dst_2;
+        ggml_cpu_src1_f16_inner(dst, nc, params->wdata, &src1_2, &dst_2);
+
+        for (int64_t j = ith; j < nc; j += nth) {
+            const float * x  = (const float *) ((const char *) src1->data + (j0 + j)*src1->nb[1]);
+            float       * hi = (float *) src1_2.data + j*K;
+            float       * lo = (float *) src1_2.data + (nc + j)*K;
+            union {
+                block_q8_0 q8_0[GGML_CPU_SRC1_F16_MAX_K/QK8_0];
+                block_q8_K q8_K[GGML_CPU_SRC1_F16_MAX_K/QK_K];
+            } q;
+            from_float(x, &q, K);
+            for (int64_t k = 0; k < K; ++k) {
+                hi[k] = vec_dot_type == GGML_TYPE_Q8_0 ? GGML_CPU_FP16_TO_FP32(q.q8_0[k/QK8_0].d)*q.q8_0[k/QK8_0].qs[k%QK8_0]
+                                                       : q.q8_K[k/QK_K].d*q.q8_K[k/QK_K].qs[k%QK_K];
+                lo[k] = x[k] - hi[k];
+            }
+        }
+        ggml_barrier(params->threadpool);
+
+        if (!ggml_cpu_extra_compute_forward(&inner, &dst_2)) {
+            ggml_compute_forward_mul_mat(&inner, &dst_2);
+        }
+        ggml_barrier(params->threadpool);
+
+        const int64_t i0 = GGML_PAD(M*ith/nth, 16), i1 = MIN(M, GGML_PAD(M*(ith + 1)/nth, 16));
+        for (int64_t j = 0; j < nc && i0 < i1; ++j) {
+            const float * a = (const float *) dst_2.data + j*M;
+            const float * b = (const float *) dst_2.data + (nc + j)*M;
+            float       * d = (float *) ((char *) dst->data + (j0 + j)*dst->nb[1]);
+            for (int64_t i = i0; i < i1; ++i) {
+                d[i] = a[i] + b[i];
+            }
+        }
+        if (j0 + nc < N) {
+            ggml_barrier(params->threadpool);
+        }
+    }
+}
+// SPDX-SnippetEnd
+
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
     GGML_ASSERT(params);
 
     if (tensor->op == GGML_OP_NONE || ggml_is_empty(tensor)) {
+        return;
+    }
+
+    if (ggml_cpu_src1_f16(tensor) && (tensor->ne[1] <= ggml_cpu_src1_f16_max_ncols || params->use_ref)) {
+        ggml_compute_forward_mul_mat_src1_f16(params, tensor);
         return;
     }
 
@@ -4118,6 +4228,7 @@ struct ggml_cplan ggml_graph_plan(
 #endif
 
     size_t work_size = 0;
+    bool   src1_f16  = false;
 
     struct ggml_cplan cplan;
     memset(&cplan, 0, sizeof(struct ggml_cplan));
@@ -4138,6 +4249,16 @@ struct ggml_cplan ggml_graph_plan(
         max_tasks = MAX(max_tasks, n_tasks);
 
         size_t cur = 0;
+
+        // a node that may take the two forms of src1 is measured twice, the second time as it is
+        src1_f16 = !src1_f16 && ggml_cpu_src1_f16(node);
+        size_t src1_f16_size = 0;
+        struct ggml_tensor src1_2, dst_2;
+        if (src1_f16) {
+            src1_f16_size = ggml_cpu_src1_f16_wsize(node);
+            ggml_cpu_src1_f16_inner(node, MIN(GGML_CPU_SRC1_F16_COLS, node->ne[1]), NULL, &src1_2, &dst_2);
+            node = &dst_2;
+        }
 
         if (!ggml_cpu_extra_work_size(n_threads, node, &cur)) {
             switch (node->op) {
@@ -4339,7 +4460,10 @@ struct ggml_cplan ggml_graph_plan(
             }
         }
 
-        work_size = MAX(work_size, cur);
+        work_size = MAX(work_size, cur + src1_f16_size);
+        if (src1_f16) {
+            --i;
+        }
     }
 
     if (work_size > 0) {
@@ -5690,6 +5814,10 @@ void ggml_cpu_init(void) {
             ggml_cpu_mmid_multi = env == NULL || atoi(env) != 0;
             env = getenv("GGML_CPU_DOT_ROWS");
             ggml_cpu_dot_rows = env == NULL || atoi(env) != 0;
+            env = getenv("GGML_CPU_SRC1_F16");
+            if (env != NULL && *env != '\0') {
+                ggml_cpu_src1_f16_max_ncols = atoi(env) != 0 ? INT64_MAX : 0;
+            }
         }
 
         {

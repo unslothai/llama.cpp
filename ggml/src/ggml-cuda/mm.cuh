@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common-context.cuh"
@@ -73,6 +75,10 @@ bool ggml_cuda_mul_mat_q_join_packed(const ggml_backend_cuda_context & ctx, cons
 // The src1 precision of MMQ: GGML_PREC_Q4 for MXFP4 and NVFP4 on Blackwell unless the precision is GGML_PREC_Q8, else GGML_PREC_Q8.
 // GGML_CUDA_MMQ_PREC, if set, replaces prec_requested. prec_requested must pass ggml_cuda_mmq_prec_src1_supported (asserted).
 ggml_prec ggml_cuda_mmq_get_prec_src1(ggml_type type, ggml_prec prec_requested, int cc);
+
+// Whether a MUL_MAT of quantized weights that asks for GGML_PREC_F16 on src1 gets it, default on for NVIDIA. GGML_CUDA_SRC1_F16=0, HIP and MUSA:
+// the request is ignored and src1 is rounded to 8 bits, as without it.
+bool ggml_cuda_src1_f16_enabled();
 
 // Whether MMQ takes this src1 precision request: UNDEFINED, Q8 or Q4 after the GGML_CUDA_MMQ_PREC override.
 bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);

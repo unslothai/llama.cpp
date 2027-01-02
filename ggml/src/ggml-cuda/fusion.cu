@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "mmvq-wide.h"
 #include "u4.cuh"
 #include "common-arch.cuh"
@@ -21,6 +23,7 @@
 #include "gated_delta_net.cuh"
 #include "hc-mix.cuh"
 #include "hc-streams.cuh"
+#include "hc-up-f16.cuh"
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmid.cuh"
@@ -199,6 +202,9 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                              (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
 
     if (src0->type == GGML_TYPE_Q4_U) { // see ggml_cuda_u4_try_fuse
+        return false;
+    }
+    if (!ggml_cuda_mmq_prec_src1_supported(ggml_prec_get_src(tensor, 1))) { // src1 must not be rounded to 8 bits
         return false;
     }
 
@@ -2724,6 +2730,9 @@ static bool ggml_cuda_hc_prompt_mmq_type_supported(const ggml_tensor * mm, const
         return false;
     }
     const ggml_prec prec_req = ggml_prec_get_src(mm, 1);
+    if (!require_q8 && prec_req == GGML_PREC_F16 && ggml_cuda_src1_f16_enabled()) {
+        return true; // ggml_cuda_hc_prompt_up_f16
+    }
     if (!ggml_cuda_mmq_prec_src1_supported(prec_req)) {
         return false;
     }
@@ -3021,6 +3030,21 @@ static int ggml_hip_try_fuse_hc_post_mix2(ggml_backend_cuda_context * cuda_ctx, 
 }
 #endif // defined(GGML_USE_HIP)
 
+// the gate projection and the read of a match whose up weight asks for activations in F16
+static bool ggml_cuda_hc_prompt_up_f16(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int last, const ggml_cuda_hc_prompt_match & m,
+        const float * hc_scales) {
+    if (ggml_prec_get_src(m.mm_up, 1) != GGML_PREC_F16 || !ggml_cuda_src1_f16_enabled()) {
+        return false;
+    }
+    const bool fuse = cgraph->nodes[last] == m.hc_pre && cgraph->nodes[last - 1] == m.g3 && cgraph->nodes[last - 2] == m.mm_up &&
+        ggml_node_get_use_count(cgraph, last - 1) == 1 && !(m.g3->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_has_n_uses(cgraph, last - 2, 1);
+    if (!fuse || !ggml_cuda_hc_up_f16_try(ctx, m.mm_up->src[0], m.silu, m.x_in, m.w_norm, hc_scales, m.hc_pre)) {
+        ggml_cuda_op_mul_mat(ctx, m.mm_up);
+        ggml_cuda_op_dsv4_hc_pre_scaled(ctx, m.x_in, m.g3, m.w_norm, hc_scales, m.hc_pre);
+    }
+    return true;
+}
+
 static int ggml_cuda_try_fuse_hc_prompt(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
     const int device = cuda_ctx->device;
     ggml_cuda_hc_prompt_match m;
@@ -3101,7 +3125,12 @@ static int ggml_cuda_try_fuse_hc_prompt(ggml_backend_cuda_context * cuda_ctx, gg
                     m.mm_down->src[0]->type, xn_q8_1.get(), hc_scales.get(), /*linear =*/ true);
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, m.mm_down->src[0], m.xn2, nullptr, m.mm_down, nullptr, xn_q8_1.get());
         }
-        if (ggml_cuda_op_scale_silu_q8_1_supported(m.sc_down, m.silu)) {
+        bool read_done = false;
+        if (ggml_prec_get_src(m.mm_up, 1) == GGML_PREC_F16 && ggml_cuda_src1_f16_enabled()) {
+            ggml_cuda_op_scale(*cuda_ctx, m.sc_down);
+            ggml_cuda_op_silu(*cuda_ctx, m.silu);
+            read_done = ggml_cuda_hc_prompt_up_f16(*cuda_ctx, cgraph, i + m.n_nodes - 1, m, hc_scales.get());
+        } else if (ggml_cuda_op_scale_silu_q8_1_supported(m.sc_down, m.silu)) {
             const int  i_silu = i + m.n_nodes - 4; // SILU, MUL_MAT(up), RESHAPE, DSV4_HC_PRE end the match
             GGML_ASSERT(cgraph->nodes[i_silu] == m.silu);
             const bool store  = !ggml_node_has_n_uses(cgraph, i_silu, 1);
@@ -3113,7 +3142,9 @@ static int ggml_cuda_try_fuse_hc_prompt(ggml_backend_cuda_context * cuda_ctx, gg
             ggml_cuda_op_silu(*cuda_ctx, m.silu);
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, m.mm_up->src[0], m.silu, nullptr, m.mm_up);
         }
-        ggml_cuda_op_dsv4_hc_pre_scaled(*cuda_ctx, m.x_in, m.g3, m.w_norm, hc_scales.get(), m.hc_pre);
+        if (!read_done) {
+            ggml_cuda_op_dsv4_hc_pre_scaled(*cuda_ctx, m.x_in, m.g3, m.w_norm, hc_scales.get(), m.hc_pre);
+        }
 
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
@@ -3137,12 +3168,13 @@ static int ggml_cuda_try_fuse_hc_prompt(ggml_backend_cuda_context * cuda_ctx, gg
     ggml_cuda_op_silu(*cuda_ctx, m.silu);
     // mm_up, g3 and hc_pre are the last three nodes of the match; the gate tensor is only skipped when nothing else reads it
     const int  last  = i + m.n_nodes - 1;
-    const bool upmix = cgraph->nodes[last] == m.hc_pre && cgraph->nodes[last - 1] == m.g3 && cgraph->nodes[last - 2] == m.mm_up &&
+    bool upmix = ggml_cuda_hc_prompt_up_f16(*cuda_ctx, cgraph, last, m, hc_scales.get());
+    upmix = upmix || (cgraph->nodes[last] == m.hc_pre && cgraph->nodes[last - 1] == m.g3 && cgraph->nodes[last - 2] == m.mm_up &&
         ggml_node_get_use_count(cgraph, last - 1) == 1 && !(m.g3->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_has_n_uses(cgraph, last - 2, 1) &&
 #ifdef GGML_USE_HIP
-        ggml_cuda_hc_upmix_try(*cuda_ctx, m.mm_up->src[0], m.silu, m.x_in, m.w_norm, hc_scales.get(), m.hc_pre);
+        ggml_cuda_hc_upmix_try(*cuda_ctx, m.mm_up->src[0], m.silu, m.x_in, m.w_norm, hc_scales.get(), m.hc_pre));
 #else
-        ggml_cuda_hc_upmix_pipe_try(*cuda_ctx, m.mm_up->src[0], m.silu, m.x_in, m.w_norm, hc_scales.get(), m.hc_pre);
+        ggml_cuda_hc_upmix_pipe_try(*cuda_ctx, m.mm_up->src[0], m.silu, m.x_in, m.w_norm, hc_scales.get(), m.hc_pre));
 #endif // GGML_USE_HIP
     if (!upmix) {
         ggml_cuda_mul_mat_q(*cuda_ctx, m.mm_up->src[0], m.silu, nullptr, m.mm_up, nullptr);
@@ -4059,6 +4091,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (node->op == GGML_OP_SCALE || node->op == GGML_OP_UNARY ||
             node->op == GGML_OP_DSV4_HC_POST || node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_hc_prompt(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT) {
+        if (int n = ggml_cuda_try_fuse_hc_up_f16(*cuda_ctx, cgraph, i)) {
             return n;
         }
     }

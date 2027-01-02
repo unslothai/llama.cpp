@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -2029,6 +2031,14 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
                     prec_policy.set_src1(layer.ffn_down_exps, GGML_PREC_BF16);
                 }
             }
+        }
+    }
+
+    // the gate projections of the hyper-connections read activations that lose too much when a backend rounds them to 8 bits
+    if (arch == LLM_ARCH_QWEN4EXP) {
+        for (const auto & layer : layers) {
+            prec_policy.set_src1(layer.hc_attn_up, GGML_PREC_F16);
+            prec_policy.set_src1(layer.hc_ffn_up,  GGML_PREC_F16);
         }
     }
 
