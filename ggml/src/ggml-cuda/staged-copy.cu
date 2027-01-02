@@ -26,7 +26,6 @@
 
 // A direct copy leaves pageable memory registered with the driver, which then stops all queues whenever the kernel moves or reclaims those pages.
 // On an R9700 behind Thunderbolt every saved chat that came back that way was followed by wrong K/V values (unslothai/unsloth#24619), cause not proven.
-// In a fast slot the direct copy is faster when the memory was used before, which the server sees to.
 // NVIDIA: batch-copy.cu would pin the memory of the whole chat for each save and restore, page by page.
 
 static constexpr int    STAGED_N_SLOTS   = 4;

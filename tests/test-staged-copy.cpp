@@ -199,7 +199,7 @@ int main() {
     printf("%s: %d failed\n", ggml_backend_dev_name(dev), bad[0] + bad[1]);
 #ifdef __linux__
     if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0) {
-        // the switch does what it says. Without it the link of the card decides, see pcie-link.h
+        // not set: the link of the card decides
         const char * e   = getenv("GGML_HIP_STAGED_COPY");
         const bool   set = e != nullptr && *e != 0;
         const bool   ok  = !set || (atoi(e) == 0) == (g_pieces == 0);

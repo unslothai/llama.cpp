@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// The link of a card as Linux reports it, read from made-up folders.
 
 #ifdef __linux__
 
@@ -49,7 +48,7 @@ static void check(const fs::path & base, const char * what, const std::vector<no
 int main() {
     const fs::path base = fs::temp_directory_path() / ("test-pcie-link-" + std::to_string(getpid()));
     fs::remove_all(base);
-    // the R9700 of the measurement: the card's own bridge says 32 GT/s, the slot has 16
+    // the card's own bridge says 32 GT/s, the slot has 16
     check(base, "PCIe 4.0 x16", { { "0000:00:03.1", "16.0 GT/s PCIe", "16", nullptr }, { "0000:08:00.0", "32.0 GT/s PCIe", "16", nullptr },
             { "0000:09:00.0", "32.0 GT/s PCIe", "16", nullptr }, { "0000:0a:00.0", "32.0 GT/s PCIe", "16", nullptr } }, false, 31.51);
     check(base, "slot with PCIe 3.0 x4", { { "0000:00:1c.0", "8.0 GT/s PCIe", "4", nullptr }, { "0000:03:00.0", "16.0 GT/s PCIe", "16", nullptr } }, false, 3.94);
