@@ -153,6 +153,20 @@ static int run(ggml_backend_t backend, const int seed) {
         }
         check("set_n", ok, pos);
     }
+    {
+        // small writes into a large one: the last one wins
+        ggml_tensor * const to[]   = { t[0], t[0], t[0] };
+        const size_t        offs[] = { 0, 4096, M };
+        const size_t        szs[]  = { 2*M, 4096, 4096 };
+        const size_t        data[] = { 0, 3*M, 4*M };
+        ggml_backend_tensor_set_n(to, src.data(), offs, szs, data, 3);
+        ggml_backend_tensor_get(t[0], dst.data(), 0, 2*M);
+        memcpy(dev.data(), src.data(), 2*M);
+        for (int i = 1; i < 3; ++i) {
+            memcpy(dev.data() + offs[i], src.data() + data[i], szs[i]);
+        }
+        check("set_n into the same place", memcmp(dst.data(), dev.data(), 2*M) == 0, 2*M);
+    }
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     return bad;

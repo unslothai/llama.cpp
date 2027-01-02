@@ -190,12 +190,15 @@ struct staged_part {
     size_t size;
 };
 
-static bool staged_host_overlaps(const ggml_cuda_staged_seg * segs, const size_t n_segs) {
+} // namespace
+
+bool ggml_cuda_staged_overlaps(const ggml_cuda_staged_seg * segs, const size_t n_segs, const bool host) {
     std::vector<std::pair<const char *, const char *>> ranges;
     ranges.reserve(n_segs);
     for (size_t i = 0; i < n_segs; ++i) {
         if (segs[i].size > 0) {
-            ranges.emplace_back(segs[i].host, segs[i].host + segs[i].size);
+            const char * p = host ? segs[i].host : segs[i].dev;
+            ranges.emplace_back(p, p + segs[i].size);
         }
     }
     std::sort(ranges.begin(), ranges.end());
@@ -206,8 +209,6 @@ static bool staged_host_overlaps(const ggml_cuda_staged_seg * segs, const size_t
     }
     return false;
 }
-
-} // namespace
 
 bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda_staged_seg * segs, const size_t n_segs, const bool many) {
     if (!ggml_cuda_staged_copy_enabled(device, many) && !(many && (ggml_cuda_staged_copy_state_enabled() || (!to_host && ggml_cuda_staged_copy_write_max(device) > 0)))) {
@@ -297,7 +298,7 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
     };
 
     int nth = std::max(1, std::min<int>({ STAGED_MAX_THREADS, (int) std::thread::hardware_concurrency()/2, (int) n_fill/2 }));
-    if (to_host && nth > 1 && staged_host_overlaps(segs, n_segs)) {
+    if (to_host && nth > 1 && ggml_cuda_staged_overlaps(segs, n_segs, true)) {
         nth = 1; // the last piece wins, as with the direct copies
     }
     std::vector<std::thread> threads;
@@ -366,6 +367,10 @@ bool ggml_cuda_staged_copy_enabled(int, bool) {
 
 size_t ggml_cuda_staged_copy_write_max(int) {
     return 0;
+}
+
+bool ggml_cuda_staged_overlaps(const ggml_cuda_staged_seg *, size_t, bool) {
+    return false;
 }
 
 bool ggml_cuda_staged_copy_state_enabled() {

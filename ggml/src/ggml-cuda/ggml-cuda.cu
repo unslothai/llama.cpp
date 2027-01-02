@@ -1985,12 +1985,18 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
         return;
     }
-    const size_t staged_max = ggml_cuda_staged_copy_write_max(ctx->device);
+    size_t staged_max = ggml_cuda_staged_copy_write_max(ctx->device);
     std::vector<ggml_cuda_staged_seg> segs;
-    for (size_t i = 0; i < n_tensors; i++) {
-        if (sizes[i] > 0 && sizes[i] <= staged_max) {
+    for (size_t i = 0; i < n_tensors && staged_max > 0; i++) {
+        if (sizes[i] > 0) {
             segs.push_back({ (char *) tensors[i]->data + offsets[i], (char *) data[i], sizes[i] });
         }
+    }
+    if (staged_max > 0 && staged_max < SIZE_MAX) {
+        if (ggml_cuda_staged_overlaps(segs.data(), segs.size(), false)) {
+            staged_max = SIZE_MAX; // the last write wins, so all of them stay in one order
+        }
+        segs.erase(std::remove_if(segs.begin(), segs.end(), [&](const ggml_cuda_staged_seg & s) { return s.size > staged_max; }), segs.end());
     }
     const bool staged = (staged_max == SIZE_MAX || segs.size() > 1) && ggml_cuda_staged_copy(ctx->device, false, segs.data(), segs.size(), true);
 

@@ -17,6 +17,7 @@ bool ggml_cuda_staged_copy(int device, bool to_host, const ggml_cuda_staged_seg 
 bool ggml_cuda_staged_copy_enabled(int device, bool many);
 // the largest piece of a write of several tensors that goes through the buffer, 0: none
 size_t ggml_cuda_staged_copy_write_max(int device);
+bool ggml_cuda_staged_overlaps(const ggml_cuda_staged_seg * segs, size_t n_segs, bool host); // on the host or on the card
 
 // NVIDIA cards on Linux (x86-64, 8 or more threads), only for `many`. GGML_CUDA_STAGED_COPY=1 / 0: always / never, GGML_CUDA_STAGED_COPY_MIB: default 8
 bool ggml_cuda_staged_copy_state_enabled();
