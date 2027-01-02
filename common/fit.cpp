@@ -1787,6 +1787,7 @@ static void common_params_fit_impl(
     int32_t            ngl_cpu_moe = 0;
     const float *      ts_cpu_moe  = nullptr;
     std::vector<float> ts_cpu_moe_vals;
+    std::vector<int64_t> mem_ts_cpu_moe;
 
     int64_t mem_cpu_moe            = 0; // memory use of device 0 with all MoE tensors in system memory
     int64_t mem_cpu_moe_host       = 0; // host buffers of that measurement
@@ -1857,6 +1858,9 @@ static void common_params_fit_impl(
                     tbo_cpu_moe.assign(tensor_buft_overrides, tensor_buft_overrides + n_user + 2);
                     ngl_cpu_moe = mparams->n_gpu_layers;
                     ts_cpu_moe  = mparams->tensor_split;
+                    for (size_t id = 0; id < nd; id++) {
+                        mem_ts_cpu_moe.push_back(dmds_cpu_moe[id].mb.total());
+                    }
                     if (ts_cpu_moe != nullptr) {
                         ts_cpu_moe_vals.assign(ts_cpu_moe, ts_cpu_moe + nd);
                     }
@@ -1957,6 +1961,50 @@ static void common_params_fit_impl(
         overflow_bufts.push_back(ggml_backend_cpu_buffer_type());
     }
 
+    // system memory of a placement: mapped and lazily read weights are not counted, they are never resident
+    struct host_use {
+        int64_t free;     // -1: unknown
+        int64_t need;     // -1: not measured
+        int64_t uma_used; // integrated GPU buffers
+    };
+    auto get_host_use = [&](const char * func_name, const llama_model_params & mparams_host, const std::vector<int64_t> & mem) -> host_use {
+        const int64_t host_free = common_fit_host_free();
+        int64_t host_need = -1;
+        if (host_free >= 0) {
+            size_t host_lazy = 0;
+            common_fit_cpu_extra host_extra; // repacked weights
+            dmds_t dmds_host;
+            {
+                common_fit_lazy_bytes_scope lazy_scope(&host_lazy);
+                common_fit_cpu_extra_scope  cpu_extra_scope(host_extra);
+                dmds_host = common_get_device_memory_data_impl(
+                    paths_model, &mparams_host, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            }
+            // LLAMA_FIT_HOST_LAZY=0: count the lazily read weights as resident (issue 24597)
+            static const bool lazy_paged = getenv("LLAMA_FIT_HOST_LAZY") == nullptr || atoi(getenv("LLAMA_FIT_HOST_LAZY")) != 0;
+            const llama_memory_breakdown_data & host = dmds_host.back().mb;
+            const int64_t host_weights = common_fit_host_resident_weights(int64_t(host.model), lazy_paged ? int64_t(host_lazy) : 0);
+            // copies of mapped weights do not refuse the load: common_fit_skip_repack drops them if they do not fit
+            host_need = int64_t(host.context + host.compute) + (common_fit_weights_mapped(mparams) ? 0 : host_weights + int64_t(host_extra.total));
+            const ptrdiff_t MiB = 1024*1024; // not int64_t: on macOS size_t/int64_t is unsigned long long, which %zu does not take
+            LOG_INF("%s: system memory: %" PRId64 " MiB needed (weights %" PRId64 " MiB%s, %zu MiB read lazily not counted, KV cache %zu MiB, "
+                "compute %zu MiB, repacked for the CPU %zu MiB) of %" PRId64 " MiB available\n", func_name, host_need/MiB, int64_t(host.model)/MiB,
+                common_fit_weights_mapped(mparams) ? " mapped, not counted" : "", lazy_paged ? host_lazy/MiB : size_t(0),
+                size_t(host.context/MiB), size_t(host.compute/MiB), size_t(host_extra.total/MiB), host_free/MiB);
+        }
+        // integrated GPU buffers are system RAM except in the BIOS carve-out (issue 24472); LLAMA_FIT_UMA_DEDICATED=0: count all
+        static const bool uma_dedicated = getenv("LLAMA_FIT_UMA_DEDICATED") == nullptr || atoi(getenv("LLAMA_FIT_UMA_DEDICATED")) != 0;
+        int64_t uma_used = 0;
+        for (size_t jd = 0; jd < nd; jd++) {
+            if (ggml_backend_dev_type(devs[jd]) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                continue;
+            }
+            uma_used += uma_dedicated ? common_fit_igpu_host_used(mem[jd], int64_t(dmds_full[jd].total), int64_t(dmds_full.back().total)) : mem[jd];
+        }
+        return { host_free, host_need, uma_used };
+    };
+    bool check_host_last = false;
+
     std::vector<ngl_t> ngl_per_device(nd);
     std::vector<int64_t> mem = get_memory_for_layers(__func__, ngl_per_device, overflow_bufts);
 
@@ -2043,45 +2091,16 @@ static void common_params_fit_impl(
             }
         }
         if (id == 0) {
-            // what this placement leaves in system memory (KV cache and compute buffers of layers on the CPU, weights unless mmap,
-            // without the weights read lazily: a per-layer embedding table read on demand from its mapping is never resident)
-            const int64_t host_free = common_fit_host_free();
-            int64_t host_need = -1;
-            if (host_free >= 0) {
-                llama_model_params mparams_host = *mparams;
-                set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_host);
-                size_t host_lazy = 0;
-                common_fit_cpu_extra host_extra; // repacked weights, private memory next to the host buffers
-                dmds_t dmds_host;
-                {
-                    common_fit_lazy_bytes_scope lazy_scope(&host_lazy);
-                    common_fit_cpu_extra_scope  cpu_extra_scope(host_extra);
-                    dmds_host = common_get_device_memory_data_impl(
-                        paths_model, &mparams_host, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-                }
-                // LLAMA_FIT_HOST_LAZY=0: count the lazily read weights as resident, as before (issue 24597)
-                static const bool lazy_paged = getenv("LLAMA_FIT_HOST_LAZY") == nullptr || atoi(getenv("LLAMA_FIT_HOST_LAZY")) != 0;
-                const llama_memory_breakdown_data & host = dmds_host.back().mb;
-                const int64_t host_weights = common_fit_host_resident_weights(int64_t(host.model), lazy_paged ? int64_t(host_lazy) : 0);
-                // copies of mapped weights do not refuse the load: common_fit_skip_repack drops them if they do not fit
-                host_need = int64_t(host.context + host.compute) + (common_fit_weights_mapped(mparams) ? 0 : host_weights + int64_t(host_extra.total));
-                const ptrdiff_t MiB = 1024*1024; // not int64_t: on macOS size_t/int64_t is unsigned long long, which %zu does not take
-                LOG_INF("%s: system memory: %" PRId64 " MiB needed (weights %" PRId64 " MiB%s, %zu MiB read lazily not counted, KV cache %zu MiB, "
-                    "compute %zu MiB, repacked for the CPU %zu MiB) of %" PRId64 " MiB available\n", __func__, host_need/MiB, int64_t(host.model)/MiB,
-                    common_fit_weights_mapped(mparams) ? " mapped, not counted" : "", lazy_paged ? host_lazy/MiB : size_t(0),
-                    size_t(host.context/MiB), size_t(host.compute/MiB), size_t(host_extra.total/MiB), host_free/MiB);
+            llama_model_params mparams_host = *mparams;
+            set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_host);
+            host_use host = get_host_use(__func__, mparams_host, mem);
+            if (hp_nex > 0 && global_surplus_cpu_moe > 0 && !common_fit_host_fits(host.free, host.need, host.uma_used)) {
+                // step 4 still moves experts to the devices: only the devices are checked here (issue 29605)
+                LOG_INF("%s: system memory does not hold all experts, checked again once the devices are filled with experts\n", __func__);
+                check_host_last = true;
+                host.need = -1;
             }
-            // an integrated GPU's buffers are system RAM too, except what fits its BIOS carve-out (dedicated VRAM, issue 24472).
-            // LLAMA_FIT_UMA_DEDICATED=0: count all of them, as before
-            static const bool uma_dedicated = getenv("LLAMA_FIT_UMA_DEDICATED") == nullptr || atoi(getenv("LLAMA_FIT_UMA_DEDICATED")) != 0;
-            int64_t uma_used = 0;
-            for (size_t jd = 0; jd < nd; jd++) {
-                if (ggml_backend_dev_type(devs[jd]) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                    continue;
-                }
-                uma_used += uma_dedicated ? common_fit_igpu_host_used(mem[jd], int64_t(dmds_full[jd].total), int64_t(dmds_full.back().total)) : mem[jd];
-            }
-            common_fit_check_shortfall(mparams, host_free, host_need, uma_used); // throws (and refuses the load) if nothing more can be done
+            common_fit_check_shortfall(mparams, host.free, host.need, host.uma_used); // throws if the load is refused
         }
     }
     // writes the placement of steps 3 and 4, or the one with all experts in system memory if they could not place every layer in device memory
@@ -2105,6 +2124,7 @@ static void common_params_fit_impl(
             std::copy(ts_cpu_moe_vals.begin(), ts_cpu_moe_vals.end(), tensor_split);
         }
         mparams->tensor_split = ts_cpu_moe;
+        mem = mem_ts_cpu_moe;
     };
 
     if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
@@ -2283,6 +2303,11 @@ static void common_params_fit_impl(
     }
 
     set_final_placement();
+
+    if (check_host_last) {
+        const host_use host = get_host_use(__func__, *mparams, mem);
+        common_fit_check_shortfall(mparams, host.free, host.need, host.uma_used);
+    }
 }
 
 // a separate GPU has a host buffer type, which the loader prefers over the repacked ones for the weights on the CPU: nothing to measure

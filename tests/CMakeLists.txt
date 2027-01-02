@@ -529,6 +529,7 @@ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
 # debug tool for chat template differential analysis (not registered as a test, run it manually)
 llama_build(test-chat-analysis.cpp)
 llama_build_and_test(test-fit-host-budget.cpp  LABEL behavior)
+llama_build_and_test(test-fit-host-experts.cpp  LABEL behavior)
 llama_build_and_test(test-log.cpp  LABEL behavior)
 llama_build_and_test(test-fit-uma.cpp)
 llama_build_and_test(
