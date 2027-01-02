@@ -12,6 +12,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cctype>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -25,8 +26,7 @@
 
 // A direct copy leaves pageable memory registered with the driver, which then stops all queues whenever the kernel moves or reclaims those pages.
 // On an R9700 behind Thunderbolt every saved chat that came back that way was followed by wrong K/V values (unslothai/unsloth#24619), cause not proven.
-// In a fast slot the direct copy stays: it is faster when the memory was used before, which the server sees to. R9700, PCIe 4.0 x16: 22 instead of 8 GB/s for a
-// checkpoint of Gemma 4 26B, so each prompt came up to 50 ms later with the buffer.
+// In a fast slot the direct copy is faster when the memory was used before, which the server sees to.
 // NVIDIA: batch-copy.cu would pin the memory of the whole chat for each save and restore, page by page.
 
 static constexpr int    STAGED_N_SLOTS   = 4;
@@ -36,6 +36,7 @@ static constexpr int    STAGED_MAX_THREADS = 4;
 #ifdef GGML_USE_HIP
 // PCIe 3.0 x4 has 3.9 GB/s. Thunderbolt and USB4 are no faster, and not every kernel marks a card behind them as removable.
 static constexpr double STAGED_SLOW_LINK_GBPS = 4.0;
+static constexpr size_t STAGED_SMALL_WRITE = 16*1024; // GPU_FORCE_BLIT_COPY_SIZE of ROCm
 
 static ggml_pcie_link staged_link(const int device) {
 #ifdef __linux__
@@ -53,12 +54,20 @@ static ggml_pcie_link staged_link(const int device) {
 }
 #endif
 
-bool ggml_cuda_staged_copy_enabled(const int device, const bool many) {
 #ifdef GGML_USE_HIP
+// 1: every copy, 0: none, -1: the link decides
+static int staged_mode() {
     static const int mode = [] {
         const char * e = getenv("GGML_HIP_STAGED_COPY");
         return getenv("GGML_CUDA_NO_PINNED") != nullptr ? 0 : e != nullptr && *e != 0 ? (atoi(e) != 0 ? 1 : 0) : -1;
     }();
+    return mode;
+}
+#endif
+
+bool ggml_cuda_staged_copy_enabled(const int device, const bool many) {
+#ifdef GGML_USE_HIP
+    const int mode = staged_mode();
     if (mode >= 0) {
         return mode == 1;
     }
@@ -79,6 +88,19 @@ bool ggml_cuda_staged_copy_enabled(const int device, const bool many) {
     GGML_UNUSED(many);
     return false;
 #endif
+}
+
+size_t ggml_cuda_staged_copy_write_max(const int device) {
+    if (ggml_cuda_staged_copy_enabled(device, true)) {
+        return SIZE_MAX;
+    }
+#if defined(GGML_USE_HIP) && defined(__linux__)
+    // ROCm 10.0 and 10.1 on RDNA3: of several small direct writes before one wait, a later one can read old bytes of the runtime's buffer (ROCm/rocm-systems#14886)
+    if (staged_mode() < 0 && !GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[device].cc)) {
+        return STAGED_SMALL_WRITE;
+    }
+#endif
+    return 0;
 }
 
 bool ggml_cuda_staged_copy_state_enabled() {
@@ -189,7 +211,7 @@ static bool staged_host_overlaps(const ggml_cuda_staged_seg * segs, const size_t
 } // namespace
 
 bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda_staged_seg * segs, const size_t n_segs, const bool many) {
-    if (!ggml_cuda_staged_copy_enabled(device, many) && !(many && ggml_cuda_staged_copy_state_enabled())) {
+    if (!ggml_cuda_staged_copy_enabled(device, many) && !(many && (ggml_cuda_staged_copy_state_enabled() || (!to_host && ggml_cuda_staged_copy_write_max(device) > 0)))) {
         return false;
     }
     size_t total = 0;
@@ -198,7 +220,6 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
         total += segs[i].size;
         host   = host == nullptr && segs[i].size > 0 ? segs[i].host : host;
     }
-    // several small pieces that are given to the runtime before one wait can also read old bytes of its buffer (ROCm/rocm-systems#14886)
     if (total == 0 || (total < STAGED_MIN_BYTES && n_segs == 1)) {
         return false;
     }
@@ -342,6 +363,10 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
 
 bool ggml_cuda_staged_copy_enabled(int, bool) {
     return false;
+}
+
+size_t ggml_cuda_staged_copy_write_max(int) {
+    return 0;
 }
 
 bool ggml_cuda_staged_copy_state_enabled() {
