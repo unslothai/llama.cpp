@@ -200,7 +200,7 @@ int main() {
             ok = run_case(t, K, 16, 6, 4, 5, false, 2, seed++, GGML_TYPE_BF16) && ok;
         }
     }
-    for (ggml_type t : { GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+    for (ggml_type t : { GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS }) {
         for (int64_t K : { 256, 2816, 8192, 8448 }) { // the kernels for many rows stop at 8192
             ok = run_case(t, K, 21, 8, 8, 1, true, 3, seed++) && ok;
             for (int n_cols : { 1, 2, 5, 18 }) {
