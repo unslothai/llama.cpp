@@ -20,6 +20,7 @@
 #include "ggml-cpu-experts.h"
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
+#include "quants.h"
 #include "vec.h"
 
 #include <algorithm>
@@ -97,6 +98,7 @@ struct cpx_layer {
     size_t  d_nb1  = 0, d_nb2  = 0;
     int64_t n_embd = 0, n_ff = 0, n_expert = 0;
     ggml_vec_dot_t    gu_dot  = nullptr, d_dot  = nullptr;
+    ggml_vec_dot_rows_t gu_rows = nullptr, d_rows = nullptr; // many rows per call, the same bits as the vec_dot (nullptr: none for the type)
     ggml_from_float_t gu_from = nullptr, d_from = nullptr; // nullptr: the vec_dot type is F32
     size_t  gu_qrow = 0, d_qrow = 0;                       // bytes of a converted input row
     int32_t glu = GGML_GLU_OP_SWIGLU;
@@ -353,6 +355,11 @@ void cpx_run(ggml_cpu_expert_pool * p, int ith, int64_t gen) {
             }
             float * go = p->g.data() + (size_t) ip*p->n_ff_max;
             float * uo = p->u.data() + (size_t) ip*p->n_ff_max;
+            if (l.gu_rows != nullptr) {
+                l.gu_rows((int) n_embd, go + r0, gw + r0*l.gu_nb1, l.gu_nb1, xq, (int) (r1 - r0));
+                l.gu_rows((int) n_embd, uo + r0, uw + r0*l.gu_nb1, l.gu_nb1, xq, (int) (r1 - r0));
+                continue;
+            }
             for (int64_t r = r0; r < r1; ++r) {
                 l.gu_dot((int) n_embd, go + r, 0, gw + r*l.gu_nb1, 0, xq, 0, 1);
                 l.gu_dot((int) n_embd, uo + r, 0, uw + r*l.gu_nb1, 0, xq, 0, 1);
@@ -393,6 +400,10 @@ void cpx_run(ggml_cpu_expert_pool * p, int ith, int64_t gen) {
                 ws.qact_seq[ip] = gen;
             }
             float * yo = j.y + (size_t) j.pair_out[ip]*n_embd;
+            if (l.d_rows != nullptr) {
+                l.d_rows((int) n_ff, yo + r0, dw + r0*l.d_nb1, l.d_nb1, q, (int) (r1 - r0));
+                continue;
+            }
             for (int64_t r = r0; r < r1; ++r) {
                 l.d_dot((int) n_ff, yo + r, 0, dw + r*l.d_nb1, 0, q, 0, 1);
             }
@@ -707,6 +718,12 @@ int32_t cpx_add_layer(ggml_cpu_expert_pool * p, int32_t channel, const ggml_cpu_
     l.n_expert = down->ne[2];
     l.gu_dot   = tg->vec_dot;
     l.d_dot    = td->vec_dot;
+#if defined(__AVX2__)
+    if (cpx_env_i64("GGML_CPU_DOT_ROWS", 1) != 0) {
+        l.gu_rows = ggml_cpu_vec_dot_rows(gate->type, ch.n_embd);
+        l.d_rows  = ggml_cpu_vec_dot_rows(down->type, n_ff);
+    }
+#endif
     l.gu_from  = tg->vec_dot_type == GGML_TYPE_F32 ? nullptr : tgq->from_float;
     l.d_from   = td->vec_dot_type == GGML_TYPE_F32 ? nullptr : tdq->from_float;
     l.gu_qrow  = ggml_row_size(tg->vec_dot_type, ch.n_embd);

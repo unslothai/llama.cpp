@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #define _CRT_SECURE_NO_DEPRECATE // Disables "unsafe" warnings on Windows
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
@@ -1660,6 +1662,9 @@ static inline void ggml_cpu_fp4_rows4_dot(int body, enum ggml_type type, int64_t
 }
 #endif
 
+// GGML_CPU_DOT_ROWS=0 turns the kernels for many weight rows per column off; read once in ggml_cpu_init()
+static bool ggml_cpu_dot_rows = true;
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1718,6 +1723,33 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // GGML_CPU_FP4_ROWS4 (off by default): 0 = the 1-row dot below, else the 4-row body to use
     const int fp4_rows4 = !params->use_ref && num_rows_per_vec_dot == 1 && vec_dot_type == GGML_TYPE_Q8_0
         ? ggml_cpu_fp4_rows4_mode(type, ne11 * ne12 * ne13 == 1) : 0;
+#endif
+#if defined(__AVX2__)
+    // one column times many weight rows per call, bit-identical to the loop below
+    const ggml_vec_dot_rows_t vdr = ggml_cpu_dot_rows && !params->use_ref && num_rows_per_vec_dot == 1 && dst->type == GGML_TYPE_F32
+        ? ggml_cpu_vec_dot_rows(type, ne00) : NULL;
+    if (vdr != NULL) {
+        const int64_t nrows = ir1_end - ir1_start == 1 ? ir0_end - ir0_start : 64;
+        for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+            for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += nrows) {
+                for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
+                    const int64_t i13 = ir1 / (ne12 * ne1);
+                    const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
+                    const int64_t i11 = ir1 - i13 * ne12 * ne1 - i12 * ne1;
+
+                    const char * src0_row = (const char *) src0->data + iir0 * nb01 + (i12 / r2) * nb02 + (i13 / r3) * nb03;
+                    const char * src1_col = (const char *) wdata +
+                        (src1_cont || src1->type != vec_dot_type
+                            ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                            : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+                    float * dst_col = (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3);
+
+                    vdr((int) ne00, dst_col + iir0, src0_row, nb01, src1_col, (int) MIN(nrows, ir0_end - iir0));
+                }
+            }
+        }
+        return;
+    }
 #endif
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
@@ -2117,7 +2149,9 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 #if defined(__AVX2__)
     // decode each weight row once for up to 8 rows of this expert, bit-identical to the loop below; use_ref takes the loop
     const ggml_vec_dot_multi_t vdm = ggml_cpu_mmid_multi && !use_ref && dst->type == GGML_TYPE_F32 && ir1_end - ir1_start >= 2 ? ggml_cpu_vec_dot_multi(type) : NULL;
-    if (vdm != NULL) {
+    // all weight rows of the chunk for a single row of this expert, bit-identical too
+    const ggml_vec_dot_rows_t  vdr = ggml_cpu_dot_rows && !use_ref && dst->type == GGML_TYPE_F32 ? ggml_cpu_vec_dot_rows(type, ne00) : NULL;
+    if (vdm != NULL || (vdr != NULL && ir1_end - ir1_start == 1)) {
         for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += 8) {
             const int nc = (int) MIN(8, ir1_end - iir1);
             const void * cols[8];
@@ -2132,6 +2166,10 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                     ? (i11      + i12*ne11)*row_size
                     : (i11*nb11 + i12*nb12));
                 dsts[c] = (float *) ((char *) dst->data + ((int64_t) id*nb1 + i12*nb2));
+            }
+            if (nc == 1 && vdr != NULL) {
+                vdr((int) ne00, dsts[0] + ir0_start, src0_cur + ir0_start*nb01, nb01, cols[0], (int) (ir0_end - ir0_start));
+                continue;
             }
             for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
                 float r[8];
@@ -5559,6 +5597,9 @@ void ggml_cpu_init(void) {
 #endif
         }
 #endif
+#if defined(__AVX2__)
+        ggml_cpu_init_vec_dot_rows();
+#endif
         {
             const char * env = getenv("GGML_CPU_MMID_LOCAL");
             if (env && !getenv("GGML_CPU_TILED_MM_FORCE")) {
@@ -5647,6 +5688,8 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_MMID_MULTI");
             ggml_cpu_mmid_multi = env == NULL || atoi(env) != 0;
+            env = getenv("GGML_CPU_DOT_ROWS");
+            ggml_cpu_dot_rows = env == NULL || atoi(env) != 0;
         }
 
         {

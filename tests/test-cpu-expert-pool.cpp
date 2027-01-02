@@ -4,7 +4,7 @@
 // thread plays the device.
 //
 //   test-cpu-expert-pool            correctness (exit code 0 = every case is bit-identical)
-//   test-cpu-expert-pool bench [T]  latency of one job (2048 x 512 Q4_K experts, 1 token), pool vs the CPU backend graph
+//   test-cpu-expert-pool bench [T [TYPE]]  latency of one job (2048 x 512 experts of TYPE, default q4_K, 1 token), pool vs the CPU backend graph
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -76,7 +76,8 @@ static void fill_quant(ggml_tensor * t, std::mt19937 & rng) {
     if (t->type == GGML_TYPE_F32) {
         memcpy(q.data(), f.data(), q.size());
     } else {
-        ggml_quantize_chunk(t->type, f.data(), q.data(), 0, nrows, n_per_row, nullptr);
+        const std::vector<float> imatrix(ggml_quantize_requires_imatrix(t->type) ? n_per_row : 0, 1.0f);
+        ggml_quantize_chunk(t->type, f.data(), q.data(), 0, nrows, n_per_row, imatrix.empty() ? nullptr : imatrix.data());
     }
     ggml_backend_tensor_set(t, q.data(), 0, q.size());
 }
@@ -182,6 +183,8 @@ static int test_correctness(ggml_backend_t be, const ggml_cpu_expert_pool_i * ap
         { GGML_TYPE_Q4_K,    GGML_TYPE_Q5_K,   true,  GGML_GLU_OP_SWIGLU },
         { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS, false, GGML_GLU_OP_SWIGLU },
         { GGML_TYPE_IQ3_S,   GGML_TYPE_Q4_K,   false, GGML_GLU_OP_SWIGLU },
+        { GGML_TYPE_Q5_K,    GGML_TYPE_Q5_K,   false, GGML_GLU_OP_SWIGLU },
+        { GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, false, GGML_GLU_OP_SWIGLU },
         { GGML_TYPE_Q8_0,    GGML_TYPE_Q8_0,   false, GGML_GLU_OP_GEGLU  },
         { GGML_TYPE_Q5_1,    GGML_TYPE_Q4_0,   true,  GGML_GLU_OP_GEGLU  },
         { GGML_TYPE_MXFP4,   GGML_TYPE_MXFP4,  false, GGML_GLU_OP_SWIGLU },
@@ -293,12 +296,12 @@ static int test_correctness(ggml_backend_t be, const ggml_cpu_expert_pool_i * ap
     return n_fail == 0 ? 0 : 1;
 }
 
-static int bench(ggml_backend_t be, const ggml_cpu_expert_pool_i * api, int n_threads) {
+static int bench(ggml_backend_t be, const ggml_cpu_expert_pool_i * api, int n_threads, ggml_type type) {
     const int64_t n_embd = 2048, n_ff = 512, n_expert = 64;
     const int n_ids = 8;
     std::mt19937 rng(1);
     expert_set es;
-    make_experts(es, be, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, n_embd, n_ff, n_expert, false, rng);
+    make_experts(es, be, type, type, n_embd, n_ff, n_expert, false, rng);
     ggml_cpu_expert_pool * pool = api->acquire(n_threads);
     mailbox mb(n_embd, n_ids, 1);
     const int ch = api->add_channel(pool, mb.mb, mb.size, n_embd, n_ids, 1);
@@ -332,7 +335,7 @@ static int bench(ggml_backend_t be, const ggml_cpu_expert_pool_i * api, int n_th
         for (int k = 0; k < n_ids; ++k) { sel[k] = k < n_cpu ? k : -1; }
         double t_ref = 0.0;
         reference(be, es, GGML_GLU_OP_SWIGLU, x, sel, n_embd, n_ids, 1, st.n_threads, &t_ref, 100);
-        const double mb_expert = (double) (3*ggml_row_size(GGML_TYPE_Q4_K, n_embd)*n_ff)/1e6;
+        const double mb_expert = (double) (3*ggml_row_size(type, n_embd)*n_ff)/1e6;
         printf("bench %d CPU experts (%.2f MB each): pool %.1f us (%.1f GB/s) cold, %.1f us warm, CPU backend graph %.1f us warm, %d threads\n", n_cpu, mb_expert,
             t_pool/1e3/reps, n_cpu*mb_expert*1e3/(t_pool/1e3/reps), t_warm/1e3/reps, t_ref, st.n_threads);
     }
@@ -350,7 +353,14 @@ int main(int argc, char ** argv) {
     ggml_backend_t be = ggml_backend_dev_init(cpu, nullptr);
     int rc;
     if (argc > 1 && strcmp(argv[1], "bench") == 0) {
-        rc = bench(be, api, argc > 2 ? atoi(argv[2]) : 0);
+        ggml_type type = GGML_TYPE_Q4_K;
+        for (int i = 0; argc > 3 && i < GGML_TYPE_COUNT; ++i) {
+            const char * name = ggml_type_name((ggml_type) i);
+            if (name != nullptr && strcmp(name, argv[3]) == 0) {
+                type = (ggml_type) i;
+            }
+        }
+        rc = bench(be, api, argc > 2 ? atoi(argv[2]) : 0, type);
     } else {
         rc = test_correctness(be, api);
     }

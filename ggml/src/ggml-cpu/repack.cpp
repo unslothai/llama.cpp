@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #define GGML_COMMON_IMPL_CPP
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
@@ -4941,11 +4943,11 @@ static constexpr bool ggml_repack_mmid_gemm_supported() {
     return (INTER_SIZE == 4 || INTER_SIZE == 8) && PARAM_TYPE == GGML_TYPE_Q8_0;
 }
 
-// GEMV-order width-routed Q4_K MUL_MAT_ID (GGML_CPU_REPACK_MMID_Q4K_EXACT=1)
+// GEMV-order width-routed Q4_K MUL_MAT_ID: bit-identical to one gemv per routed row (GGML_CPU_REPACK_MMID_Q4K_EXACT=0: off)
 static bool ggml_repack_mmid_q4k_exact_enabled() {
     static const bool v = [] {
         const char * e = getenv("GGML_CPU_REPACK_MMID_Q4K_EXACT");
-        return e != nullptr && strcmp(e, "1") == 0;
+        return e == nullptr || strcmp(e, "0") != 0;
     }();
     return v;
 }
@@ -4956,7 +4958,7 @@ static int64_t ggml_repack_mmid_q4k_min_rows() {
         if (e == nullptr || *e == '\0') {
             e = getenv("GGML_CPU_REPACK_MMID_GEMM_MIN_ROWS");
         }
-        const long n = (e != nullptr && *e != '\0') ? strtol(e, nullptr, 10) : 9;
+        const long n = (e != nullptr && *e != '\0') ? strtol(e, nullptr, 10) : 4;
         return (int64_t) std::max(4L, n);
     }();
     return v;
@@ -5473,7 +5475,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
                     static std::atomic<bool> logged{false};
                     if (ith == 0 && !logged.exchange(true, std::memory_order_relaxed)) {
-                        GGML_LOG_WARN("%s: GGML_CPU_REPACK_MMID_Q4K_EXACT=1 engaged (q4_K 8x8 gemv-order gemm, min_rows=%d, first_expert_rows=%d, gemm_rows=%d)\n",
+                        GGML_LOG_DEBUG("%s: GGML_CPU_REPACK_MMID_Q4K_EXACT engaged (q4_K 8x8 gemv-order gemm, min_rows=%d, first_expert_rows=%d, gemm_rows=%d)\n",
                                 __func__, (int) q4k_gemm_min_rows, (int) nr1, (int) n_gemm);
                     }
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #define GGML_COMMON_DECL_C
@@ -75,6 +77,13 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 typedef void (*ggml_vec_dot_multi_t)(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, int nc);
 #if defined(__AVX2__)
 ggml_vec_dot_multi_t ggml_cpu_vec_dot_multi(enum ggml_type type);
+#endif
+
+// nr weight rows (bx bytes apart) of one column, each bit-identical to the single-row vec_dot (NULL: none for the type or for this n)
+typedef void (*ggml_vec_dot_rows_t)(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, int nr);
+#if defined(__AVX2__)
+ggml_vec_dot_rows_t ggml_cpu_vec_dot_rows(enum ggml_type type, int64_t n);
+void ggml_cpu_init_vec_dot_rows(void);
 #endif
 
 void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
