@@ -596,7 +596,9 @@ static bool hcm_up_types_enabled() {
 // the fused kernel applies no weight or input scale (ggml_mul_mat_ext)
 static bool hcm_mm_ok(const ggml_tensor * mm, const int device, const bool up) {
     const ggml_tensor * w = mm->src[0];
-    const bool type_ok = w != nullptr && (w->type == GGML_TYPE_Q8_0 || (up && hcm_up_types_enabled() && hcm_up_index(w->type) >= 0));
+    // GGML_CUDA_SRC1_F16=0: a float weight takes the nodes one by one, as before
+    const bool type_ok = w != nullptr && (w->type == GGML_TYPE_Q8_0 || (up && hcm_up_types_enabled() && hcm_up_index(w->type) >= 0 &&
+            (ggml_is_quantized(w->type) || ggml_cuda_src1_f16_enabled())));
     return ggml_get_src_scale(mm, 0) == nullptr && ggml_get_src_scale(mm, 1) == nullptr && type_ok &&
         w->view_src == nullptr && w->buffer != nullptr &&
         w->buffer->buft == ggml_backend_cuda_buffer_type(device) &&
