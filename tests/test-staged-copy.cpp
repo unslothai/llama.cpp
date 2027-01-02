@@ -153,6 +153,20 @@ static int run(ggml_backend_t backend, const int seed) {
         }
         check("set_n", ok, pos);
     }
+    {
+        // small writes into a large one: the last one wins
+        ggml_tensor * const to[]   = { t[0], t[0], t[0] };
+        const size_t        offs[] = { 0, 4096, M };
+        const size_t        szs[]  = { 2*M, 4096, 4096 };
+        const size_t        data[] = { 0, 3*M, 4*M };
+        ggml_backend_tensor_set_n(to, src.data(), offs, szs, data, 3);
+        ggml_backend_tensor_get(t[0], dst.data(), 0, 2*M);
+        memcpy(dev.data(), src.data(), 2*M);
+        for (int i = 1; i < 3; ++i) {
+            memcpy(dev.data() + offs[i], src.data() + data[i], szs[i]);
+        }
+        check("set_n into the same place", memcmp(dst.data(), dev.data(), 2*M) == 0, 2*M);
+    }
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     return bad;
@@ -199,10 +213,11 @@ int main() {
     printf("%s: %d failed\n", ggml_backend_dev_name(dev), bad[0] + bad[1]);
 #ifdef __linux__
     if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0) {
-        // the switch does what it says: 0 never, otherwise at least the calls with several tensors
-        const char * e  = getenv("GGML_HIP_STAGED_COPY");
-        const bool   ok = (e != nullptr && *e != 0 && atoi(e) == 0) == (g_pieces == 0);
-        printf("GGML_HIP_STAGED_COPY=%s: first copy through the pinned buffer has %d pieces: %s\n", e != nullptr ? e : "", g_pieces, ok ? "OK" : "FAIL");
+        // not set: the link of the card decides
+        const char * e   = getenv("GGML_HIP_STAGED_COPY");
+        const bool   set = e != nullptr && *e != 0;
+        const bool   ok  = !set || (atoi(e) == 0) == (g_pieces == 0);
+        printf("GGML_HIP_STAGED_COPY=%s: first copy through the pinned buffer has %d pieces: %s\n", set ? e : "", g_pieces, ok ? "OK" : "FAIL");
         bad[0] += !ok;
     }
 #endif

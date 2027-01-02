@@ -4,13 +4,16 @@
 #if !defined(GGML_USE_MUSA)
 
 #include "common-context.cuh"
+#ifdef GGML_USE_HIP
+#include "pcie-link.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cctype>
+#include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -30,52 +33,73 @@ static constexpr size_t STAGED_MIN_BYTES = 64*1024; // a single copy of less tha
 static constexpr int    STAGED_MAX_THREADS = 4;
 
 #ifdef GGML_USE_HIP
-// Linux marks a PCI device below an external port (Thunderbolt, USB4) as removable
-static bool staged_card_is_external(const int device) {
+// PCIe 3.0 x4 has 3.9 GB/s. Thunderbolt and USB4 are no faster, and not every kernel marks a card behind them as removable.
+static constexpr double STAGED_SLOW_LINK_GBPS = 4.0;
+static constexpr size_t STAGED_SMALL_WRITE = 16*1024; // GPU_FORCE_BLIT_COPY_SIZE of ROCm
+
+static ggml_pcie_link staged_link(const int device) {
 #ifdef __linux__
     char id[32] = {};
     if (hipDeviceGetPCIBusId(id, sizeof(id), ggml_cuda_info().devices[device].physical_device) != hipSuccess) {
-        return false;
+        return {};
     }
     std::string bus = id; // sysfs writes the hexadecimal digits small
     std::transform(bus.begin(), bus.end(), bus.begin(), [](unsigned char c) { return (char) tolower(c); });
-    std::ifstream file("/sys/bus/pci/devices/" + bus + "/removable");
-    std::string   word;
-    return (file >> word) && word == "removable";
+    return ggml_pcie_link_read(bus);
 #else
     GGML_UNUSED(device);
-    return false;
+    return {};
 #endif
+}
+#endif
+
+#ifdef GGML_USE_HIP
+// 1: every copy, 0: none, -1: the link decides
+static int staged_mode() {
+    static const int mode = [] {
+        const char * e = getenv("GGML_HIP_STAGED_COPY");
+        return getenv("GGML_CUDA_NO_PINNED") != nullptr ? 0 : e != nullptr && *e != 0 ? (atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    return mode;
 }
 #endif
 
 bool ggml_cuda_staged_copy_enabled(const int device, const bool many) {
 #ifdef GGML_USE_HIP
-    static const int mode = [] {
-        const char * e = getenv("GGML_HIP_STAGED_COPY");
-        return getenv("GGML_CUDA_NO_PINNED") != nullptr ? 0 : e != nullptr && *e != 0 ? (atoi(e) != 0 ? 1 : 0) : -1;
-    }();
+    const int mode = staged_mode();
     if (mode >= 0) {
         return mode == 1;
     }
-#ifdef __linux__
-    if (many && !GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[device].cc)) {
-        return true;
-    }
-#endif
-    static const std::vector<bool> external = [] {
-        std::vector<bool> res;
+    static const std::vector<ggml_pcie_link> links = [] {
+        std::vector<ggml_pcie_link> res;
         for (int i = 0; i < ggml_backend_cuda_get_device_count(); ++i) {
-            res.push_back(staged_card_is_external(i));
+            res.push_back(staged_link(i));
         }
         return res;
     }();
-    return device >= 0 && (size_t) device < external.size() && external[device];
+    if (device < 0 || (size_t) device >= links.size()) {
+        return false;
+    }
+    const ggml_pcie_link & link = links[device];
+    return link.external || (many && link.gbps > 0.0 && link.gbps < STAGED_SLOW_LINK_GBPS && !GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[device].cc));
 #else
     GGML_UNUSED(device);
     GGML_UNUSED(many);
     return false;
 #endif
+}
+
+size_t ggml_cuda_staged_copy_write_max(const int device) {
+    if (ggml_cuda_staged_copy_enabled(device, true)) {
+        return SIZE_MAX;
+    }
+#if defined(GGML_USE_HIP) && defined(__linux__)
+    // ROCm 10.0 and 10.1 on RDNA3: of several small direct writes before one wait, a later one can read old bytes of the runtime's buffer (ROCm/rocm-systems#14886)
+    if (staged_mode() < 0 && !GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[device].cc)) {
+        return STAGED_SMALL_WRITE;
+    }
+#endif
+    return 0;
 }
 
 bool ggml_cuda_staged_copy_state_enabled() {
@@ -166,12 +190,15 @@ struct staged_part {
     size_t size;
 };
 
-static bool staged_host_overlaps(const ggml_cuda_staged_seg * segs, const size_t n_segs) {
+} // namespace
+
+bool ggml_cuda_staged_overlaps(const ggml_cuda_staged_seg * segs, const size_t n_segs, const bool host) {
     std::vector<std::pair<const char *, const char *>> ranges;
     ranges.reserve(n_segs);
     for (size_t i = 0; i < n_segs; ++i) {
         if (segs[i].size > 0) {
-            ranges.emplace_back(segs[i].host, segs[i].host + segs[i].size);
+            const char * p = host ? segs[i].host : segs[i].dev;
+            ranges.emplace_back(p, p + segs[i].size);
         }
     }
     std::sort(ranges.begin(), ranges.end());
@@ -183,10 +210,8 @@ static bool staged_host_overlaps(const ggml_cuda_staged_seg * segs, const size_t
     return false;
 }
 
-} // namespace
-
 bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda_staged_seg * segs, const size_t n_segs, const bool many) {
-    if (!ggml_cuda_staged_copy_enabled(device, many) && !(many && ggml_cuda_staged_copy_state_enabled())) {
+    if (!ggml_cuda_staged_copy_enabled(device, many) && !(many && (ggml_cuda_staged_copy_state_enabled() || (!to_host && ggml_cuda_staged_copy_write_max(device) > 0)))) {
         return false;
     }
     size_t total = 0;
@@ -195,7 +220,6 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
         total += segs[i].size;
         host   = host == nullptr && segs[i].size > 0 ? segs[i].host : host;
     }
-    // several small pieces that are given to the runtime before one wait can also read old bytes of its buffer (ROCm/rocm-systems#14886)
     if (total == 0 || (total < STAGED_MIN_BYTES && n_segs == 1)) {
         return false;
     }
@@ -274,7 +298,7 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
     };
 
     int nth = std::max(1, std::min<int>({ STAGED_MAX_THREADS, (int) std::thread::hardware_concurrency()/2, (int) n_fill/2 }));
-    if (to_host && nth > 1 && staged_host_overlaps(segs, n_segs)) {
+    if (to_host && nth > 1 && ggml_cuda_staged_overlaps(segs, n_segs, true)) {
         nth = 1; // the last piece wins, as with the direct copies
     }
     std::vector<std::thread> threads;
@@ -338,6 +362,14 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
 #else
 
 bool ggml_cuda_staged_copy_enabled(int, bool) {
+    return false;
+}
+
+size_t ggml_cuda_staged_copy_write_max(int) {
+    return 0;
+}
+
+bool ggml_cuda_staged_overlaps(const ggml_cuda_staged_seg *, size_t, bool) {
     return false;
 }
 
