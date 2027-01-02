@@ -5656,8 +5656,6 @@ GGML_VDM_INLINE void ggml_vdr_grid_rows(int n, float * GGML_RESTRICT s, const vo
     const size_t bsize = ggml_vdr_grid_block_size(type);
     const block_q8_K * GGML_RESTRICT y = vy;
 
-    const __m256i shuf[8] = { GGML_VDR_SCALES(0, 0), GGML_VDR_SCALES( 2,  2), GGML_VDR_SCALES( 4,  4), GGML_VDR_SCALES( 6,  6),
-                              GGML_VDR_SCALES(8, 8), GGML_VDR_SCALES(10, 10), GGML_VDR_SCALES(12, 12), GGML_VDR_SCALES(14, 14) };
     const __m256i sgidx = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
     const __m256i sgbit = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
 
@@ -5683,17 +5681,32 @@ GGML_VDM_INLINE void ggml_vdr_grid_rows(int n, float * GGML_RESTRICT s, const vo
                 ggml_vdr_grid_idx(px, type, idx);
             }
 
-            __m256i sum[2] = { _mm256_setzero_si256(), _mm256_setzero_si256() };
-            for (int j = 0; j < 8; ++j) {
-                int32_t sg;
-                memcpy(&sg, signs + 4*j, sizeof(sg));
-                const __m256i q   = _mm256_loadu_si256((const __m256i *) (y[i].qs + 32*j));
-                const __m256i v   = gather ? ggml_vdr_grid_gather(px, type, j) : ggml_vdr_grid_load(px, type, j, idx, stored);
-                const __m256i neg = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(sg), sgidx), sgbit), sgbit);
-                const __m256i dot = _mm256_maddubs_epi16(v, _mm256_sub_epi8(_mm256_xor_si256(neg, q), neg));
-                sum[j & 1] = ggml_vdr_madd(sum[j & 1], dot, _mm256_shuffle_epi8(scales, shuf[j]));
-            }
-            acc = _mm256_fmadd_ps(_mm256_set1_ps(ggml_vdr_grid_d(px)*y[i].d), _mm256_cvtepi32_ps(_mm256_add_epi32(sum[0], sum[1])), acc);
+            __m256i sum0 = _mm256_setzero_si256();
+            __m256i sum1 = _mm256_setzero_si256();
+
+// written out: MSVC keeps a loop over the sets, and then the sums go through the stack
+#define GGML_VDR_IQ3_SET(j, sum) \
+            do { \
+                int32_t sg; \
+                memcpy(&sg, signs + 4*(j), sizeof(sg)); \
+                const __m256i q   = _mm256_loadu_si256((const __m256i *) (y[i].qs + 32*(j))); \
+                const __m256i v   = gather ? ggml_vdr_grid_gather(px, type, j) : ggml_vdr_grid_load(px, type, j, idx, stored); \
+                const __m256i neg = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(sg), sgidx), sgbit), sgbit); \
+                const __m256i dot = _mm256_maddubs_epi16(v, _mm256_sub_epi8(_mm256_xor_si256(neg, q), neg)); \
+                sum = ggml_vdr_madd(sum, dot, _mm256_shuffle_epi8(scales, GGML_VDR_SCALES(2*(j), 2*(j)))); \
+            } while (0)
+
+            GGML_VDR_IQ3_SET(0, sum0);
+            GGML_VDR_IQ3_SET(1, sum1);
+            GGML_VDR_IQ3_SET(2, sum0);
+            GGML_VDR_IQ3_SET(3, sum1);
+            GGML_VDR_IQ3_SET(4, sum0);
+            GGML_VDR_IQ3_SET(5, sum1);
+            GGML_VDR_IQ3_SET(6, sum0);
+            GGML_VDR_IQ3_SET(7, sum1);
+#undef GGML_VDR_IQ3_SET
+
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(ggml_vdr_grid_d(px)*y[i].d), _mm256_cvtepi32_ps(_mm256_add_epi32(sum0, sum1)), acc);
         }
         s[r] = ggml_vdr_grid_factor(type) * hsum_float_8(acc);
     }
@@ -5976,12 +5989,21 @@ static void ggml_vec_dot_iq3_xxs_q8_K_rows(int n, float * GGML_RESTRICT s, const
     ggml_vdr_grid_rows_512(n, s, vx, bx, vy, nr, GGML_TYPE_IQ3_XXS);
 }
 
+// MSVC keeps the lookups of these two types in a loop over the stack (0.62x and 0.75x of the dot product on Zen 5), its 256-bit kernels are faster
 static void ggml_vec_dot_iq2_xxs_q8_K_rows(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, int nr) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    ggml_vdr_iq2_rows(n, s, vx, bx, vy, nr, false);
+#else
     ggml_vdr_grid_rows_512(n, s, vx, bx, vy, nr, GGML_TYPE_IQ2_XXS);
+#endif
 }
 
 static void ggml_vec_dot_iq2_xs_q8_K_rows(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, int nr) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    ggml_vdr_iq2_rows(n, s, vx, bx, vy, nr, true);
+#else
     ggml_vdr_grid_rows_512(n, s, vx, bx, vy, nr, GGML_TYPE_IQ2_XS);
+#endif
 }
 #else
 // The kind of core this thread runs on now. Every kernel gives the same bits, so it does not matter when the thread moves later
