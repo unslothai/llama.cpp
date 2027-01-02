@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
 // Repacked Q4_K experts: a prompt (many routed rows per expert, grouped kernel) gives the bytes of its tokens one by one.
 #include "ggml.h"
 #include "ggml-alloc.h"

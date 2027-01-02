@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #define GGML_COMMON_IMPL_C
 #include "ggml-common.h"
 #include "ggml-quants.h"
@@ -5280,6 +5282,10 @@ ggml_vec_dot_multi_t ggml_cpu_vec_dot_multi(enum ggml_type type) {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2027 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // One q8_K column times many weight rows (one token): the column is arranged once, 32 bytes of weights hold the 64 values of two
 // 32-value halves, and each lane adds up the same products as in ggml_vec_dot_X_q8_K, so every result is bit-identical to it.
 #define GGML_VDR_MAX_NB 32 // blocks per row (the arranged column is on the stack)
@@ -5917,4 +5923,5 @@ ggml_vec_dot_rows_t ggml_cpu_vec_dot_rows(enum ggml_type type, int64_t n) {
         default:                return NULL;
     }
 }
+// SPDX-SnippetEnd
 #endif
