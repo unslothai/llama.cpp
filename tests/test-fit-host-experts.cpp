@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// --fit checks the system memory against what stays there after the last placement step (issue 29605): a MoE model whose experts do not
-// all fit in system memory loads when the devices take enough of them, and is still refused when they do not.
-// No GPU needed: stand-in devices that only report a size, and a model file with a header and no data (sparse), sized from the system
-// memory that is free now. With arguments: test-fit-host-experts MODEL.gguf DEVICE_FREE_MIB N_CTX MARGIN_MIB fits a real file (K/V cache q8_0, lazy tables) instead.
+// --fit checks the system memory after the last placement step (issue 29605): stand-in devices and a sparse model file, no GPU needed.
+// test-fit-host-experts MODEL.gguf DEVICE_FREE_MIB N_CTX MARGIN_MIB fits a real file instead (K/V cache q8_0, lazy tables)
 #include "fit.h"
 #include "fit-host-budget.h"
 #include "ggml-cpp.h"
@@ -21,7 +19,6 @@
 
 static constexpr int64_t MiB = 1024*1024;
 
-// a GPU of a given size that is never used for computing: the fit loads with no_alloc and only measures
 struct stand_in {
     std::string name;
     size_t memory_free  = 0;
@@ -143,7 +140,7 @@ static void register_stand_ins() {
     ggml_backend_register(&reg);
 }
 
-// a small MoE whose experts take about `experts` bytes; returns their real size. The file is sparse: the weights are never read
+// returns the real size of the experts, about `experts` bytes
 static int64_t write_moe(const std::string & path, int64_t experts) {
     constexpr int64_t n_layer = 24, n_embd = 1024, n_expert = 64, n_head = 16, n_vocab = 1024;
     const int64_t n_ff = std::max<int64_t>(1, experts / (n_layer * 3 * n_embd * n_expert * int64_t(sizeof(float))));
@@ -199,8 +196,8 @@ static int64_t write_moe(const std::string & path, int64_t experts) {
 struct outcome {
     bool    refused;
     int32_t n_gpu_layers;
-    int64_t host;    // bytes the final placement leaves in system memory, measured again here
-    int64_t device;  // largest use of a device above its free memory minus the margin (<= 0: every device keeps its margin)
+    int64_t host;
+    int64_t device;  // largest use above the free memory minus the margin, <= 0: every device keeps its margin
 };
 
 static outcome fit(const std::string & path, llama_load_mode mode, int n_dev, uint32_t n_ctx, size_t margin, bool as_reported = false) {
@@ -283,13 +280,13 @@ int main(int argc, char ** argv) {
         return 0;
     }
     const std::filesystem::path path = std::filesystem::temp_directory_path() / ("test-fit-host-experts-" + std::to_string(ggml_time_us()) + ".gguf");
-    // the proportions of the report: 8183 MiB of system memory free, 10800 MiB of experts, a card with 12085 MiB free
+    // the proportions of issue 29605
     const int64_t experts = write_moe(path.string(), int64_t(double(host_free) * 1.32));
     const size_t  margin  = 256*MiB;
     printf("system memory free %" PRId64 " MiB, experts %" PRId64 " MiB\n", host_free/MiB, experts/MiB);
 
     for (const int n_dev : { 1, 2 }) {
-        for (const double share : { 0.65, 0.05 }) { // of the experts that fits the devices together, next to 1 GiB each for the rest
+        for (const double share : { 0.65, 0.05 }) { // part of the experts that fits the devices
             for (const auto & m : MODES) {
                 for (int i = 0; i < n_dev; i++) {
                     g_devs[i].memory_free = g_devs[i].memory_total = size_t(double(experts) * share / n_dev) + 1024*MiB;

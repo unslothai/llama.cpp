@@ -1787,7 +1787,7 @@ static void common_params_fit_impl(
     int32_t            ngl_cpu_moe = 0;
     const float *      ts_cpu_moe  = nullptr;
     std::vector<float> ts_cpu_moe_vals;
-    std::vector<int64_t> mem_ts_cpu_moe; // memory use of every device with that placement
+    std::vector<int64_t> mem_ts_cpu_moe;
 
     int64_t mem_cpu_moe            = 0; // memory use of device 0 with all MoE tensors in system memory
     int64_t mem_cpu_moe_host       = 0; // host buffers of that measurement
@@ -1961,19 +1961,18 @@ static void common_params_fit_impl(
         overflow_bufts.push_back(ggml_backend_cpu_buffer_type());
     }
 
-    // what a placement leaves in system memory (KV cache and compute buffers of layers on the CPU, weights unless mmap, without the
-    // weights read lazily: a per-layer embedding table read on demand from its mapping is never resident)
+    // system memory of a placement: mapped and lazily read weights are not counted, they are never resident
     struct host_use {
         int64_t free;     // -1: unknown
         int64_t need;     // -1: not measured
-        int64_t uma_used; // what the integrated GPUs take of it
+        int64_t uma_used; // integrated GPU buffers
     };
     auto get_host_use = [&](const char * func_name, const llama_model_params & mparams_host, const std::vector<int64_t> & mem) -> host_use {
         const int64_t host_free = common_fit_host_free();
         int64_t host_need = -1;
         if (host_free >= 0) {
             size_t host_lazy = 0;
-            common_fit_cpu_extra host_extra; // repacked weights, private memory next to the host buffers
+            common_fit_cpu_extra host_extra; // repacked weights
             dmds_t dmds_host;
             {
                 common_fit_lazy_bytes_scope lazy_scope(&host_lazy);
@@ -1981,7 +1980,7 @@ static void common_params_fit_impl(
                 dmds_host = common_get_device_memory_data_impl(
                     paths_model, &mparams_host, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
             }
-            // LLAMA_FIT_HOST_LAZY=0: count the lazily read weights as resident, as before (issue 24597)
+            // LLAMA_FIT_HOST_LAZY=0: count the lazily read weights as resident (issue 24597)
             static const bool lazy_paged = getenv("LLAMA_FIT_HOST_LAZY") == nullptr || atoi(getenv("LLAMA_FIT_HOST_LAZY")) != 0;
             const llama_memory_breakdown_data & host = dmds_host.back().mb;
             const int64_t host_weights = common_fit_host_resident_weights(int64_t(host.model), lazy_paged ? int64_t(host_lazy) : 0);
@@ -1993,8 +1992,7 @@ static void common_params_fit_impl(
                 common_fit_weights_mapped(mparams) ? " mapped, not counted" : "", lazy_paged ? host_lazy/MiB : size_t(0),
                 size_t(host.context/MiB), size_t(host.compute/MiB), size_t(host_extra.total/MiB), host_free/MiB);
         }
-        // an integrated GPU's buffers are system RAM too, except what fits its BIOS carve-out (dedicated VRAM, issue 24472).
-        // LLAMA_FIT_UMA_DEDICATED=0: count all of them, as before
+        // integrated GPU buffers are system RAM except in the BIOS carve-out (issue 24472); LLAMA_FIT_UMA_DEDICATED=0: count all
         static const bool uma_dedicated = getenv("LLAMA_FIT_UMA_DEDICATED") == nullptr || atoi(getenv("LLAMA_FIT_UMA_DEDICATED")) != 0;
         int64_t uma_used = 0;
         for (size_t jd = 0; jd < nd; jd++) {
@@ -2005,7 +2003,7 @@ static void common_params_fit_impl(
         }
         return { host_free, host_need, uma_used };
     };
-    bool check_host_last = false; // system memory too small after step 3: decided after step 4
+    bool check_host_last = false;
 
     std::vector<ngl_t> ngl_per_device(nd);
     std::vector<int64_t> mem = get_memory_for_layers(__func__, ngl_per_device, overflow_bufts);
@@ -2097,13 +2095,12 @@ static void common_params_fit_impl(
             set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_host);
             host_use host = get_host_use(__func__, mparams_host, mem);
             if (hp_nex > 0 && global_surplus_cpu_moe > 0 && !common_fit_host_fits(host.free, host.need, host.uma_used)) {
-                // step 4 still moves experts from system memory to the devices: only the devices are checked here,
-                // the system memory again after it (issue 29605)
+                // step 4 still moves experts to the devices: only the devices are checked here (issue 29605)
                 LOG_INF("%s: system memory does not hold all experts, checked again once the devices are filled with experts\n", __func__);
                 check_host_last = true;
                 host.need = -1;
             }
-            common_fit_check_shortfall(mparams, host.free, host.need, host.uma_used); // throws (and refuses the load) if nothing more can be done
+            common_fit_check_shortfall(mparams, host.free, host.need, host.uma_used); // throws if the load is refused
         }
     }
     // writes the placement of steps 3 and 4, or the one with all experts in system memory if they could not place every layer in device memory
