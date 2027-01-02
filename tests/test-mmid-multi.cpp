@@ -143,11 +143,16 @@ int main() {
     } else {
         g_tiled = atoi(tiled_env) != 0;
     }
+    setenv("GGML_CPU_MMID_LOCAL", "1", 0);
     ggml_cpu_init();
     const ggml_type types[] = { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ3_XXS, GGML_TYPE_MXFP4, GGML_TYPE_IQ4_XS,
                                 GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0 };
     bool ok = true;
     uint32_t seed = 1234;
+    // the shape of GGML_CPU_MMID_LOCAL
+    for (ggml_type t : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        ok = run_case(GGML_TYPE_Q4_K, 2048, 512, 16, 8, 1, true, 4, 7, t) && ok;
+    }
     for (ggml_type t : types) {
         for (int64_t K : { 256, 2048, 2880 }) {
             if (K % ggml_blck_size(t) != 0) {
