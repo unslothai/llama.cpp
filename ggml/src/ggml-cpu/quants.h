@@ -83,6 +83,7 @@ ggml_vec_dot_multi_t ggml_cpu_vec_dot_multi(enum ggml_type type);
 typedef void (*ggml_vec_dot_rows_t)(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, int nr);
 #if defined(__AVX2__)
 ggml_vec_dot_rows_t ggml_cpu_vec_dot_rows(enum ggml_type type, int64_t n);
+void ggml_cpu_init_vec_dot_rows(void);
 #endif
 
 void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);

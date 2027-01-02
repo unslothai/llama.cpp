@@ -5699,6 +5699,37 @@ GGML_VDM_INLINE __m512i ggml_vdr_lookup(const __m512i * t, const int n_zmm, cons
     return _mm512_mask_blend_epi8(k9, v[0], _mm512_mask_blend_epi8(k8, v[2], v[3]));
 }
 
+// Two bytes per grid entry, the first ones of all entries come first. IQ3: value 0 | value 1 << 4, then value 2 | value 3 << 4, for the XXS grid
+// as value/8. IQ2: values 0 to 3, then values 4 to 7, 2 bits each
+static uint8_t ggml_vdr_tab_iq3_s[2*512], ggml_vdr_tab_iq3_xxs[2*256], ggml_vdr_tab_iq2_xs[2*512], ggml_vdr_tab_iq2_xxs[2*256];
+
+static void ggml_vdr_init_tables(void) {
+    for (int i = 0; i < 512; ++i) {
+        const uint32_t g3 = iq3s_grid[i];
+        ggml_vdr_tab_iq3_s[i]       = (uint8_t) (g3 | g3 >> 4);
+        ggml_vdr_tab_iq3_s[i + 512] = (uint8_t) (g3 >> 16 | g3 >> 20);
+        for (int k = 0; k < 2; ++k) {
+            uint8_t v2 = 0;
+            for (int j = 0; j < 4; ++j) { // 8, 25, 43: bits 4 and 5 are 0, 1, 2
+                v2 |= (uint8_t) (((iq2xs_grid[i] >> (8*(4*k + j) + 4)) & 3) << 2*j);
+            }
+            ggml_vdr_tab_iq2_xs[i + 512*k] = v2;
+        }
+    }
+    for (int i = 0; i < 256; ++i) {
+        const uint32_t g3 = (iq3xxs_grid[i] >> 3) & 0x07070707;
+        ggml_vdr_tab_iq3_xxs[i]       = (uint8_t) (g3 | g3 >> 4);
+        ggml_vdr_tab_iq3_xxs[i + 256] = (uint8_t) (g3 >> 16 | g3 >> 20);
+        for (int k = 0; k < 2; ++k) {
+            uint8_t v2 = 0;
+            for (int j = 0; j < 4; ++j) {
+                v2 |= (uint8_t) (((iq2xxs_grid[i] >> (8*(4*k + j) + 4)) & 3) << 2*j);
+            }
+            ggml_vdr_tab_iq2_xxs[i + 256*k] = v2;
+        }
+    }
+}
+
 // dot products of the 4 values of 32 groups with the activations q0 (values 0, 1) and q2 (values 2, 3), negated where sign & bit
 GGML_VDM_INLINE __m512i ggml_vdr_dot4(const __m512i v0, const __m512i v2, const __m512i q0, const __m512i q2, const __m512i sign, const __m512i bit0, const __m512i bit2) {
     const __m512i zero = _mm512_setzero_si512();
@@ -5718,34 +5749,15 @@ GGML_VDM_INLINE void ggml_vdr_grid_rows_512(int n, float * GGML_RESTRICT s, cons
     const __m512i two = _mm512_set1_epi8(2);
     const __m512i odd = _mm512_set1_epi16(0x0100);
 
-    // IQ3: tab[0] = value 0 | value 1 << 4, tab[1] = value 2 | value 3 << 4, for the XXS grid as value/8
-    // IQ2: tab[0] = values 0 to 3 of entry i at i, values 4 to 7 at n_grid + i, 2 bits each
     const bool iq2 = type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS;
     const int n_grid = type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_XS ? 512 : 256;
     const int n_zmm  = (iq2 ? 2*n_grid : n_grid)/64;
-    uint8_t bytes[2][1024];
-    if (iq2) {
-        for (int i = 0; i < n_grid; ++i) {
-            // 8, 25, 43: bits 4 and 5 are 0, 1, 2
-            const uint64_t g = ((type == GGML_TYPE_IQ2_XS ? iq2xs_grid[i] : iq2xxs_grid[i]) >> 4) & 0x0303030303030303ull;
-            const uint64_t h = g | g >> 6;
-            const uint64_t k = h | h >> 12;
-            bytes[0][i]          = (uint8_t) k;
-            bytes[0][i + n_grid] = (uint8_t) (k >> 32);
-        }
-    } else {
-        for (int i = 0; i < 64*n_zmm; i += 16) {
-            const __m512i g = type == GGML_TYPE_IQ3_S ? _mm512_loadu_si512(iq3s_grid + i)
-                                                      : _mm512_and_si512(_mm512_srli_epi32(_mm512_loadu_si512(iq3xxs_grid + i), 3), _mm512_set1_epi8(7));
-            const __m512i v = _mm512_or_si512(g, _mm512_srli_epi32(g, 4));
-            _mm_storeu_si128((__m128i *) (bytes[0] + i), _mm512_cvtepi32_epi8(v));
-            _mm_storeu_si128((__m128i *) (bytes[1] + i), _mm512_cvtepi32_epi8(_mm512_srli_epi32(v, 16)));
-        }
-    }
+    const uint8_t * bytes = type == GGML_TYPE_IQ3_S   ? ggml_vdr_tab_iq3_s   : type == GGML_TYPE_IQ2_XS ? ggml_vdr_tab_iq2_xs :
+                            type == GGML_TYPE_IQ3_XXS ? ggml_vdr_tab_iq3_xxs : ggml_vdr_tab_iq2_xxs;
     __m512i tab[2][16];
     for (int i = 0; i < n_zmm; ++i) {
-        tab[0][i] = _mm512_loadu_si512(bytes[0] + 64*i);
-        tab[1][i] = iq2 ? _mm512_setzero_si512() : _mm512_loadu_si512(bytes[1] + 64*i);
+        tab[0][i] = _mm512_loadu_si512(bytes + 64*i);
+        tab[1][i] = iq2 ? _mm512_setzero_si512() : _mm512_loadu_si512(bytes + n_grid + 64*i);
     }
     const __m512i val3  = _mm512_broadcast_i32x4(_mm_setr_epi8(4, 12, 20, 28, 36, 44, 52, 62, 0, 0, 0, 0, 0, 0, 0, 0));
     const __m512i val2a = _mm512_broadcast_i32x4(_mm_setr_epi8(8, 25, 43, 0, 8, 25, 43, 0, 8, 25, 43, 0, 0, 0, 0, 0));
@@ -5907,6 +5919,13 @@ static void ggml_vec_dot_iq2_xs_q8_K_rows(int n, float * GGML_RESTRICT s, const 
     ggml_vdr_grid_rows(n, s, vx, bx, vy, nr, GGML_TYPE_IQ2_XS, false);
 }
 #endif
+
+// Only ggml_cpu_init calls this, before starting any graph workers.
+void ggml_cpu_init_vec_dot_rows(void) {
+#if defined(__AVX512BW__) && defined(__AVX512VBMI__) && defined(__AVX512VNNI__)
+    ggml_vdr_init_tables();
+#endif
+}
 
 ggml_vec_dot_rows_t ggml_cpu_vec_dot_rows(enum ggml_type type, int64_t n) {
     if (n > GGML_VDR_MAX_NB*QK_K) {

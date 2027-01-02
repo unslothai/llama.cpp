@@ -5597,6 +5597,9 @@ void ggml_cpu_init(void) {
 #endif
         }
 #endif
+#if defined(__AVX2__)
+        ggml_cpu_init_vec_dot_rows();
+#endif
         {
             const char * env = getenv("GGML_CPU_MMID_LOCAL");
             if (env && !getenv("GGML_CPU_TILED_MM_FORCE")) {
