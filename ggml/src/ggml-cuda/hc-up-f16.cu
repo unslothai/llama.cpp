@@ -3,16 +3,16 @@
 #include "hc-up-f16.cuh"
 #include "common-arch.cuh"
 #include "common-launch.cuh"
-#include "convert.cuh"
-#include "hc-up-load.cuh"
 #include "mm.cuh"
-#include "mmq-pipe.cuh"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "convert.cuh"
+#include "hc-up-load.cuh"
+#include "mmq-pipe.cuh"
 
 namespace hc_up_f16 {
 

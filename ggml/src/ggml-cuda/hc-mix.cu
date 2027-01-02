@@ -5,7 +5,6 @@
 #include "cp-async.cuh"
 #include "graph.cuh"
 #include "vecdotq.cuh"
-#include "hc-up-load.cuh"
 #include "mm.cuh"
 
 #include "ggml-cuda.h"
@@ -14,6 +13,7 @@
 #include <mutex>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "hc-up-load.cuh"
 #include <cooperative_groups.h>
 #endif
 
